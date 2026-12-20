@@ -9,9 +9,9 @@ import subprocess
 import sys
 from uuid import uuid4
 
-DB_HASH = "9a8b7aef2a2912254c945915c84ae2bd397d71f39ba3220451d2ad22c008b442"
+DB_HASH = "9f2946485855021c0f803afd1af443d81c1a40bde575dca094b1137b2decc38e"
 APP_FIXTURE_HASH = "fffde2ed0a8b9c8d1eab2a0eaef1923885fe5369f2d0798e258c7e4911cd2431"
-WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
+WORKFLOW_HASH = "87f0ae88ff43995a791cf1b005a71a6ee601a09c976e4a8c2af2647be9f4992a"
 
 def strict_url(value):
     p = urlsplit(value)
