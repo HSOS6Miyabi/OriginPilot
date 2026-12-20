@@ -1,0 +1,37 @@
+name: OriginPilot TimescaleDB-only candidate
+on:
+  push:
+    branches: ['dot/verify-op-timescale-only']
+permissions:
+  contents: read
+concurrency:
+  group: op-ts-only-native
+  cancel-in-progress: true
+jobs:
+  postgres-runtime:
+    runs-on: ubuntu-24.04
+    container: rust:1-bookworm
+    services:
+      postgres:
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: op-ci-local-only
+          TIMESCALEDB_TELEMETRY: 'off'
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      OP_TS_TEST_CONTROL_URL: postgres://postgres:op-ci-local-only@postgres:5432/postgres
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: op-ts-only-rust-bookworm
+          cache-on-failure: true
+      - name: Check the actual PostgreSQL-only release executable
+        run: |
+          cargo check --release --bin originpilot
+          cargo tree --edges normal --no-default-features > /tmp/op-runtime-deps
+          ! grep -F sqlx-sqlite /tmp/op-runtime-deps
