@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "3b61c1de2f413169af01fdf75eff2b5522a99cd6bb2abf97bce92f05ecce76ce"
-APP_FIXTURE_HASH = "fffde2ed0a8b9c8d1eab2a0eaef1923885fe5369f2d0798e258c7e4911cd2431"
+APP_FIXTURE_HASH = "eb6ed19d41614bf9f236c6f36e459377e56b230f88c35e8f72a33eb132a170a4"
 WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
 
 def strict_url(value):
@@ -76,6 +76,8 @@ def cargo(selector, env):
     # Assert an actual ignored test ran. Never pass a filter that selected none.
     if p.returncode or not re.search(r"(?m)^test result: ok\. 1 passed; 0 failed;", p.stdout):
         for line in (p.stdout + "\n" + p.stderr).splitlines():
+            if re.fullmatch(r"OP7_COLD_WIRE_SQLSTATE (?:[A-Z0-9]{5}|unknown)",line):
+                print(line,flush=True)
             if re.match(r"^(?:test result:|error(?:\[[A-Z0-9]+\])?:|running \d+ test)", line):
                 # Emit only whitelisted progress categories, not DSNs or values.
                 print(line.split(":", 1)[0], flush=True)

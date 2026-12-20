@@ -2,7 +2,7 @@
 """Verify database provisioning, first-run configuration, and restart."""
 import http.cookiejar, json, os, pathlib, re, socket, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.request, uuid
 
-SCHEMA_VERSION = int(re.search(r'const SCHEMA_VERSION:i64=(\d+);', (pathlib.Path(__file__).resolve().parents[1] / 'src' / 'db.rs').read_text()).group(1))
+SCHEMA_VERSION = int(re.search(r'const SQLITE_SCHEMA_VERSION:i64=(\d+);', (pathlib.Path(__file__).resolve().parents[1] / 'src' / 'db.rs').read_text()).group(1))
 
 def verify_schema(path):
     with sqlite3.connect(path) as db:

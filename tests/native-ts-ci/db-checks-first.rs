@@ -50,7 +50,12 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
                 let e = event(n, ts);
                 let samples = [("@public".into(), probe(ts)), ("origin".into(), probe(ts))];
                 barrier.wait().await;
-                db.commit(&e.site_id, &rt, &samples, std::slice::from_ref(&e)).await.expect("no cold-chunk deadlock or retry");
+                if let Err(error)=db.commit(&e.site_id,&rt,&samples,std::slice::from_ref(&e)).await {
+                    let code=error.downcast_ref::<sqlx::Error>()
+                        .and_then(sqlx::Error::as_database_error).and_then(|e|e.code());
+                    eprintln!("OP7_COLD_WIRE_SQLSTATE {}",code.as_deref().unwrap_or("unknown"));
+                    panic!("cold-chunk write failed");
+                }
             });
         }
         tokio::time::timeout(Duration::from_secs(20), async {
