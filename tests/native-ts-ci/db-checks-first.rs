@@ -132,7 +132,7 @@ async fn timescaledb_compare_legacy_typed_hot_writes() {
         let db=if label=="legacy" {
             for ddl in [include_str!("schema.sql"),include_str!("migrations/002_report_index.sql"),
                         include_str!("migrations/003_notifications.sql"),include_str!("migrations/004_public_metrics_index.sql"),
-                        include_str!("migrations/005_public_metrics_covering_index.sql")] {
+                        include_str!("migrations/005_public_metrics_covering_index.sql"),include_str!("migrations/006_site_owners.sql")] {
                 sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
             }
             sqlx::query("SELECT create_hypertable('public.op_checks'::regclass,by_range('ts',86400::BIGINT),create_default_indexes=>FALSE)::TEXT")
@@ -143,6 +143,8 @@ async fn timescaledb_compare_legacy_typed_hot_writes() {
             let site=format!("fixture-site-{i}");
             sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,'{}','','{}',$3)")
                 .bind(&site).bind(&site).bind(START).execute(&db.pool).await.unwrap();
+            sqlx::query("INSERT INTO op_site_owners(site_id,username) VALUES($1,'admin')")
+                .bind(&site).execute(&db.pool).await.unwrap();
             let rt=Runtime::default();
             for step in 0..4 {
                 let data=fixture_write_samples(START+step);
