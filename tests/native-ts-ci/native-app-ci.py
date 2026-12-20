@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "9f2946485855021c0f803afd1af443d81c1a40bde575dca094b1137b2decc38e"
-APP_FIXTURE_HASH = "80b5ad56f44a4d3dbd38b625c5c526873b266b94a8932a39af556a27a51a88cc"
+APP_FIXTURE_HASH = "7dee7d7a166298d433e648f4b9b7f7a09538dd51b6de016381f2feff1628f117"
 WORKFLOW_HASH = "87f0ae88ff43995a791cf1b005a71a6ee601a09c976e4a8c2af2647be9f4992a"
 
 def strict_url(value):
@@ -82,8 +82,9 @@ def cargo(selector, env):
         raise RuntimeError(f"exact application gate failed: {selector}")
     if selector in ("timescaledb_reports_during_probe_retention","dashboard_trigger_matched_write_and_read_latency"):
         for line in p.stdout.splitlines():
-            if line.startswith(("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ")):
-                print(line, flush=True)
+            marker=next((m for m in ("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ") if m in line),None)
+            if marker:
+                print(marker+line.split(marker,1)[1], flush=True)
 
 def main():
     if not __debug__:
@@ -134,7 +135,8 @@ def main():
         with ExitStack() as dash:
             cargo("dashboard_trigger_matched_write_and_read_latency",{
                 "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
-                "ORIGINPILOT_FIXTURE_FRESH":create(dash,ts,"op_ts_fresh_dashboard",True),
+                **{f"ORIGINPILOT_FIXTURE_DASHBOARD_{n}_{mode}":create(dash,ts,f"op_ts_dashboard_{n}_{mode.lower()}",True)
+                   for n in (1,2) for mode in ("OFF","ON")},
             })
         suffix = uuid4().hex[:12]
         cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
