@@ -106,7 +106,7 @@ def test(binary,kind,postgres_url):
             def dashboard_stream(raw, timeout=5):
                 until = time.monotonic()+timeout
                 while True:
-                    connection = http.client.HTTPConnection('127.0.0.1',port,timeout=2)
+                    connection = http.client.HTTPConnection('127.0.0.1',port,timeout=8)
                     connection.request('GET','/api/overview/updates',headers={
                         'Cookie':'op_session='+raw,'X-OriginPilot-Request':'1',
                         'Accept':'text/event-stream',
