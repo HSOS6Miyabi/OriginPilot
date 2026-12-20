@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "60f41ac72cf5155d199ab86f439062d724c1601de312f3a5425ab1c94f5ddef3"
-APP_FIXTURE_HASH = "9ef7878c7d56951a0f079a4d51d08a0ff8ab05774b2067eac5ab838ce7302d19"
+APP_FIXTURE_HASH = "cc00b2ce6be7f963e5c7da949f274a3c2d3de07cf201eef9fcddb680ba509114"
 WORKFLOW_HASH = "6fdb121cfac205b2422f9592670485c38220bbfbdd07ba832b18ece21d557956"
 
 def strict_url(value):
@@ -58,7 +58,7 @@ def create(stack, p, name, ts):
     return url
 
 def create_profiled(stack, p, name):
-    assert re.fullmatch(r"op_ts_dash_http_[12]_(on|off)",name)
+    assert re.fullmatch(r"op_ts_dash_http_(rare|burst)_[12]_(on|off)",name)
     url=create(stack,p,name,True)
     psql(url,"CREATE EXTENSION pg_stat_statements")
     assert psql(url,"SELECT extversion FROM pg_extension WHERE extname='pg_stat_statements'")=="1.12"
@@ -145,12 +145,13 @@ def main():
                 **{f"ORIGINPILOT_FIXTURE_DASHBOARD_{n}_{mode}":create(dash,ts,f"op_ts_dashboard_{n}_{mode.lower()}",True)
                    for n in (1,2) for mode in ("OFF","ON")},
             })
-        with ExitStack() as busy:
-            cargo("dashboard_busy_http_and_probe_match",{
-                "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
-                **{f"ORIGINPILOT_FIXTURE_DASH_HTTP_{n}_{mode}":create_profiled(busy,ts,f"op_ts_dash_http_{n}_{mode.lower()}")
-                   for n in (1,2) for mode in ("OFF","ON")},
-            })
+        for profile in ("burst","rare"):
+            with ExitStack() as busy:
+                cargo("dashboard_busy_http_and_probe_match",{
+                    "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data, "ORIGINPILOT_DASH_EVENTS_PROFILE":profile,
+                    **{f"ORIGINPILOT_FIXTURE_DASH_HTTP_{n}_{mode}":create_profiled(busy,ts,f"op_ts_dash_http_{profile}_{n}_{mode.lower()}")
+                       for n in (1,2) for mode in ("OFF","ON")},
+                })
         suffix = uuid4().hex[:12]
         cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
                 "ORIGINPILOT_TEST_COLD_ONE":create(stack,ts,"originpilot_fixture_one_"+suffix,True),
