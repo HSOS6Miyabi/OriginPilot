@@ -1,4 +1,6 @@
 use crate::model::*;
+#[path = "db_probe_pg.rs"]
+mod probe_pg;
 use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
@@ -113,7 +115,7 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
-const SCHEMA_VERSION:i64=7;
+const SCHEMA_VERSION:i64=9;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -181,6 +183,11 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
              create_default_indexes=>FALSE, migrate_data=>FALSE)::text",
         ).execute(&mut *tx).await.context("creating the empty OriginPilot probe hypertable failed")?;
         timescale_check_dimension(&mut tx).await?;
+        sqlx::query("UPDATE op_schema_version SET version=7 WHERE id=1").execute(&mut *tx).await?;
+        sqlx::raw_sql(include_str!("migrations/008_probe_storage_pg.sql")).execute(&mut *tx).await?;
+        sqlx::raw_sql(include_str!("migrations/009_event_storage_pg.sql")).execute(&mut *tx).await?;
+    } else if kind=="postgresql" {
+        ensure!(version>=9,"stop all OriginPilot writers and run the typed storage migrations before starting; see ops/postgres/README.md");
     }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -312,7 +319,7 @@ impl Db {
     pub async fn delete_owned(&self,username:&str)->Result<u64>{
         let mut tx=self.pool.begin().await?;
         for statement in [
-            "DELETE FROM op_checks WHERE site_id IN (SELECT site_id FROM op_site_owners WHERE username=$1)",
+            if self.kind=="postgresql" {probe_pg::DELETE_OWNED} else {"DELETE FROM op_checks WHERE site_id IN (SELECT site_id FROM op_site_owners WHERE username=$1)"},
             "DELETE FROM op_events WHERE site_id IN (SELECT site_id FROM op_site_owners WHERE username=$1)",
         ]{
             sqlx::query(statement).bind(username).execute(&mut *tx).await?;
@@ -387,7 +394,7 @@ impl Db {
     pub async fn delete(&self, site: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         // Explicit deletion also works if a SQLite connection was re-established.
-        sqlx::query("DELETE FROM op_checks WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
+        sqlx::query(if self.kind=="postgresql" {probe_pg::DELETE_SITE} else {"DELETE FROM op_checks WHERE site_id=$1"}).bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_events WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_site_owners WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_sites WHERE id=$1").bind(site).execute(&mut *tx).await?;
@@ -402,7 +409,9 @@ impl Db {
         // on op_sites; concurrent distinct-site updates must not hold it first.
         // Runtime, samples, events and outbox still commit atomically below.
         // Use numbered parameters on both backends, staying below SQLite's 999-variable limit.
-        for batch in samples.chunks(100) {
+        if self.kind=="postgresql" {
+            probe_pg::commit_checks(&mut tx,site,samples).await?;
+        } else { for batch in samples.chunks(100) {
             let sql = format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING", placeholders(batch.len(), 8));
             let mut query = sqlx::query(&sql);
             for (origin, s) in batch {
@@ -410,7 +419,7 @@ impl Db {
                     .bind(i64::from(s.eligible)).bind(s.latency).bind(s.status_code).bind(&s.detail);
             }
             query.execute(&mut *tx).await?;
-        }
+        } }
         sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut *tx).await?;
         for batch in events.chunks(100) {
             let sql = format!("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES {}", placeholders(batch.len(), 8));
@@ -431,7 +440,7 @@ impl Db {
         Ok(())
     }
     pub async fn metrics_owned(&self,username:&str)->Result<Vec<Metric>> {
-        let rows=sqlx::query("SELECT c.site_id,COUNT(*) AS total,CAST(SUM(c.ok) AS BIGINT) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_site_owners o JOIN op_checks c ON c.site_id=o.site_id WHERE o.username=$1 AND c.origin_id='@public' AND c.ts >= $2 GROUP BY c.site_id").bind(username).bind(now()-86400).fetch_all(&self.pool).await?;
+        let rows=sqlx::query(if self.kind=="postgresql" {probe_pg::OWNED_METRICS} else {"SELECT c.site_id,COUNT(*) AS total,CAST(SUM(c.ok) AS BIGINT) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_site_owners o JOIN op_checks c ON c.site_id=o.site_id WHERE o.username=$1 AND c.origin_id='@public' AND c.ts >= $2 GROUP BY c.site_id"}).bind(username).bind(now()-86400).fetch_all(&self.pool).await?;
         rows.iter().map(|r|Ok(Metric{site_id:r.try_get("site_id")?,total:r.try_get("total")?,passed:r.try_get("passed")?,avg_ms:r.try_get("avg_ms")?})).collect()
     }
     pub async fn events_owned(&self,username:&str,since:i64,limit:i64)->Result<Vec<Event>> {
@@ -440,25 +449,25 @@ impl Db {
     }
     #[cfg(test)]
     pub async fn metrics(&self) -> Result<Vec<Metric>> {
-        let rows = sqlx::query("SELECT site_id,COUNT(*) AS total,CAST(SUM(ok) AS BIGINT) AS passed,CAST(AVG(latency) AS BIGINT) AS avg_ms FROM op_checks WHERE origin_id='@public' AND ts >= $1 GROUP BY site_id").bind(now()-86400).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(if self.kind=="postgresql" {probe_pg::PUBLIC_METRICS} else {"SELECT site_id,COUNT(*) AS total,CAST(SUM(ok) AS BIGINT) AS passed,CAST(AVG(latency) AS BIGINT) AS avg_ms FROM op_checks WHERE origin_id='@public' AND ts >= $1 GROUP BY site_id"}).bind(now()-86400).fetch_all(&self.pool).await?;
         rows.iter().map(|r| Ok(Metric { site_id:r.try_get("site_id")?, total:r.try_get("total")?, passed:r.try_get("passed")?, avg_ms:r.try_get("avg_ms")? })).collect()
     }
     #[cfg(test)]
     pub async fn events(&self, site: Option<&str>, since: i64, limit: i64) -> Result<Vec<Event>> {
         let rows = if let Some(site) = site {
-            sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 ORDER BY ts DESC,id LIMIT $3").bind(site).bind(since).bind(limit).fetch_all(&self.pool).await?
+            sqlx::query(if self.kind=="postgresql" {"SELECT id,site_id,ts,COALESCE(kind_code::TEXT,kind) AS kind,message,COALESCE(NULLIF(from_origin,''),host(from_ip),'') AS from_origin,COALESCE(NULLIF(to_origin,''),host(to_ip),'') AS to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 ORDER BY ts DESC,id LIMIT $3"} else {"SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 ORDER BY ts DESC,id LIMIT $3"}).bind(site).bind(since).bind(limit).fetch_all(&self.pool).await?
         } else {
-            sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE ts >= $1 ORDER BY ts DESC,id LIMIT $2").bind(since).bind(limit).fetch_all(&self.pool).await?
+            sqlx::query(if self.kind=="postgresql" {"SELECT id,site_id,ts,COALESCE(kind_code::TEXT,kind) AS kind,message,COALESCE(NULLIF(from_origin,''),host(from_ip),'') AS from_origin,COALESCE(NULLIF(to_origin,''),host(to_ip),'') AS to_origin,request_id FROM op_events WHERE ts >= $1 ORDER BY ts DESC,id LIMIT $2"} else {"SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE ts >= $1 ORDER BY ts DESC,id LIMIT $2"}).bind(since).bind(limit).fetch_all(&self.pool).await?
         };
         rows.iter().map(event_row).collect()
     }
     pub async fn report(&self, site: &str, hours: i64) -> Result<Report> {
         let until = now(); let since = until-hours*3600;
         let bucket_seconds = (hours*3600/120).max(30);
-        let rows = sqlx::query("SELECT origin_id, CAST(ts / $1 AS BIGINT)*$1 AS bucket, COUNT(*) AS total, CAST(SUM(ok) AS BIGINT) AS passed, CAST(SUM(eligible) AS BIGINT) AS eligible, CAST(AVG(latency) AS BIGINT) AS avg_ms, MIN(latency) AS min_ms, MAX(latency) AS max_ms FROM op_checks WHERE site_id=$2 AND ts >= $3 AND ts <= $4 GROUP BY origin_id,bucket ORDER BY bucket,origin_id")
+        let rows = sqlx::query(if self.kind=="postgresql" {probe_pg::REPORT} else {"SELECT origin_id, CAST(ts / $1 AS BIGINT)*$1 AS bucket, COUNT(*) AS total, CAST(SUM(ok) AS BIGINT) AS passed, CAST(SUM(eligible) AS BIGINT) AS eligible, CAST(AVG(latency) AS BIGINT) AS avg_ms, MIN(latency) AS min_ms, MAX(latency) AS max_ms FROM op_checks WHERE site_id=$2 AND ts >= $3 AND ts <= $4 GROUP BY origin_id,bucket ORDER BY bucket,origin_id"})
             .bind(bucket_seconds).bind(site).bind(since).bind(until).fetch_all(&self.pool).await?;
         let buckets: Result<Vec<_>> = rows.iter().map(|r| Ok(Bucket { origin_id:r.try_get("origin_id")?, ts:r.try_get("bucket")?, total:r.try_get("total")?, passed:r.try_get("passed")?, eligible:r.try_get("eligible")?, avg_ms:r.try_get("avg_ms")?, min_ms:r.try_get("min_ms")?, max_ms:r.try_get("max_ms")? })).collect();
-        let events: Result<Vec<_>> = sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts DESC,id LIMIT 200")
+        let events: Result<Vec<_>> = sqlx::query(if self.kind=="postgresql" {"SELECT id,site_id,ts,COALESCE(kind_code::TEXT,kind) AS kind,message,COALESCE(NULLIF(from_origin,''),host(from_ip),'') AS from_origin,COALESCE(NULLIF(to_origin,''),host(to_ip),'') AS to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts DESC,id LIMIT 200"} else {"SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts DESC,id LIMIT 200"})
             .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
             .iter().map(event_row).collect();
         Ok(Report { since,until,bucket_seconds,buckets:buckets?,events:events? })
@@ -528,7 +537,7 @@ impl Db {
             // The outer timestamp predicate also lets DELETE prune recent chunks.
             // Events remain a plain PostgreSQL table.
             (
-                "DELETE FROM op_checks WHERE ts < $1 AND (site_id,origin_id,ts) IN (SELECT site_id,origin_id,ts FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2)",
+                probe_pg::PRUNE,
                 "DELETE FROM op_events WHERE ctid = ANY(ARRAY(SELECT ctid FROM op_events WHERE ts < $1 ORDER BY ts LIMIT $2))",
             )
         };
@@ -582,20 +591,52 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
     sqlx::raw_sql("CREATE TABLE op_schema_version(id bigint PRIMARY KEY,version bigint NOT NULL);
         INSERT INTO op_schema_version VALUES(1,7);
         INSERT INTO op_sites VALUES('a','r:a','{}','{}','{}',100);
-        INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,'');")
+        INSERT INTO op_sites VALUES('b','r:b','{}','{}','{}',100);
+        INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,''),
+          ('b','@public',100,0,0,35,0,repeat('warning ',200));
+        INSERT INTO op_events VALUES
+          ('e1','a',100,'ddns_confirmed','ok','192.0.2.21','2001:db8::2',''),
+          ('e2','a',110,'future_kind','untouched','192.0.2.22','candidate.example','');")
         .execute(&legacy).await.unwrap();
     let err = Db::connect("postgresql", &legacy_url).await.err().expect("legacy table must not auto-convert");
     assert!(format!("{err:#}").contains("must be a TimescaleDB hypertable"));
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&legacy).await.unwrap();
-    assert_eq!(before, 2);
+    assert_eq!(before, 3);
     sqlx::raw_sql("BEGIN;
         LOCK TABLE public.op_sites IN SHARE ROW EXCLUSIVE MODE;
         SELECT create_hypertable('public.op_checks'::regclass, by_range('ts',86400::bigint),
             if_not_exists=>TRUE, migrate_data=>TRUE, create_default_indexes=>FALSE)::text;
         COMMIT;").execute(&legacy).await.unwrap();
+    let v7 = Db::connect("postgresql", &legacy_url).await.err().expect("v7 hypertable must remain unchanged at startup");
+    assert!(format!("{v7:#}").contains("typed storage migrations"));
+    let mut migration = legacy.begin().await.unwrap();
+    sqlx::raw_sql(include_str!("migrations/008_probe_storage_pg.sql")).execute(&mut *migration).await.unwrap();
+    sqlx::raw_sql(include_str!("migrations/009_event_storage_pg.sql")).execute(&mut *migration).await.unwrap();
+    migration.commit().await.unwrap();
     let migrated = Db::connect("postgresql", &legacy_url).await.expect("explicitly converted database");
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&migrated.pool).await.unwrap();
     assert_eq!(after, before);
+    let typed_samples: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks_readable WHERE site_id='b' AND NOT ok AND NOT eligible AND status_code=0 AND detail=repeat('warning ',200)")
+        .fetch_one(&migrated.pool).await.unwrap();
+    assert_eq!(typed_samples, 1);
+    let typed_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_events_readable WHERE
+        (id='e1' AND kind='ddns_confirmed' AND from_ip=inet '192.0.2.21' AND to_ip=inet '2001:db8::2')
+        OR (id='e2' AND kind='future_kind' AND from_ip IS NULL AND from_origin='192.0.2.22' AND to_origin='candidate.example')")
+        .fetch_one(&migrated.pool).await.unwrap();
+    assert_eq!(typed_events, 2);
+    let wrong_writes: i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.views
+        WHERE table_schema='public' AND table_name IN ('op_checks_readable','op_events_readable')
+        AND (is_updatable<>'NO' OR is_insertable_into<>'NO')").fetch_one(&migrated.pool).await.unwrap();
+    assert_eq!(wrong_writes, 0);
+    let mut sample_tx=migrated.pool.begin().await.unwrap();
+    let current_ts=now();
+    let sample = |status_code, detail: &str| Sample { ts: current_ts, ok: false, eligible: true, latency: 18, status_code, detail: detail.into(), conditions: Vec::new() };
+    probe_pg::commit_checks(&mut sample_tx, "a", &[("@public".into(),sample(0,"unknown-transport")),("@public".into(),sample(503,"ignored duplicate"))]).await.unwrap();
+    sample_tx.commit().await.unwrap();
+    let matched: i64=sqlx::query_scalar("SELECT count(*) FROM op_checks_readable WHERE site_id='a'
+        AND ts=$1 AND status_code=0 AND NOT ok AND eligible AND detail='unknown-transport'")
+        .bind(current_ts).fetch_one(&migrated.pool).await.unwrap();
+    assert_eq!(matched,1);
 }
 
 
@@ -614,10 +655,14 @@ async fn timescaledb_reports_during_probe_retention() {
     assert_eq!(existing, 0, "only run on an empty application fixture");
     sqlx::query("INSERT INTO op_sites VALUES('load','r:load','{}','{}','{}',$1)")
         .bind(now()).execute(&db.pool).await.unwrap();
+    let series: i64 = sqlx::query_scalar("INSERT INTO op_probe_series(site_id,origin_id) VALUES ('load','@public') RETURNING id::BIGINT")
+        .fetch_one(&db.pool).await.unwrap();
+    let diagnostic: i64 = sqlx::query_scalar("INSERT INTO op_probe_diagnostic(value) VALUES ('') RETURNING id::BIGINT")
+        .fetch_one(&db.pool).await.unwrap();
     for cutoff in [now()-12000, now()-86400*60] {
-        sqlx::query("INSERT INTO op_checks
-            SELECT 'load','@public',$1+i,1,1,20,200,'' FROM generate_series(1,12000) i")
-            .bind(cutoff).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO op_checks(series_id,ts,ok,eligible,latency,status_code,diagnostic_id)
+            SELECT $2::INTEGER,$1+i,TRUE,TRUE,20,200,$3::INTEGER FROM generate_series(1,12000) i")
+            .bind(cutoff).bind(series).bind(diagnostic).execute(&db.pool).await.unwrap();
     }
     let mut readers = tokio::task::JoinSet::new();
     for _ in 0..4 {

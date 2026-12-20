@@ -89,7 +89,7 @@ async fn db_contract(kind:&str,url:&str){
     }).collect();
     db.commit(&s.id,&s.runtime,&expired_samples,&expired_events).await.unwrap();
     db.prune().await.unwrap();
-    let checks:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_checks WHERE site_id=$1").bind(&s.id).fetch_one(&db.pool).await.unwrap();
+    let checks:i64=sqlx::query_scalar(if kind=="postgresql" {"SELECT COUNT(*) FROM op_checks_readable WHERE site_id=$1"} else {"SELECT COUNT(*) FROM op_checks WHERE site_id=$1"}).bind(&s.id).fetch_one(&db.pool).await.unwrap();
     let events:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_events WHERE site_id=$1").bind(&s.id).fetch_one(&db.pool).await.unwrap();
     assert_eq!((checks,events),(104,102));
     db.delete(&s.id).await.unwrap();
