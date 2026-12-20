@@ -255,6 +255,9 @@ async fn dashboard_busy_http_and_probe_match() {
         assert_eq!(metrics.len(),if foreign{0}else{4});
         (t.elapsed().as_secs_f64()*1e3,metrics.iter().map(|m|m["total"].as_i64().unwrap()).sum())
     }
+    let profile=std::env::var("ORIGINPILOT_DASH_EVENTS_PROFILE").unwrap();
+    assert!(matches!(profile.as_str(),"rare"|"burst"));
+    let rare=profile=="rare";
     for (round,order) in [[false,true],[true,false]].into_iter().enumerate(){
         for enabled in order{
             let key=format!("ORIGINPILOT_FIXTURE_DASH_HTTP_{}_{}",round+1,if enabled{"ON"}else{"OFF"});
@@ -319,7 +322,7 @@ async fn dashboard_busy_http_and_probe_match() {
             let web=tokio::spawn(async move{axum::serve(tcp,router).await.unwrap();});
             let gate=Arc::new(Barrier::new(10)); // Main, four writers, four same-owner clients, distinct owner.
             let mut writers=tokio::task::JoinSet::new();
-            for mut site in sites {
+            for (writer_i,mut site) in sites.into_iter().enumerate(){
                 let gate=gate.clone();let db=db.clone();
                 writers.spawn(async move {
                     gate.wait().await;let start=Clock::now();let mut times=Vec::new();
@@ -332,7 +335,7 @@ async fn dashboard_busy_http_and_probe_match() {
                         })).collect::<Vec<_>>();
                         // Two durable transition bursts per writer; remaining raw cycles are quiet.
                         let mut events=Vec::new();
-                        if i==12||i==41 {
+                        if (rare && writer_i==0 && i==25) || (!rare && (i==12||i==41)) {
                             let mut event=Event::new(&site.id,if i==12{"origin_down"}else{"origin_up"},"synthetic durable transition");
                             event.ts=ts;events.push(event);
                         }
@@ -390,18 +393,20 @@ async fn dashboard_busy_http_and_probe_match() {
             while let Some(task)=writers.join_next().await{writers_ms.extend(task.unwrap());}
             assert_eq!(observers,4);assert_eq!(writers_ms.len(),220);
             assert!((4..=12).contains(&http.len()));
-            let activity:(i64,i64,i64,i64)=sqlx::query_as(
+            let activity:(i64,i64,i64,i64,i64)=sqlx::query_as(
                 "SELECT COALESCE(SUM(calls) FILTER(WHERE ltrim(lower(query)) LIKE 'insert into op_checks%'),0)::bigint,
                         COALESCE(SUM(calls) FILTER(WHERE lower(query) LIKE '%count(*) as total%sum(c.ok)%'),0)::bigint,
-                        COALESCE(SUM(shared_blks_hit),0)::bigint, COALESCE(SUM(shared_blks_read),0)::bigint
+                        COALESCE(SUM(shared_blks_hit),0)::bigint, COALESCE(SUM(shared_blks_read),0)::bigint,
+                        COALESCE(SUM(calls) FILTER(WHERE ltrim(lower(query)) LIKE 'insert into op_events%'),0)::bigint
                  FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())")
                 .fetch_one(&db.pool).await.unwrap();
             assert_eq!(activity.0,240);
+            assert_eq!(activity.4,if rare{1}else{8});
             assert!(activity.1>=http.len() as i64+4);
-            println!("ORIGINPILOT_DASHBOARD_HTTP_STATS round={} enabled={enabled} extension={} track={} probe_inserts={} metrics_calls={} shared_hits={} shared_reads={}",
-                round+1,pg_profile.2,pg_profile.1,activity.0,activity.1,activity.2,activity.3);
+            println!("ORIGINPILOT_DASHBOARD_HTTP_STATS profile={profile} round={} enabled={enabled} extension={} track={} probe_inserts={} metrics_calls={} shared_hits={} shared_reads={} durable_event_inserts={}",
+                round+1,pg_profile.2,pg_profile.1,activity.0,activity.1,activity.2,activity.3,activity.4);
             let slow=writers_ms.iter().filter(|&&ms|ms>25.0).count();
-            println!("ORIGINPILOT_DASHBOARD_HTTP_MATCH round={} enabled={enabled} writes_n={} p95_write_ms={:.3} writes_over_25ms={slow} http_n={} p95_http_ms={:.3}",
+            println!("ORIGINPILOT_DASHBOARD_HTTP_MATCH profile={profile} round={} enabled={enabled} writes_n={} p95_write_ms={:.3} writes_over_25ms={slow} http_n={} p95_http_ms={:.3}",
                 round+1,writers_ms.len(),p95_ms(&mut writers_ms),http.len(),p95_ms(&mut http));
             a.updates.stop();web.abort();notices.abort();let _=web.await;let _=notices.await;
         }
