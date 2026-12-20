@@ -9,9 +9,9 @@ import subprocess
 import sys
 from uuid import uuid4
 
-DB_HASH = "9a8b7aef2a2912254c945915c84ae2bd397d71f39ba3220451d2ad22c008b442"
-APP_FIXTURE_HASH = "fffde2ed0a8b9c8d1eab2a0eaef1923885fe5369f2d0798e258c7e4911cd2431"
-WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
+DB_HASH = "60f41ac72cf5155d199ab86f439062d724c1601de312f3a5425ab1c94f5ddef3"
+APP_FIXTURE_HASH = "cc00b2ce6be7f963e5c7da949f274a3c2d3de07cf201eef9fcddb680ba509114"
+WORKFLOW_HASH = "6fdb121cfac205b2422f9592670485c38220bbfbdd07ba832b18ece21d557956"
 
 def strict_url(value):
     p = urlsplit(value)
@@ -57,6 +57,13 @@ def create(stack, p, name, ts):
         assert psql(url,"SELECT extversion FROM pg_extension WHERE extname='timescaledb'") == "2.29.1"
     return url
 
+def create_profiled(stack, p, name):
+    assert re.fullmatch(r"op_ts_dash_http_(rare|burst)_[12]_(on|off)",name)
+    url=create(stack,p,name,True)
+    psql(url,"CREATE EXTENSION pg_stat_statements")
+    assert psql(url,"SELECT extversion FROM pg_extension WHERE extname='pg_stat_statements'")=="1.12"
+    return url
+
 def known_server(p, key, version):
     u = urlunsplit(p)
     actual = psql(u, "SELECT current_setting('data_directory')")
@@ -80,10 +87,11 @@ def cargo(selector, env):
                 # Emit only whitelisted progress categories, not DSNs or values.
                 print(line.split(":", 1)[0], flush=True)
         raise RuntimeError(f"exact application gate failed: {selector}")
-    if selector == "timescaledb_reports_during_probe_retention":
+    if selector in ("timescaledb_reports_during_probe_retention","dashboard_trigger_matched_write_and_read_latency","dashboard_busy_http_and_probe_match"):
         for line in p.stdout.splitlines():
-            if line.startswith("ORIGINPILOT_APP_CONCURRENT_PASS "):
-                print(line, flush=True)
+            marker=next((m for m in ("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ","ORIGINPILOT_DASHBOARD_WAIT_AB ","ORIGINPILOT_DASHBOARD_HTTP_MATCH ","ORIGINPILOT_DASHBOARD_HTTP_STATS ") if m in line),None)
+            if marker:
+                print(marker+line.split(marker,1)[1], flush=True)
 
 def main():
     if not __debug__:
@@ -131,6 +139,19 @@ def main():
             cargo("timescaledb_reports_during_probe_retention",{
                 "ORIGINPILOT_FIXTURE_FRESH": create(report,ts,"op_ts_fresh",True),
             })
+        with ExitStack() as dash:
+            cargo("dashboard_trigger_matched_write_and_read_latency",{
+                "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
+                **{f"ORIGINPILOT_FIXTURE_DASHBOARD_{n}_{mode}":create(dash,ts,f"op_ts_dashboard_{n}_{mode.lower()}",True)
+                   for n in (1,2) for mode in ("OFF","ON")},
+            })
+        for profile in ("burst","rare"):
+            with ExitStack() as busy:
+                cargo("dashboard_busy_http_and_probe_match",{
+                    "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data, "ORIGINPILOT_DASH_EVENTS_PROFILE":profile,
+                    **{f"ORIGINPILOT_FIXTURE_DASH_HTTP_{n}_{mode}":create_profiled(busy,ts,f"op_ts_dash_http_{profile}_{n}_{mode.lower()}")
+                       for n in (1,2) for mode in ("OFF","ON")},
+                })
         suffix = uuid4().hex[:12]
         cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
                 "ORIGINPILOT_TEST_COLD_ONE":create(stack,ts,"originpilot_fixture_one_"+suffix,True),

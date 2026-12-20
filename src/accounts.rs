@@ -32,6 +32,14 @@ async fn session_user(a:&App,h:&HeaderMap)->Result<String,ApiError>{
         .bind(digest.as_slice()).bind(now()).fetch_optional(&a.bootstrap).await?
         .ok_or_else(||error(StatusCode::UNAUTHORIZED,"请先登录"))
 }
+pub async fn dashboard_session(a:&App,h:&HeaderMap)->Result<(String,i64),ApiError>{
+    let digest=session_id(h).and_then(session_digest).ok_or_else(||error(StatusCode::UNAUTHORIZED,"请先登录"))?;
+    let (user,expires)=sqlx::query_as::<_,(String,i64)>("SELECT username,expires_at FROM op_auth_sessions WHERE token_digest=$1 AND expires_at>$2")
+        .bind(digest.as_slice()).bind(now()).fetch_optional(&a.bootstrap).await?
+        .ok_or_else(||error(StatusCode::UNAUTHORIZED,"请先登录"))?;
+    if !is_active(a,&user).await?{return Err(error(StatusCode::UNAUTHORIZED,"请先登录"))}
+    Ok((user,expires))
+}
 pub async fn is_active(a:&App,user:&str)->Result<bool,sqlx::Error>{
     if user==ADMIN{return Ok(true)}
     if !crate::features::enabled("accounts"){return Ok(false)}
