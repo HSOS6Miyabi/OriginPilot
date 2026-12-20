@@ -139,14 +139,19 @@ def run(binary,dsn):
             wait(lambda:listener() not in (None,pid),12)
             wait(lambda:hit_count()>quiet,8)
             api('/sites/'+site+'/enable','PUT',{'enabled':False})
-            # The admin site is disabled; only the active member's site can produce the next isolated probe.
+            # Members cannot reach loopback or nonstandard ports. Validate the real
+            # scheduled and durable denied probe instead of weakening destination policy.
+            def member_samples():
+                return observer.execute("SELECT count(*),count(*) FILTER(WHERE status_code<>0) FROM op_checks WHERE site_id='idle-member-site'").fetchone()
+            assert member_samples()==(0,0)
             after_admin=hit_count()
             mutate(True,'idle-member-site')
-            wait(lambda:hit_count()>after_admin,8)
+            wait(lambda:member_samples()[0]>=2,8)
+            assert member_samples()[1]==0 and hit_count()==after_admin
             api('/accounts/schedule-member','PUT',{'enabled':False})
-            after_member=hit_count()
+            after_member=member_samples()
             time.sleep(5.5)
-            assert hit_count()==after_member,'member site continued probing after confirmed owner disable'
+            assert member_samples()==after_member and hit_count()==after_admin, 'member site continued probing after confirmed owner disable'
             print(f'scheduler native: 63s idle schedule scans=0, account scans=0, probes=0; committed independent writer enabled actual probe; listener PID changed and fresh snapshot resumed; confirmed site and owner disable quiet. writes via separate process, one scheduler.',flush=True)
 
 
