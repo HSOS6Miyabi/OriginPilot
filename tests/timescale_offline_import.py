@@ -167,7 +167,7 @@ def exercise(binary, url, root, copied_business):
         assert pg.execute("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES(%s,'admin',%s) RETURNING id",
                           (bytes(32),instant+120)).fetchone()==(43,)
     start(binary,root,url,session,passwords)
-    start(binary,root,url,session)
+    start(binary,root,url,session,passwords)
     assert before=={p:fingerprint(p.read_bytes()) for p in before}
 
 if __name__=="__main__":
