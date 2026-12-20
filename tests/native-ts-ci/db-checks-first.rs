@@ -6,7 +6,7 @@
 #[ignore = "requires isolated scratch native TimescaleDB on loopback"]
 async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
     use std::{env::var, sync::Arc, time::Duration};
-    sqlx::any::install_default_drivers();
+    // PgPoolOptions uses the application PostgreSQL driver.
     let expected_data = var("ORIGINPILOT_TEST_DATA_DIRECTORY").expect("fixture data directory");
     for (var_name, is_split) in [("ORIGINPILOT_TEST_COLD_ONE", false), ("ORIGINPILOT_TEST_COLD_SPLIT", true)] {
         let url: url::Url = var(var_name).expect("fixture DB URL").parse().expect("URL");
@@ -15,7 +15,7 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
         assert!(url.port().is_some());
         let db_name = url.path().trim_start_matches('/');
         assert!(db_name.starts_with("originpilot_fixture_") && db_name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
-        let guard = AnyPoolOptions::new().max_connections(1).connect(url.as_str()).await.expect("loopback fixture only");
+        let guard = PgPoolOptions::new().max_connections(1).connect(url.as_str()).await.expect("loopback fixture only");
         let data: String = sqlx::query_scalar("SELECT current_setting('data_directory')").fetch_one(&guard).await.unwrap();
         assert_eq!(data, expected_data, "refuse to modify another database server");
         let engine: String = sqlx::query_scalar("SELECT current_setting('server_version_num')||'|'||extversion FROM pg_extension WHERE extname='timescaledb'").fetch_one(&guard).await.unwrap();
@@ -23,7 +23,7 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
         let clean: bool = sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NULL").fetch_one(&guard).await.unwrap();
         assert!(clean, "database must be new");
         guard.close().await;
-        let db = Db::connect("postgresql", url.as_str()).await.expect("mandatory Timescale bootstrap");
+        let db = Db::connect(url.as_str()).await.expect("mandatory Timescale bootstrap");
         let absent: i64 = sqlx::query_scalar("SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_schema='public' AND hypertable_name='op_checks'").fetch_one(&db.pool).await.unwrap();
         assert_eq!(absent, 0);
         for n in 0..8 {
