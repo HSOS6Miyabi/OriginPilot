@@ -72,7 +72,10 @@ def run(binary,dsn):
             if cookie:headers['cookie']=cookie
             request=urllib.request.Request(f'http://127.0.0.1:{port}/api{path}',
                data=json.dumps(data).encode() if data is not None else None,headers=headers,method=method)
-            with opener.open(request,timeout=8) as response:return json.load(response),response.headers
+            try:
+                with opener.open(request,timeout=8) as response:return json.load(response),response.headers
+            except urllib.error.HTTPError as response:
+                raise AssertionError((path.partition('?')[0],response.code,response.read(512).decode(errors='replace'))) from None
         output=stack.enter_context(open(root/'app.log','w+'))
         process=subprocess.Popen([binary],env=env,stdout=output,stderr=output)
         def stop():
@@ -89,7 +92,7 @@ def run(binary,dsn):
         _,heads=api('/login','POST',{'username':'admin','password':PASSWORD})
         cookie=heads['Set-Cookie'].split(';',1)[0]
         api('/accounts','POST',{'username':'schedule-member','password':'isolated-only-member-password'})
-        cfg={'name':'schedule test','website':'Fixture','domain':'www.example.invalid','provider':'edgeone','mode':'simulation',
+        cfg={'name':'schedule test','website':'Fixture','domain':'edge.example.invalid','provider':'edgeone','mode':'simulation',
              'enabled':False,'zone_id':'schedule-native','region':'cn-hangzhou','interval':5,'timeout':2,
              'failure_count':1,'recovery_count':1,'dwell_seconds':0,'recovery_seconds':0,'retry_seconds':10,'confirm_seconds':30,
              'public_url':'','origins':[]}
