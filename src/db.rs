@@ -115,7 +115,8 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
-const SCHEMA_VERSION:i64=9;
+const SQLITE_SCHEMA_VERSION:i64=7;
+const POSTGRES_SCHEMA_VERSION:i64=9;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -157,6 +158,7 @@ async fn execute_typed_migration(
 }
 
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
+    let schema_version=if kind=="postgresql"{POSTGRES_SCHEMA_VERSION}else{SQLITE_SCHEMA_VERSION};
     let mut tx=pool.begin().await?;
     let fresh_timescale = if kind=="postgresql" {
         sqlx::query("SELECT pg_advisory_xact_lock(418027310214)").execute(&mut *tx).await?;
@@ -167,7 +169,7 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS op_schema_version (id BIGINT PRIMARY KEY CHECK (id=1), version BIGINT NOT NULL)").execute(&mut *tx).await?;
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
-    ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
+    ensure!((0..=schema_version).contains(&version),"数据库结构版本高于当前程序支持的版本");
     ensure!(!fresh_timescale || version==0,"OriginPilot schema is missing public.op_checks");
     for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql")),(4,include_str!("migrations/004_public_metrics_index.sql")),(5,include_str!("migrations/005_public_metrics_covering_index.sql")),(6,include_str!("migrations/006_site_owners.sql"))] {
         if version<number {
@@ -198,9 +200,9 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
         execute_typed_migration(&mut tx, include_str!("migrations/008_probe_storage_pg.sql")).await?;
         execute_typed_migration(&mut tx, include_str!("migrations/009_event_storage_pg.sql")).await?;
     } else if kind=="postgresql" {
-        ensure!(version>=9,"stop all OriginPilot writers and run the typed storage migrations before starting; see ops/postgres/README.md");
+        ensure!(version>=POSTGRES_SCHEMA_VERSION,"stop all OriginPilot writers and run the typed storage migrations before starting; see ops/postgres/README.md");
     }
-    sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
+    sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(schema_version).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -64,7 +64,7 @@ CREATE TABLE public.op_checks_v8 (
 -- op:statement
 
 SELECT create_hypertable('public.op_checks_v8'::regclass,
-  by_range('ts', d.integer_interval), create_default_indexes=>FALSE)
+  by_range('ts', d.integer_interval), create_default_indexes=>FALSE)::TEXT
 FROM timescaledb_information.dimensions d
 WHERE d.hypertable_schema='public' AND d.hypertable_name='op_checks' AND d.dimension_number=1;
 -- op:statement

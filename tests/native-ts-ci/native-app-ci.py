@@ -9,7 +9,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
-DB_HASH = "d1ef49641091a09bf9b7b9b804af20554156da750728c3beb33cda9d0bb280ef"
+DB_HASH = "3b61c1de2f413169af01fdf75eff2b5522a99cd6bb2abf97bce92f05ecce76ce"
 APP_FIXTURE_HASH = "fffde2ed0a8b9c8d1eab2a0eaef1923885fe5369f2d0798e258c7e4911cd2431"
 WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
 
@@ -85,6 +85,33 @@ def cargo(selector, env):
             if line.startswith("ORIGINPILOT_APP_CONCURRENT_PASS "):
                 print(line, flush=True)
 
+def typed_storage_fixture(stack, ts):
+    fixture = create(stack, ts, "op7_typed_fixture_" + uuid4().hex[:12], True)
+    url = urlsplit(fixture)
+    src = Path(__file__).resolve().with_name("typed-storage-fixture.sql")
+    # The target was just created by this runner and pinned to the loopback
+    # Timescale container. The SQL independently rejects other DBs.
+    p = subprocess.run(
+        ["psql", "-X", "-qAt", "-w", "-v", "ON_ERROR_STOP=1", "-f", str(src)],
+        env={**engine_identity(), "PGHOST": url.hostname, "PGPORT": str(url.port),
+             "PGUSER": unquote(url.username), "PGPASSWORD": unquote(url.password),
+             "PGDATABASE": url.path[1:], "PGCONNECT_TIMEOUT": "3",
+             "PGOPTIONS": "-c statement_timeout=30000 -c lock_timeout=3000"},
+        capture_output=True, text=True, timeout=180,
+    )
+    if p.returncode:
+        for line in p.stderr.splitlines():
+            if re.fullmatch(r".*/typed-storage-fixture\.sql:\d+: ERROR:.*", line):
+                print(line.rsplit("/", 1)[-1][:240], flush=True)
+        raise RuntimeError(f"typed storage fixture failed ({p.returncode})")
+    sizes = re.findall(r"(?m)^(before|after)\|(\d+)\|(\d+)$", p.stdout)
+    plans = re.findall(r"(?m)^(before|after)\|(public|report)\|(11)\|([0-9.]+)\|([0-9.]+)$", p.stdout)
+    assert len(sizes) == 2 and len(plans) == 4
+    for stage, size, idx in sizes:
+        print(f"OP7_TYPED_STORAGE_BYTES stage={stage} all={size} index={idx}", flush=True)
+    for stage, query, count, p95, blocks in plans:
+        print(f"OP7_TYPED_STORAGE_QUERY stage={stage} query={query} samples={count} p95_ms={p95} median_shared_blocks={blocks}", flush=True)
+
 def main():
     if not __debug__:
         raise RuntimeError("runner refuses Python optimization that removes guards")
@@ -116,6 +143,7 @@ def main():
     assert psql(urlunsplit(plain),"SELECT EXISTS(SELECT 1 FROM pg_available_extensions WHERE name='timescaledb')") == "f"
 
     with ExitStack() as stack:
+        typed_storage_fixture(stack, ts)
         stack.callback(source.write_bytes, before)
         body = body.replace(b"\n", b"\r\n")  # same exact baseline newline mode
         source.write_bytes(before + b"\r\n" + body)
