@@ -25,6 +25,8 @@ def verify_theme(browser, base, screenshots=None):
             elif path == "logout":
                 state["authenticated"] = False
                 data = {"ok": True}
+            elif path == "overview/updates":
+                return route.fulfill(status=200, content_type="text/event-stream", body=": offline fixture\n\n")
             elif path == "overview":
                 data = {"sites": [], "metrics": [], "events": [], "database": "sqlite",
                         "username": "admin", "is_admin": True}
