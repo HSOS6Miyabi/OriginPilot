@@ -75,3 +75,32 @@ DROP TRIGGER IF EXISTS op_auth_revoke_admin ON op_auth_admin;
 CREATE TRIGGER op_auth_revoke_admin
 AFTER UPDATE OF password_hash OR DELETE ON op_auth_admin
 FOR EACH ROW EXECUTE FUNCTION op_auth_revoke_admin();
+
+-- op:statement
+CREATE OR REPLACE FUNCTION op_notification_wake() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $function$
+BEGIN
+  PERFORM pg_notify('op_notification_wake', '');
+  RETURN NULL;
+END;
+$function$;
+-- op:statement
+DROP TRIGGER IF EXISTS op_notification_wake_enqueue ON op_notification_outbox;
+-- op:statement
+CREATE TRIGGER op_notification_wake_enqueue AFTER INSERT ON op_notification_outbox
+FOR EACH STATEMENT EXECUTE FUNCTION op_notification_wake();
+-- op:statement
+DROP TRIGGER IF EXISTS op_notification_wake_settings ON op_notification_settings;
+-- op:statement
+CREATE TRIGGER op_notification_wake_settings AFTER UPDATE OF config,secret ON op_notification_settings
+FOR EACH STATEMENT EXECUTE FUNCTION op_notification_wake();
+-- op:statement
+DROP TRIGGER IF EXISTS op_notification_wake_runtime ON op_feature_settings;
+-- op:statement
+CREATE TRIGGER op_notification_wake_runtime AFTER UPDATE OF disabled ON op_feature_settings
+FOR EACH STATEMENT EXECUTE FUNCTION op_notification_wake();
+-- op:statement
+DROP TRIGGER IF EXISTS op_notification_wake_setup ON op_auth_admin;
+-- op:statement
+CREATE TRIGGER op_notification_wake_setup AFTER INSERT ON op_auth_admin
+FOR EACH STATEMENT EXECUTE FUNCTION op_notification_wake();

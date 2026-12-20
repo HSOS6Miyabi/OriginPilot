@@ -26,6 +26,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 15
     env:
       OP_TS_TEST_CONTROL_URL: postgres://postgres:op-ci-local-only@postgres:5432/postgres
+      TEST_POSTGRES_URL: postgres://postgres:op-ci-local-only@postgres:5432/postgres
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +41,11 @@ jobs:
           cargo check --release --bin originpilot
           cargo tree --edges normal --no-default-features > /tmp/op-runtime-deps
           ! grep -F sqlx-sqlite /tmp/op-runtime-deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regenerated-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
       - name: Verify native TimescaleDB behavioral contracts
         run: cargo test --release -- --nocapture
       - name: Verify real restart, rejected backends, and offline migration

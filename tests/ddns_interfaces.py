@@ -9,7 +9,7 @@ import os
 import pathlib
 import shutil
 import socket
-import sqlite3
+import psycopg
 import subprocess
 import sys
 import tempfile
@@ -28,14 +28,14 @@ def linux_enumeration_denied():
         return False
     return ctypes.get_errno() in (errno.EPERM,errno.EACCES)
 
-def test(binary):
+def test(binary,db_url):
     password = 'isolated-ddns-test-password'
     with tempfile.TemporaryDirectory() as root:
         root = pathlib.Path(root)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
-        extra = {'ORIGINPILOT_DATA': str(root), 'ORIGINPILOT_LISTEN': f'127.0.0.1:{port}'}
+        extra = {'ORIGINPILOT_DATABASE_URL':db_url,'ORIGINPILOT_DATA': str(root), 'ORIGINPILOT_LISTEN': f'127.0.0.1:{port}'}
         env = {k:v for k,v in os.environ.items() if not k.startswith('ORIGINPILOT_')}
         with (root/'isolated.log').open('w+') as log:
             proc = subprocess.Popen([str(pathlib.Path(binary).resolve())], env={**env, **extra}, stdout=log,stderr=log)
@@ -62,7 +62,7 @@ def test(binary):
                         assert proc.poll() is None
                         time.sleep(.1)
                 assert set(anonymous(endpoint, expected=401)[0])=={'error'}
-                admin('/api/setup','POST',{'token':(root/'setup-token').read_text(),'password':password,'db_kind':'sqlite','db_url':''})
+                admin('/api/setup','POST',{'token':(root/'setup-token').read_text(),'password':password})
                 denied=linux_enumeration_denied()
                 http_status=503 if denied else 200
                 registry,headers=admin(endpoint,expected=http_status)
@@ -98,8 +98,8 @@ def test(binary):
                 assert set(anonymous(endpoint,expected=401)[0])=={'error'}
                 admin('/api/features','PUT',{'disabled':[]})
                 assert admin(endpoint,expected=http_status)[0]==registry
-                with sqlite3.connect(root/'installation.sqlite') as db:
-                    db.execute("UPDATE auth_sessions SET expires_at=0 WHERE username='admin'")
+                with psycopg.connect(db_url) as db:
+                    db.execute("UPDATE op_auth_sessions SET expires_at=0 WHERE username='admin'")
                 assert set(admin(endpoint,expected=401)[0])=={'error'}
                 print('DDNS interface HTTP: admin-only, DDNS feature gate and expired-session rejection passed',flush=True)
             except BaseException:
@@ -113,4 +113,6 @@ def test(binary):
                 except subprocess.TimeoutExpired: proc.kill();proc.wait()
 
 if __name__=='__main__':
-    test(sys.argv[1])
+    from timescale_fixture import timescale_database
+    with timescale_database(os.environ["TEST_POSTGRES_URL"],"interfaces") as url:
+        test(sys.argv[1],url)

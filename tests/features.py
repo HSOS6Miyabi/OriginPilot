@@ -11,18 +11,19 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from timescale_fixture import timescale_database
 
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 command = [*sys.argv[2:], binary]
 names = "monitor,simulation,automatic,ddns,public_monitor,origin_groups,manual_checks,cloud_verify,discovery,reports,notifications,accounts,registration".split(",")
 disabled = "discovery,ddns"
-with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as log:
+with timescale_database(os.environ["TEST_POSTGRES_URL"],"features") as db_url, tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as log:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = dict(os.environ, ORIGINPILOT_DATA=root,
                ORIGINPILOT_LISTEN=f"127.0.0.1:{port}",
-               ORIGINPILOT_DATABASE_URL=f"sqlite://{root}/db.sqlite",
+               ORIGINPILOT_DATABASE_URL=db_url,
                ORIGINPILOT_ADMIN_PASSWORD="router-test-password",
                ORIGINPILOT_DISABLE_FEATURES=disabled)
     p = subprocess.Popen(command, env=env, stdout=log, stderr=log)

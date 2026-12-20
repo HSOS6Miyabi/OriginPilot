@@ -7,7 +7,7 @@ import json
 import os
 import pathlib
 import socket
-import sqlite3
+import psycopg
 import subprocess
 import tempfile
 import time
@@ -21,7 +21,7 @@ USER = 'test-member-password-1'
 USER_NEW = 'test-member-password-2'
 
 
-def test(binary, kind, postgres_url='', previous_binary=None):
+def test(binary,kind,postgres_url):
     with tempfile.TemporaryDirectory(prefix='originpilot-session-test-') as work, socket.socket() as port_socket:
         port_socket.bind(('127.0.0.1', 0))
         port = port_socket.getsockname()[1]
@@ -29,7 +29,7 @@ def test(binary, kind, postgres_url='', previous_binary=None):
         root = pathlib.Path(work)
         url = f'http://127.0.0.1:{port}'
         env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGINPILOT_')}
-        env.update(ORIGINPILOT_DATA=str(root), ORIGINPILOT_LISTEN=f'127.0.0.1:{port}', RUST_LOG='error')
+        env.update(ORIGINPILOT_DATA=str(root), ORIGINPILOT_DATABASE_URL=postgres_url, ORIGINPILOT_LISTEN=f'127.0.0.1:{port}', RUST_LOG='error')
         unset = object()
 
         def client(jar=None):
@@ -100,11 +100,11 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                 assert value.get('username') == user, (kind, value)
 
             def database():
-                return sqlite3.connect(root / 'installation.sqlite', timeout=5)
+                return psycopg.connect(postgres_url,connect_timeout=5)
 
             def stored(raw):
                 with database() as db:
-                    return db.execute('SELECT expires_at FROM auth_sessions WHERE token_digest=?',
+                    return db.execute('SELECT expires_at FROM op_auth_sessions WHERE token_digest=%s',
                                       (hashlib.sha256(raw.encode()).digest(),)).fetchone()
 
             def cookie_attributes(header, age=None, secure=False):
@@ -117,24 +117,14 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                     assert f'max-age={age}' in attributes
 
             try:
-                assert not start(executable=previous_binary or binary)['initialized']
+                assert not start()['initialized']
                 setup_jar = http.cookiejar.CookieJar()
                 setup = client(setup_jar)
                 token = (root / 'setup-token').read_text()
                 _, setup_headers = api('/setup', 'POST', {
-                    'token': token, 'password': ADMIN, 'db_kind': kind, 'db_url': postgres_url,
+                    'token': token, 'password': ADMIN,
                 }, browser=setup)
-                if previous_binary:
-                    old_cookie = setup_headers['Set-Cookie'].split(';',1)[0].split('=',1)[1]
-                    cookie_attributes(setup_headers['Set-Cookie'], age=86400)
-                    active(old_cookie, 'admin')
-                    with database() as db:
-                        assert db.execute("SELECT count(*) FROM sqlite_master WHERE name='auth_sessions'").fetchone()[0] == 0
-                    stop()
-                    assert start()['initialized']  # upgraded without a new setup or credentials
-                    active(old_cookie)            # old RAM-only sessions cannot be migrated
-                else:
-                    cookie_attributes(setup_headers['Set-Cookie'])
+                cookie_attributes(setup_headers['Set-Cookie'])
                 ordinary_jar = http.cookiejar.MozillaCookieJar(str(root / 'ordinary.cookies'))
                 remembered_jar = http.cookiejar.MozillaCookieJar(str(root / 'remembered.cookies'))
                 ordinary = client(ordinary_jar)
@@ -148,7 +138,7 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                 assert before + 2592000 <= stored(long)[0] <= int(time.time()) + 2592000
                 assert len(regular) == len(long) == 64 and regular != long
                 with database() as db:
-                    for digest, in db.execute('SELECT token_digest FROM auth_sessions'):
+                    for digest, in db.execute('SELECT token_digest FROM op_auth_sessions'):
                         assert isinstance(digest, bytes) and len(digest) == 32
 
                 # Abrupt process replacement, same persisted data and address.
@@ -157,8 +147,8 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                 stop(force=True)
                 time.sleep(1.05)  # cross a whole-second expiry clock tick
                 assert start()['initialized'] and process.pid != old_pid
-                assert api('/overview', browser=ordinary)[0]['database'] in {'sqlite','postgresql'}
-                assert api('/overview', browser=remembered)[0]['database'] in {'sqlite','postgresql'}
+                assert api('/overview', browser=ordinary)[0]['database'] =='postgresql'
+                assert api('/overview', browser=remembered)[0]['database'] =='postgresql'
                 active(regular, 'admin')
                 active(long, 'admin')
                 assert before_restart_expiry == (stored(regular)[0], stored(long)[0])
@@ -208,7 +198,7 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                 login('admin', ADMIN, expected=401)
                 privileged, _ = login('admin', ADMIN_NEW, True)
                 with database() as db:
-                    db.execute('UPDATE auth_sessions SET expires_at=? WHERE token_digest=?',
+                    db.execute('UPDATE op_auth_sessions SET expires_at=%s WHERE token_digest=%s',
                                (int(time.time())-1,hashlib.sha256(privileged.encode()).digest()))
                 active(privileged)
                 latest, _ = login('admin', ADMIN_NEW)
@@ -218,7 +208,7 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                 # Count/ordering cap across fixed and browser-session cookie modes.
                 issued = [login('admin', ADMIN_NEW, i%2==0)[0] for i in range(17)]
                 with database() as db:
-                    assert db.execute('SELECT count(*) FROM auth_sessions WHERE username=?',
+                    assert db.execute('SELECT count(*) FROM op_auth_sessions WHERE username=%s',
                                       ('admin',)).fetchone()[0] == 16
                 active(latest)
                 active(issued[0])
@@ -237,7 +227,7 @@ def test(binary, kind, postgres_url='', previous_binary=None):
                 active(issued[-1], 'admin')
                 # Database failure is a service error, never "not signed in".
                 with database() as db:
-                    db.execute('DROP TABLE auth_sessions')
+                    db.execute('DROP TABLE op_auth_sessions')
                 api('/status',cookie=issued[-1],expected=500)
                 print(f'{kind}: real process replacement, cookie policy, expiry, cap and revocations passed', flush=True)
             finally:
@@ -246,13 +236,7 @@ def test(binary, kind, postgres_url='', previous_binary=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('binary', type=lambda p: str(pathlib.Path(p).resolve(strict=True)))
-    parser.add_argument('--postgres-url')
-    parser.add_argument('--previous-binary', type=lambda p: str(pathlib.Path(p).resolve(strict=True)),
-                        help='optional previous RAM-only build for a real in-place upgrade test')
-    args = parser.parse_args()
-    test(args.binary, 'sqlite', previous_binary=args.previous_binary)
-    if args.postgres_url:
-        parsed = urllib.parse.urlparse(args.postgres_url)
-        if parsed.scheme not in ('postgres', 'postgresql') or parsed.hostname not in ('127.0.0.1','::1','localhost'):
-            parser.error('use a disposable loopback PostgreSQL database')
-        test(args.binary, 'postgresql', args.postgres_url, args.previous_binary)
+    args=parser.parse_args()
+    from timescale_fixture import timescale_database
+    with timescale_database(os.environ["TEST_POSTGRES_URL"],"sessions") as url:
+        test(args.binary,"postgresql",url)
