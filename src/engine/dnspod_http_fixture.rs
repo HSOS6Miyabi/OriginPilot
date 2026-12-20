@@ -121,7 +121,7 @@ async fn make_app(db:Db)->Arc<App> {
         registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(1)),
         site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(1),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),
         prober:Prober::new().unwrap(),cloud_client:client_builder().timeout(Duration::from_secs(3)).build().unwrap(),
-        cloud_permits:Semaphore::new(1),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new(),
+        cloud_permits:Semaphore::new(1),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new(),updates:crate::dashboard_updates::Updates::new(),
     })
 }
 
