@@ -98,7 +98,8 @@ pub fn require_config(cfg:&Config)->Result<()>{
     Ok(())
 }
 fn route_feature(path:&str)->Option<&'static str>{
-    if path=="/api/discover"{Some("discovery")}
+    if path=="/api/history/events" || (path.starts_with("/api/sites/")&&path.ends_with("/history/checks")){Some("reports")}
+    else if path=="/api/discover"{Some("discovery")}
     else if path=="/api/notifications"||path.starts_with("/api/notifications/"){Some("notifications")}
     else if path=="/api/accounts"||path.starts_with("/api/accounts/"){Some("accounts")}
     else if matches!(path,"/api/register"|"/api/registration"){Some("registration")}
