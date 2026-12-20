@@ -9,8 +9,8 @@ import subprocess
 import sys
 from uuid import uuid4
 
-DB_HASH = "3b61c1de2f413169af01fdf75eff2b5522a99cd6bb2abf97bce92f05ecce76ce"
-APP_FIXTURE_HASH = "eb6ed19d41614bf9f236c6f36e459377e56b230f88c35e8f72a33eb132a170a4"
+DB_HASH = "742f6b3be273b43b68a1e40e67d53424150053912241d9eb02cc6f237e8f3e8f"
+APP_FIXTURE_HASH = "b51c2a0562c9ef0824d3daf2475a441c22275b3cae8219786132df2af11b9e3a"
 WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
 
 def strict_url(value):
@@ -82,9 +82,9 @@ def cargo(selector, env):
                 # Emit only whitelisted progress categories, not DSNs or values.
                 print(line.split(":", 1)[0], flush=True)
         raise RuntimeError(f"exact application gate failed: {selector}")
-    if selector == "timescaledb_reports_during_probe_retention":
+    if selector in ("timescaledb_reports_during_probe_retention","timescaledb_compare_legacy_typed_hot_writes"):
         for line in p.stdout.splitlines():
-            if line.startswith("ORIGINPILOT_APP_CONCURRENT_PASS "):
+            if line.startswith(("ORIGINPILOT_APP_CONCURRENT_PASS ","OP7_TYPED_WRITE_P95 ")):
                 print(line, flush=True)
 
 def typed_storage_fixture(stack, ts):
@@ -160,6 +160,13 @@ def main():
         with ExitStack() as report:
             cargo("timescaledb_reports_during_probe_retention",{
                 "ORIGINPILOT_FIXTURE_FRESH": create(report,ts,"op_ts_fresh",True),
+            })
+        with ExitStack() as writes:
+            suffix = uuid4().hex[:12]
+            cargo("timescaledb_compare_legacy_typed_hot_writes", {
+                "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
+                "ORIGINPILOT_TYPED_COMPARE_LEGACY":create(writes,ts,"op7_write_fixture_legacy_"+suffix,True),
+                "ORIGINPILOT_TYPED_COMPARE_TYPED":create(writes,ts,"op7_write_fixture_typed_"+suffix,True),
             })
         suffix = uuid4().hex[:12]
         cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,

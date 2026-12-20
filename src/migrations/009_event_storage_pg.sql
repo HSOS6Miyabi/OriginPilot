@@ -18,17 +18,36 @@ BEGIN
 END;
 $migration$;
 -- op:statement
-CREATE TYPE public.op_event_kind AS ENUM (
-  'all_down','cloud_error','cloud_observed',
-  'origin_down','origin_suppressed','origin_unknown','origin_up',
-  'public_down','public_up',
-  'switch_accepted','switch_confirmed','switch_deferred','switch_error',
-  'switch_requested','switch_simulated','switch_timeout',
-  'ddns_confirmed','ddns_error','ddns_requested','ddns_timeout'
+CREATE TABLE public.op_event_kind_catalog (
+  id SMALLINT PRIMARY KEY CHECK (id>0),
+  name TEXT COLLATE "C" NOT NULL UNIQUE
 );
 -- op:statement
+-- Existing IDs are stable. Assign new IDs here rather than reordering them.
+INSERT INTO public.op_event_kind_catalog(id,name) VALUES
+  (1,'all_down'),
+  (2,'cloud_error'),
+  (3,'cloud_observed'),
+  (4,'origin_down'),
+  (5,'origin_suppressed'),
+  (6,'origin_unknown'),
+  (7,'origin_up'),
+  (8,'public_down'),
+  (9,'public_up'),
+  (10,'switch_accepted'),
+  (11,'switch_confirmed'),
+  (12,'switch_deferred'),
+  (13,'switch_error'),
+  (14,'switch_requested'),
+  (15,'switch_simulated'),
+  (16,'switch_timeout'),
+  (17,'ddns_confirmed'),
+  (18,'ddns_error'),
+  (19,'ddns_requested'),
+  (20,'ddns_timeout');
+-- op:statement
 ALTER TABLE public.op_events
-  ADD COLUMN kind_code public.op_event_kind,
+  ADD COLUMN kind_code SMALLINT REFERENCES public.op_event_kind_catalog(id),
   ADD COLUMN from_ip INET,
   ADD COLUMN to_ip INET,
   ADD CONSTRAINT op_event_kind_store_once CHECK (kind_code IS NULL OR kind=''),
@@ -53,13 +72,11 @@ $ip$;
 CREATE FUNCTION public.op_event_structure() RETURNS TRIGGER LANGUAGE plpgsql
 SET search_path=pg_catalog,public AS $store$
 BEGIN
-  NEW.kind_code := CASE
-    WHEN NEW.kind = ANY(enum_range(NULL::public.op_event_kind)::TEXT[])
-    THEN NEW.kind::public.op_event_kind
-  END;
+  SELECT k.id INTO NEW.kind_code FROM public.op_event_kind_catalog k
+  WHERE k.name=NEW.kind COLLATE "C";
   NEW.from_ip := NULL;
   NEW.to_ip := NULL;
-  IF NEW.kind_code IN ('ddns_confirmed','ddns_error','ddns_requested','ddns_timeout') THEN
+  IF NEW.kind IN ('ddns_confirmed','ddns_error','ddns_requested','ddns_timeout') THEN
     NEW.from_ip := public.op_ddns_event_ip(NEW.from_origin);
     NEW.to_ip := public.op_ddns_event_ip(NEW.to_origin);
     -- inet canonicalizes spelling. Keep the original only when the API would change.
@@ -90,7 +107,8 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_temp.op_events_v9_parity old
     JOIN public.op_events e USING(id)
-    WHERE (COALESCE(e.kind_code::TEXT,e.kind),
+    LEFT JOIN public.op_event_kind_catalog k ON k.id=e.kind_code
+    WHERE (COALESCE(k.name,e.kind),
            COALESCE(NULLIF(e.from_origin,''),host(e.from_ip),''),
            COALESCE(NULLIF(e.to_origin,''),host(e.to_ip),''))
       IS DISTINCT FROM (old.kind,old.from_origin,old.to_origin)
@@ -101,7 +119,7 @@ END;
 $parity$;
 -- op:statement
 -- The invoker must already have permission to read the underlying columns.
--- OFFSET 0 makes the inspection views non-updatable.
+-- An ordinary join view is intrinsically read-only and keeps predicates pushable.
 CREATE VIEW public.op_checks_readable WITH (security_invoker=true) AS
 SELECT s.site_id,s.origin_id,c.ts,
        CASE WHEN c.ts BETWEEN -62135596800 AND 253402300799
@@ -110,18 +128,17 @@ SELECT s.site_id,s.origin_id,c.ts,
        COALESCE(d.value,c.diagnostic_long) AS detail
 FROM public.op_checks c
 JOIN public.op_probe_series s ON s.id=c.series_id
-LEFT JOIN public.op_probe_diagnostic d ON d.id=c.diagnostic_id
-OFFSET 0;
+LEFT JOIN public.op_probe_diagnostic d ON d.id=c.diagnostic_id;
 -- op:statement
 CREATE VIEW public.op_events_readable WITH (security_invoker=true) AS
 SELECT e.id,e.site_id,e.ts,
        CASE WHEN e.ts BETWEEN -62135596800 AND 253402300799
             THEN to_timestamp(e.ts::DOUBLE PRECISION) END AS occurred_at,
-       COALESCE(e.kind_code::TEXT,e.kind) AS kind,e.message,
+       COALESCE(k.name,e.kind) AS kind,e.message,
        COALESCE(NULLIF(e.from_origin,''),host(e.from_ip),'') AS from_origin,
        COALESCE(NULLIF(e.to_origin,''),host(e.to_ip),'') AS to_origin,
        e.from_ip,e.to_ip,e.request_id
-FROM public.op_events e OFFSET 0;
+FROM public.op_events e LEFT JOIN public.op_event_kind_catalog k ON k.id=e.kind_code;
 -- op:statement
 REVOKE ALL ON public.op_checks_readable, public.op_events_readable FROM PUBLIC;
 -- op:statement

@@ -88,3 +88,97 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
         db.pool.close().await;
     }
 }
+
+
+// Isolated benchmark: real Db::commit for both the legacy SQL flavor and
+// the current Timescale schema. This alias only lives in this test.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires two disposable pinned TimescaleDB databases"]
+async fn timescaledb_compare_legacy_typed_hot_writes() {
+    use std::env::var;
+    sqlx::any::install_default_drivers();
+    let expected_data=var("ORIGINPILOT_TEST_DATA_DIRECTORY").unwrap();
+    let legacy_url=var("ORIGINPILOT_TYPED_COMPARE_LEGACY").unwrap();
+    let typed_url=var("ORIGINPILOT_TYPED_COMPARE_TYPED").unwrap();
+    const LANES:usize=4;
+    const RUNS:usize=45;
+    const START:i64=1_797_700_000;
+    let mut databases=Vec::new();
+    for (label,text) in [("legacy",legacy_url),("typed",typed_url)] {
+        let url:url::Url=text.parse().unwrap();
+        assert!(matches!(url.scheme(),"postgres"|"postgresql"));
+        assert_eq!(url.host_str(),Some("127.0.0.1"));
+        assert!(url.path().starts_with(&format!("/op7_write_fixture_{label}_")));
+        let pool=AnyPoolOptions::new().max_connections(8).connect(url.as_str()).await.unwrap();
+        let identity:String=sqlx::query_scalar("SELECT current_setting('data_directory')").fetch_one(&pool).await.unwrap();
+        assert_eq!(identity,expected_data);
+        let preexisting:bool=sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NOT NULL").fetch_one(&pool).await.unwrap();
+        assert!(!preexisting);
+        let db=if label=="legacy" {
+            for ddl in [include_str!("schema.sql"),include_str!("migrations/002_report_index.sql"),
+                        include_str!("migrations/003_notifications.sql"),include_str!("migrations/004_public_metrics_index.sql"),
+                        include_str!("migrations/005_public_metrics_covering_index.sql")] {
+                sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+            }
+            sqlx::query("SELECT create_hypertable('public.op_checks'::regclass,by_range('ts',86400::BIGINT),create_default_indexes=>FALSE)::TEXT")
+                .execute(&pool).await.unwrap();
+            Db{pool,kind:"legacy-sql-fixture".to_owned(),schedules:Arc::default()}
+        } else { Db::connect("postgresql",url.as_str()).await.unwrap() };
+        for i in 0..LANES {
+            let site=format!("fixture-site-{i}");
+            sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,'{}','','{}',$3)")
+                .bind(&site).bind(&site).bind(START).execute(&db.pool).await.unwrap();
+            let rt=Runtime::default();
+            for step in 0..4 {
+                let data=fixture_write_samples(START+step);
+                db.commit(&site,&rt,&data,&[]).await.unwrap();
+            }
+        }
+        databases.push((label,db));
+    }
+    for round in 0..2 {
+        for order in 0..databases.len() {
+            let (label,db)=&databases[if round==0 { order } else {databases.len()-1-order}];
+            let start=START+100+i64::from(round)*1000;
+            let gate=Arc::new(tokio::sync::Barrier::new(LANES));
+            let mut tasks=tokio::task::JoinSet::new();
+            for lane in 0..LANES {
+                let d=db.clone(); let gate=gate.clone();
+                tasks.spawn(async move {
+                    let site=format!("fixture-site-{lane}");
+                    let rt=Runtime::default();
+                    gate.wait().await;
+                    let mut took=Vec::new();
+                    for i in 0..RUNS {
+                        let ts=start+i as i64;
+                        let samples=fixture_write_samples(ts);
+                        let events=if i%13==0 {vec![Event::new(&site,"origin_down","synthetic")]} else {Vec::new()};
+                        let before=Instant::now();
+                        d.commit(&site,&rt,&samples,&events).await.unwrap();
+                        took.push(before.elapsed().as_secs_f64()*1000.0);
+                    }
+                    took
+                });
+            }
+            let mut took=Vec::new();
+            while let Some(r)=tasks.join_next().await {took.extend(r.unwrap());}
+            assert_eq!(took.len(),LANES*RUNS);
+            took.sort_by(f64::total_cmp);
+            let total:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks").fetch_one(&db.pool).await.unwrap();
+            assert_eq!(total,((4+(1+round as usize)*RUNS)*LANES*3) as i64);
+            let events:i64=sqlx::query_scalar("SELECT count(*) FROM op_events").fetch_one(&db.pool).await.unwrap();
+            assert_eq!(events,(LANES*(1+round as usize)*4) as i64);
+            println!("OP7_TYPED_WRITE_P95 label={label} round={round} samples={} p50_ms={:.3} p95_ms={:.3}",
+                took.len(),took[took.len()/2],took[(took.len()*95).div_ceil(100)-1]);
+        }
+    }
+}
+
+#[cfg(test)]
+fn fixture_write_samples(ts:i64)->Vec<(String,Sample)> {
+    ["@public","origin-common-ipv4","origin-common-ipv6"].into_iter().enumerate().map(|(i,id)|
+        (id.into(),Sample{ ts, ok:i<2, eligible:i==2, latency:25+i as i64,status_code:if i==2 {0}else{200},
+                          detail:if i==2 {"synthetic transport diagnostic".into()}else{"synthetic HTTP success".into()},
+                          conditions:Vec::new() })).collect()
+}

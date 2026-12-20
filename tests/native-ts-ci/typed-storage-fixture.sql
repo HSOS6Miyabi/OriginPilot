@@ -60,8 +60,10 @@ FROM op_checks WHERE site_id='00000000-0000-0000-0000-000000000000' AND ts BETWE
 $new$SELECT p.origin_id,c.ts/720*720 AS bucket,count(*),count(*) FILTER(WHERE c.ok),count(*) FILTER(WHERE c.eligible),round(avg(c.latency)),min(c.latency),max(c.latency)
 FROM op_probe_series p JOIN op_checks c ON c.series_id=p.id WHERE p.site_id='00000000-0000-0000-0000-000000000000' AND c.ts BETWEEN 1797800000 AND 1797886400 GROUP BY p.origin_id,bucket ORDER BY bucket,p.origin_id$new$),
 ('public', $old$SELECT site_id,count(*),sum(ok),round(avg(latency)) FROM op_checks WHERE origin_id='@public' AND ts>=1797800000 GROUP BY site_id ORDER BY site_id$old$,
-$new$SELECT p.site_id,count(*),count(*) FILTER(WHERE c.ok),round(avg(c.latency)) FROM op_probe_series p JOIN op_checks c ON c.series_id=p.id
-WHERE p.origin_id='@public' AND c.ts>=1797800000 GROUP BY p.site_id ORDER BY p.site_id$new$);
+$new$SELECT p.site_id,m.total,m.passed,m.avg_ms FROM op_probe_series p CROSS JOIN LATERAL
+(SELECT count(*) AS total,count(*) FILTER(WHERE c.ok) AS passed,round(avg(c.latency)) AS avg_ms FROM op_checks c
+ WHERE c.series_id=p.id AND c.ts>=1797800000) m
+WHERE p.origin_id='@public' AND m.total>0 ORDER BY p.site_id$new$);
 
 CREATE TEMP TABLE probe_fixture_parity(stage TEXT,label TEXT,body JSONB);
 CREATE OR REPLACE FUNCTION pg_temp.probe_fixture_phase(stage TEXT) RETURNS VOID LANGUAGE plpgsql AS $phase$
@@ -100,6 +102,7 @@ SELECT pg_temp.probe_fixture_phase('after');
 DO $check$
 BEGIN
  IF (SELECT count(*) FROM op_checks_readable)<>120000 OR
+    (SELECT pg_typeof(kind_code)::TEXT FROM op_events WHERE id='a')<>'smallint' OR
     (SELECT size_bytes FROM probe_fixture_sizes WHERE label='after') >= (SELECT size_bytes FROM probe_fixture_sizes WHERE label='before') OR
     NOT EXISTS (SELECT 1 FROM op_events_readable WHERE id='a' AND kind='ddns_confirmed' AND to_origin='2001:0db8::2' AND to_ip=inet '2001:db8::2') OR
     NOT EXISTS (SELECT 1 FROM op_events_readable WHERE id='b' AND kind='future-audit-kind' AND from_ip IS NULL AND from_origin='192.0.2.5') OR

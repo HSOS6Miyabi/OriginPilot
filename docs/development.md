@@ -22,7 +22,7 @@
 | tests/ | 数据库、服务及 Chromium 集成测试 |
 | .github/workflows/ci.yml | CI 构建、测试及发布流程 |
 
-Rust 后端采用 Tokio 异步任务调度、Axum、reqwest 和 SQLx。SQLite 与 TimescaleDB 使用相同的数据模型及参数化 SQL。加密凭据使用 AES-256-GCM，管理员密码使用 Argon2 哈希，HTTP 会话令牌保存在内存中。
+Rust 后端采用 Tokio 异步任务调度、Axum、reqwest 和 SQLx。SQLite 与 TimescaleDB 使用相同的数据模型及参数化 SQL。加密凭据使用 AES-256-GCM，管理员密码使用 Argon2 哈希，HTTP 会话令牌的 32 字节摘要持久化在引导 SQLite 数据库中，原令牌只在浏览器端会话 Cookie 中传输。
 
 ## 2. 本地开发
 

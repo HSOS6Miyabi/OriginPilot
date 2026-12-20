@@ -51,7 +51,7 @@ Do not start an older writer after this storage change.
 native boolean flags, integer latency and a small integer status code;
 the zero transport status remains unchanged. Short exact diagnostic text
 is shared through a dictionary; large and unknown diagnostic text is preserved
-verbatim. Stable event kinds store native PostgreSQL ENUM values; unknown
+verbatim. Stable event kinds store SMALLINT IDs from a fixed catalogue; unknown
 historical event kinds keep their exact text. Only pure DDNS event addresses
 are stored as host INET; CNAMEs, origin identifiers and other polymorphic
 values are not parsed as IPs. DDNS IP spellings that would change the

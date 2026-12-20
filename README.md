@@ -53,7 +53,7 @@ OriginPilot 提供站点分组、实时源站状态、可用性时间轴、响�
 - 本地组与原生整组切换均支持拖动调整组优先级、设置相同优先级及同级随机选择。
 - 适用的 CDN 供应商支持为每个候选源站配置回源端口；留空时沿用云端配置，详见[供应商特有参数](docs/providers.md#12-供应商特有的回源端口和-dns-记录类型)。
 - 各供应商均提供云资源列表读取和选择界面；EdgeOne 可额外读取源站组及成员。
-- 普通 DNS 供应商沿用同一站点编辑器、监控与回切策略，显式选择并管理已存在的单值 A、AAAA 或 CNAME 记录，校验候选地址类型，保留记录类型和 TTL。DNS 更新确认与终端用户解析缓存的失效时间相互独立。
+- 普通 DNS 供应商沿用同一站点编辑器、监控与回切策略，显式管理受支持的单值 A、AAAA 或 CNAME 记录，校验候选类型并保留已有记录类型与 TTL。仅在明确查到目标不存在且满足唯一管理范围时创建。DNS 更新确认与终端用户解析缓存的失效时间相互独立。
 - SMTP 邮件通知支持事件类型筛选、多个收件人、跨站点合并、加密凭据和持久化重试。
 
 详见 [源站组与资源发现](docs/origin-groups.md) 和 [SMTP 邮件通知](docs/notifications.md)。
@@ -106,12 +106,14 @@ PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。管理�
 
 未设置管理员密码环境变量时，首次启动自动准备数据库，管理员仍通过一次性令牌完成 Web 初始化。已经初始化的服务可使用环境变量覆盖数据库连接地址；该覆盖只在变量存在时生效。不同数据库之间不会自动复制数据。请同时保存数据目录和数据库备份，尤其是加密密钥。
 
+历史产品、供应商及数据库决定见 [版本决策台账](docs/decisions.md)。
+
 ## 云平台
 
 | 平台 | 查询 | 修改 | 支持的源站 |
 | --- | --- | --- | --- |
 | EdgeOne | `DescribeAccelerationDomains` | `ModifyAccelerationDomain` | `IP_DOMAIN` 类型的 IPv4、IPv6 或普通域名 |
-| ESA | `GetRecord` | `UpdateRecord` | 已开启代理加速的普通单地址记录（`A/AAAA` 使用 IPv4，`CNAME` 使用域名） |
+| ESA | `GetRecord` | `UpdateRecord` | 已开启代理加速的普通单地址记录（普通 `A` 用 IPv4、`AAAA` 用 IPv6，供应商组合类型 `A/AAAA` 仅单 IPv4，`CNAME` 用域名） |
 | 腾讯云 CDN | `DescribeDomainsConfig` | `UpdateDomainConfig` | 普通单 IPv4 或域名源站，保留回源协议、Host 和端口 |
 | 阿里云 CDN | `DescribeCdnDomainDetail` | `ModifyCdnDomain` | 普通单 IP 或域名源站，保留端口、优先级及权重 |
 | Cloudflare | List DNS Records | PATCH DNS Record | 同一域名的一条已代理 A、AAAA 或 CNAME 记录，不改变记录类型 |

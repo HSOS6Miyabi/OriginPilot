@@ -5,12 +5,40 @@ use sqlx::{Any, Transaction};
 
 pub const DELETE_OWNED: &str = "DELETE FROM op_checks WHERE series_id IN (SELECT p.id FROM op_probe_series p JOIN op_site_owners o ON o.site_id=p.site_id WHERE o.username=$1)";
 pub const DELETE_SITE: &str = "DELETE FROM op_checks WHERE series_id IN (SELECT id FROM op_probe_series WHERE site_id=$1)";
-pub const OWNED_METRICS: &str = "SELECT p.site_id,COUNT(*) AS total,COUNT(*) FILTER (WHERE c.ok) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_site_owners o JOIN op_probe_series p ON p.site_id=o.site_id JOIN op_checks c ON c.series_id=p.id WHERE o.username=$1 AND p.origin_id='@public' AND c.ts >= $2 GROUP BY p.site_id";
-pub const PUBLIC_METRICS: &str = "SELECT p.site_id,COUNT(*) AS total,COUNT(*) FILTER (WHERE c.ok) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_probe_series p JOIN op_checks c ON c.series_id=p.id WHERE p.origin_id='@public' AND c.ts >= $1 GROUP BY p.site_id";
+pub const OWNED_METRICS: &str = "SELECT p.site_id,m.total,m.passed,m.avg_ms FROM op_site_owners o JOIN op_probe_series p ON p.site_id=o.site_id CROSS JOIN LATERAL (SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE c.ok) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_checks c WHERE c.series_id=p.id AND c.ts >= $2) m WHERE o.username=$1 AND p.origin_id='@public' AND m.total>0";
+pub const PUBLIC_METRICS: &str = "SELECT p.site_id,m.total,m.passed,m.avg_ms FROM op_probe_series p CROSS JOIN LATERAL (SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE c.ok) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_checks c WHERE c.series_id=p.id AND c.ts >= $1) m WHERE p.origin_id='@public' AND m.total>0";
 pub const REPORT: &str = "SELECT p.origin_id,CAST(c.ts / $1 AS BIGINT)*$1 AS bucket,COUNT(*) AS total,COUNT(*) FILTER (WHERE c.ok) AS passed,COUNT(*) FILTER (WHERE c.eligible) AS eligible,CAST(AVG(c.latency) AS BIGINT) AS avg_ms,CAST(MIN(c.latency) AS BIGINT) AS min_ms,CAST(MAX(c.latency) AS BIGINT) AS max_ms FROM op_probe_series p JOIN op_checks c ON c.series_id=p.id WHERE p.site_id=$2 AND c.ts >= $3 AND c.ts <= $4 GROUP BY p.origin_id,bucket ORDER BY bucket,p.origin_id";
 pub const PRUNE: &str = "DELETE FROM op_checks WHERE ts < $1 AND (series_id,ts) IN (SELECT series_id,ts FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2)";
 
+// A first Timescale chunk can require SHARE ROW EXCLUSIVE on its FK
+// parents to install inherited constraints. When a chunk is truly missing,
+// obtain those locks *before* either concurrent writer owns ROW EXCLUSIVE
+// from dictionary registration. Existing chunks stay on the parallel path.
+async fn lock_cold_dictionary_tables(tx:&mut Transaction<'_,Any>,samples:&[(String,Sample)]) -> Result<()> {
+    let mut timestamps: Vec<i64> = samples.iter().map(|(_,s)|s.ts).collect();
+    timestamps.sort_unstable();
+    timestamps.dedup();
+    for group in timestamps.chunks(100) {
+        let values=(1..=group.len()).map(|n|format!("(${n}::BIGINT)")).collect::<Vec<_>>().join(",");
+        let sql=format!("SELECT EXISTS(SELECT 1 FROM (VALUES {values}) AS probe(t)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM timescaledb_information.chunks c
+                WHERE c.hypertable_schema='public' AND c.hypertable_name='op_checks'
+                  AND c.range_start_integer<=probe.t AND probe.t<c.range_end_integer
+            ))");
+        let mut query=sqlx::query_scalar::<_,bool>(&sql);
+        for time in group {query=query.bind(*time);}
+        if query.fetch_one(&mut **tx).await? {
+            sqlx::query("LOCK TABLE public.op_probe_series, public.op_probe_diagnostic IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut **tx).await?;
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub async fn commit_checks(tx: &mut Transaction<'_, Any>, site: &str, samples: &[(String, Sample)]) -> Result<()> {
+    lock_cold_dictionary_tables(tx,samples).await?;
     // Register every short diagnostic that this app writes once per site
     // transaction. SQL distinguishes a NULL long alternative from the exact
     // empty short diagnostic; no text is normalized or replaced.
@@ -53,7 +81,7 @@ pub async fn commit_checks(tx: &mut Transaction<'_, Any>, site: &str, samples: &
              SELECT p.id,v.ts::BIGINT,v.ok::BOOLEAN,v.eligible::BOOLEAN,v.latency::INTEGER,v.status::SMALLINT,d.id,
                     CASE WHEN d.id IS NULL THEN v.detail::TEXT END
                FROM (VALUES {rows}) AS v(origin,ts,ok,eligible,latency,status,detail,seq)
-               JOIN op_probe_series p ON p.site_id=${site_param} AND p.origin_id=v.origin::TEXT
+               LEFT JOIN op_probe_series p ON p.site_id=${site_param} AND p.origin_id=v.origin::TEXT
                LEFT JOIN op_probe_diagnostic d ON d.value=v.detail::TEXT COLLATE \"C\"
                ORDER BY v.seq::INTEGER
                ON CONFLICT(series_id,ts) DO NOTHING",site_param=8*batch.len()+1);
