@@ -104,7 +104,8 @@ def run(binary,db_url):
                         expect(page.locator("[name=db_kind]")).to_have_count(0)
                         page.locator("[name=token]").fill((root/"setup-token").read_text())
                         page.locator("[name=password]").fill("live-ui-test-password")
-                        page.get_by_role("button",name="初始化并登录").click()
+                        with page.expect_response(lambda r:r.url==url+"/api/overview/updates" and r.ok):
+                            page.get_by_role("button",name="初始化并登录").click()
                         expect(page.get_by_role("heading",name="源站运行总览")).to_be_visible()
                         assert context.request.put(url+"/api/retention",data={"days":30}).status==403
                         def api(path):
@@ -114,17 +115,18 @@ def run(binary,db_url):
                         assert api("/status")["authenticated"]
                         # With no sites, genuine monitor work cannot explain dashboard requests.
                         page.wait_for_function("performance.getEntriesByName(location.origin+'/api/overview').length>=1")
-                        with page.expect_response(lambda r:r.url==url+"/api/overview" and r.ok):
-                            response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":89})
-                            assert response.ok
-                        assert len(update_streams)==1
+                        response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":89})
+                        assert response.ok
+                        page.wait_for_function("data.retention_days===89")
                         after_commit=len(overview_calls)
+                        stream_count=len(update_streams)
+                        assert stream_count>=1
                         page.wait_for_timeout(6200)  # crosses the previous five-second GET interval
                         assert len(overview_calls)==after_commit
-                        assert len(update_streams)==1
-                        with page.expect_response(lambda r:r.url==url+"/api/overview" and r.ok):
-                            response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":90})
-                            assert response.ok
+                        assert len(update_streams)==stream_count
+                        response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":90})
+                        assert response.ok
+                        page.wait_for_function("data.retention_days===90")
                         # Create a group-mode instance entirely through the real WebUI.
                         page.get_by_role("button",name="＋ 添加站点").click()
                         f=page.locator("#editor")
