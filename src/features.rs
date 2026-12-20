@@ -83,8 +83,10 @@ pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(input):Json
     if !effective("accounts",ENV_DISABLED.get(),&next){
         sqlx::query("DELETE FROM op_auth_sessions WHERE username!='admin'").execute(&mut *tx).await?;
     }
+    crate::db::Db::notify_schedules(&mut tx).await?;
     tx.commit().await?;
     *admin_disabled().write().unwrap()=next;
+    db.invalidate_schedules().await;
     Ok(Json(settings()))
 }
 fn mode_name(mode:Mode)->&'static str{

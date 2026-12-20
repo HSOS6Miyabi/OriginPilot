@@ -1,0 +1,19 @@
+name: OriginPilot isolated scheduler event acceptance
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  scheduler:
+    if: github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'dot/op-scheduler-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Probe due times and true idle SQL on disposable Timescale
+        shell: bash
+        run: bash tests/scheduler-fixture.sh

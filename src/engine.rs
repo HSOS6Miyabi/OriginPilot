@@ -446,9 +446,9 @@ async fn persist_then_write<T>(
 async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->Result<()> {
     let _features=crate::features::read_guard().await;
     let Ok(_account)=app.account_gate(&owner).await.try_read_owned() else{return Ok(())};
-    if !crate::accounts::is_active(&app,&owner).await?{return Ok(())}
+    if !crate::accounts::is_active(&app,&owner).await?{db.invalidate_schedules().await;return Ok(())}
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
-    let Some((site,secret))=db.get(&site_id).await? else{return Ok(())};
+    let Some((site,secret))=db.get_owned(&site_id,&owner).await? else{db.invalidate_schedules().await;return Ok(())};
     let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
     let scope_lock=match cfg.dns_write_scope() {
         Some(scope)=>Some(app.site_lock(&format!("dns-scope:{scope}")).await),
@@ -555,7 +555,8 @@ struct Cycles {
     launched:HashMap<String,LaunchTimes>,
 }
 impl Cycles {
-    fn finish(&mut self) {
+    fn finish(&mut self) -> bool {
+        let mut failed=false;
         while let Some(result)=self.jobs.try_join_next_with_id() {
             let (task,result)=match result {
                 Ok(pair)=>pair,
@@ -565,9 +566,10 @@ impl Cycles {
             match result {
                 // A successful cycle persisted its timestamps. A later edit or resume can reset them.
                 Ok(())=>{self.launched.remove(&id);}
-                Err(error)=>tracing::warn!(site=%id,%error,"monitor cycle failed"),
+                Err(error)=>{failed=true;tracing::warn!(site=%id,%error,"monitor cycle failed");}
             }
         }
+        failed
     }
 }
 
@@ -578,7 +580,7 @@ pub async fn run(app:Arc<App>) {
     let mut maintenance=tokio::task::JoinSet::new();
     loop {
         ticks.tick().await;
-        cycles.finish();
+        let uncertain=cycles.finish();
         if let Some(result)=maintenance.try_join_next() {
             match result {
                 Ok(Ok(()))=>{},
@@ -587,22 +589,24 @@ pub async fn run(app:Arc<App>) {
             }
         }
         let Some(db)=app.db.read().await.clone() else{continue};
+        if uncertain{db.invalidate_schedules().await;}
         if maintenance.is_empty() && last_prune.map_or(true,|t|t.elapsed()>=Duration::from_secs(3600)) {
             last_prune=Some(std::time::Instant::now());
             let db=db.clone();
             maintenance.spawn(async move{db.prune().await});
         }
         if cycles.inflight.len()>=16 {continue;}
-        let sites=match db.schedules().await{Ok(v)=>v,Err(e)=>{tracing::warn!(error=%e,"cannot read sites");continue;}};
-        let active=if sites.iter().any(|s|s.owner!="admin"){
-            match crate::accounts::active_users(&app).await{Ok(users)=>users,Err(e)=>{tracing::warn!(error=%e,"cannot read active accounts");HashSet::from(["admin".to_owned()])}}
-        }else{HashSet::from(["admin".to_owned()])};
+        let sites=match db.schedules().await {
+            Ok(Some(sites))=>sites,
+            Ok(None)=>continue,
+            Err(error)=>{tracing::warn!(%error,"cannot read sites");continue;}
+        };
         let ids:HashSet<_>=sites.iter().map(|s|s.id.as_str()).collect();
         cycles.launched.retain(|id,_|ids.contains(id.as_str()));
         // Prioritize overdue sites to prevent starvation when the concurrency limit is reached.
         let t=now();
         let mut sites:Vec<_>=sites.into_iter().filter_map(|s|{
-            if !active.contains(&s.owner)||cycles.inflight.values().any(|id|id==&s.id){return None;}
+            if !s.owner_enabled||(s.owner!="admin"&&!crate::features::enabled("accounts"))||cycles.inflight.values().any(|id|id==&s.id){return None;}
             let mut s=s;
             if !crate::features::allows(s.mode,s.origin_mode){s.enabled=false;}
             let last=cycles.launched.get(&s.id).copied().unwrap_or_default();
@@ -1036,7 +1040,7 @@ mod tests {
         assert_eq!(events.len(),2);
     }
     fn schedule()->Schedule {
-        Schedule{id:"site".into(),owner:"admin".into(),mode:Mode::Automatic,origin_mode:OriginMode::Direct,interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
+        Schedule{id:"site".into(),owner:"admin".into(),owner_enabled:true,mode:Mode::Automatic,origin_mode:OriginMode::Direct,interval:3600,enabled:true,last_cycle:100,last_cloud_attempt:100,pending:true,updated_at:95}
     }
     #[test]
     fn confirmation_schedule_is_independent_of_health_interval(){
