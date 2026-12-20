@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: op-ts-only-native-main-and-bench
+  group: op-ts-only-native-followup
   cancel-in-progress: true
 jobs:
   postgres-runtime:
@@ -35,7 +35,7 @@ jobs:
           key: op-ts-only-rust-bookworm
           cache-on-failure: true
       - name: Install native fixture tools
-        run: apt-get update && apt-get install -y --no-install-recommends postgresql-client python3 python3-psycopg python3-cryptography nodejs
+        run: apt-get update && apt-get install -y --no-install-recommends postgresql-client python3 python3-psycopg python3-cryptography python3-argon2 nodejs
       - name: Check the actual PostgreSQL-only release executable
         run: |
           cargo check --release --locked --bin originpilot
@@ -54,6 +54,7 @@ jobs:
           python3 tests/timescale_only_environment.py target/release/originpilot
           python3 tests/timescale_offline_import.py target/release/originpilot
           python3 tests/notifications.py target/release/originpilot
+          python3 tests/timescale_smtp_idle.py target/release/originpilot
       - name: Verify OpenWrt script syntax
         run: |
           sh -n packaging/openwrt/originpilot.init
@@ -80,13 +81,27 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: candidate
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+      - name: Detect changes that require a fresh performance comparison
+        id: changes
+        working-directory: candidate
+        run: |
+          if git diff --quiet HEAD^ HEAD -- src Cargo.toml Cargo.lock tests/native-ts-ci/timescale-driver-ab.rs; then
+            echo "needed=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=yes" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.changes.outputs.needed == 'yes'
         with:
           ref: 53b5983fd10473b3337b0eda2e1f73aebd4d4a76
           path: baseline
       - name: Install isolated PostgreSQL fixture tools
+        if: steps.changes.outputs.needed == 'yes'
         run: apt-get update && apt-get install -y --no-install-recommends postgresql-client
       - name: Matched hot read/write A/B in both orders
+        if: steps.changes.outputs.needed == 'yes'
         shell: bash
         run: |
           set -euo pipefail

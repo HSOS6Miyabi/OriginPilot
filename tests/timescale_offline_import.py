@@ -10,10 +10,12 @@ import sys
 import tempfile
 import time
 import urllib.request
+import urllib.error
 import socket
 
 import psycopg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from argon2 import PasswordHasher
 from timescale_fixture import timescale_database
 
 REPO=pathlib.Path(__file__).resolve().parents[1]
@@ -33,7 +35,7 @@ def schema(con, sqlite):
 def fingerprint(v):
     return hashlib.sha256(v).digest()
 
-def start(binary,root,url,session):
+def start(binary,root,url,session,passwords):
     with socket.socket() as lease:
         lease.bind(("127.0.0.1",0))
         port=lease.getsockname()[1]
@@ -52,6 +54,16 @@ def start(binary,root,url,session):
                     with urllib.request.urlopen(req,timeout=2) as fd:
                         info=json.load(fd)
                     assert info["authenticated"] and info["username"]=="memberone"
+                    endpoint=f"http://127.0.0.1:{port}/api/login"
+                    for username,password,wanted in passwords:
+                        req=urllib.request.Request(endpoint,json.dumps({
+                            "username":username,"password":password}).encode(),headers={
+                                "Content-Type":"application/json","X-OriginPilot-Request":"1"})
+                        try:
+                            with urllib.request.urlopen(req,timeout=8) as result:
+                                assert result.status==wanted and result.headers.get("Set-Cookie")
+                        except urllib.error.HTTPError as result:
+                            assert result.code==wanted
                     return
                 except OSError:
                     time.sleep(.1)
@@ -69,8 +81,11 @@ def exercise(binary, url, root, copied_business):
     session="ab"*32
     digest=fingerprint(session.encode())
     instant=int(time.time())
-    # This hash field is tested for exact preservation; no password auth performed here.
-    phc="synthetic-phc-marker-not-for-password-verification"
+    passwords=[("admin","fixture-owner-native-password",200),("memberone","fixture-member-native-password",200),
+               ("disabledone","fixture-disabled-native-password",401)]
+    hasher=PasswordHasher(time_cost=2,memory_cost=19456,parallelism=1)
+    hashes={name:hasher.hash(password) for name,password,_ in passwords}
+    phc=hashes["admin"]
     (root/"master.key").write_bytes(key)
     dsn=root/"dsn"
     dsn.write_text(url)
@@ -91,7 +106,7 @@ def exercise(binary, url, root, copied_business):
         src.executescript((ROOT/"bootstrap_sessions.sql").read_text())
         src.execute("INSERT INTO installation VALUES(1,?,'legacy sealed DSN stays offline',?)",
                     ("sqlite" if copied_business else "postgresql",phc))
-        src.executemany("INSERT INTO accounts VALUES(?,?,?)",[(user,phc,1),("disabledone",phc,0)])
+        src.executemany("INSERT INTO accounts VALUES(?,?,?)",[(user,hashes[user],1),("disabledone",hashes["disabledone"],0)])
         src.execute("INSERT INTO auth_sessions VALUES(42,?,?,?)",(digest,user,instant+3600))
     # Valid but paused limits the fixture to its own loopback process; no upstream providers.
     config=json.dumps(dict(name="Fixture · UTF-8",domain="fixture.invalid",zone_id="fixture",
@@ -151,7 +166,7 @@ def exercise(binary, url, root, copied_business):
         assert ids[0]==42 and fingerprint(ids[1])==fingerprint(digest) and ids[2:]==(user,instant+3600)
         assert pg.execute("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES(%s,'admin',%s) RETURNING id",
                           (bytes(32),instant+120)).fetchone()==(43,)
-    start(binary,root,url,session)
+    start(binary,root,url,session,passwords)
     start(binary,root,url,session)
     assert before=={p:fingerprint(p.read_bytes()) for p in before}
 
