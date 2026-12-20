@@ -125,7 +125,7 @@ SELECT s.site_id,s.origin_id,c.ts,
        CASE WHEN c.ts BETWEEN -62135596800 AND 253402300799
             THEN to_timestamp(c.ts::DOUBLE PRECISION) END AS checked_at,
        c.ok,c.eligible,c.latency AS latency_ms,c.status_code,
-       COALESCE(d.value,c.diagnostic_long) AS detail
+       COALESCE(public.op_probe_http_detail(c.status_code::BIGINT,c.ok,c.eligible,c.diagnostic_template),d.value,c.diagnostic_raw) AS detail
 FROM public.op_checks c
 JOIN public.op_probe_series s ON s.id=c.series_id
 LEFT JOIN public.op_probe_diagnostic d ON d.id=c.diagnostic_id;

@@ -605,7 +605,7 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
         INSERT INTO op_schema_version VALUES(1,7);
         INSERT INTO op_sites VALUES('a','r:a','{}','{}','{}',100);
         INSERT INTO op_sites VALUES('b','r:b','{}','{}','{}',100);
-        INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,''),
+        INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,'HTTP 502；所有切换条件均满足'),
           ('b','@public',100,0,0,35,0,repeat('warning ',200));
         INSERT INTO op_events VALUES
           ('e1','a',100,'ddns_confirmed','ok','192.0.2.21','2001:db8::2',''),
@@ -632,6 +632,9 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
     let typed_samples: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks_readable WHERE site_id='b' AND NOT ok AND NOT eligible AND status_code=0 AND detail=repeat('warning ',200)")
         .fetch_one(&migrated.pool).await.unwrap();
     assert_eq!(typed_samples, 1);
+    let compact_http:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks c JOIN op_probe_series p ON p.id=c.series_id JOIN op_checks_readable r ON (r.site_id,r.origin_id,r.ts)=(p.site_id,p.origin_id,c.ts) WHERE c.ts=86500 AND c.status_code=502 AND c.diagnostic_template=3 AND c.diagnostic_raw IS NULL AND c.diagnostic_id IS NULL AND r.detail='HTTP 502；所有切换条件均满足'")
+        .fetch_one(&migrated.pool).await.unwrap();
+    assert_eq!(compact_http,1);
     let typed_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_events_readable WHERE
         (id='e1' AND kind='ddns_confirmed' AND from_ip=inet '192.0.2.21' AND to_ip=inet '2001:db8::2')
         OR (id='e2' AND kind='future_kind' AND from_ip IS NULL AND from_origin='192.0.2.22' AND to_origin='candidate.example')")

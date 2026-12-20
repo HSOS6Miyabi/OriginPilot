@@ -9,7 +9,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
-DB_HASH = "742f6b3be273b43b68a1e40e67d53424150053912241d9eb02cc6f237e8f3e8f"
+DB_HASH = "80bb1f2d7c8237d0cc4b381735253305442d8127b834d6c1f89cc33398e5b8e4"
 APP_FIXTURE_HASH = "1477877c88ce78838f1442a49f9d76bdc82240d2f391a6548407c7f547991619"
 WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
 
@@ -84,8 +84,10 @@ def cargo(selector, env):
         raise RuntimeError(f"exact application gate failed: {selector}")
     if selector in ("timescaledb_reports_during_probe_retention","timescaledb_compare_legacy_typed_hot_writes"):
         for line in p.stdout.splitlines():
-            if line.startswith(("ORIGINPILOT_APP_CONCURRENT_PASS ","OP7_TYPED_WRITE_P95 ")):
-                print(line, flush=True)
+            if line.startswith("ORIGINPILOT_APP_CONCURRENT_PASS "):
+                print(line,flush=True)
+            if m:=re.search(r"OP7_TYPED_WRITE_P95 label=(?:legacy|typed) round=[01] samples=180 p50_ms=[0-9.]+ p95_ms=[0-9.]+",line):
+                print(m.group(0),flush=True)
 
 def typed_storage_fixture(stack, ts):
     fixture = create(stack, ts, "op7_typed_fixture_" + uuid4().hex[:12], True)
