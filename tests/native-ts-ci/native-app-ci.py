@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "9f2946485855021c0f803afd1af443d81c1a40bde575dca094b1137b2decc38e"
-APP_FIXTURE_HASH = "10a88e8b4f1936aa97ae4aa64c89c658f19d0c98ee02db4146a018662844e6a0"
+APP_FIXTURE_HASH = "80b5ad56f44a4d3dbd38b625c5c526873b266b94a8932a39af556a27a51a88cc"
 WORKFLOW_HASH = "87f0ae88ff43995a791cf1b005a71a6ee601a09c976e4a8c2af2647be9f4992a"
 
 def strict_url(value):
@@ -80,9 +80,9 @@ def cargo(selector, env):
                 # Emit only whitelisted progress categories, not DSNs or values.
                 print(line.split(":", 1)[0], flush=True)
         raise RuntimeError(f"exact application gate failed: {selector}")
-    if selector == "timescaledb_reports_during_probe_retention":
+    if selector in ("timescaledb_reports_during_probe_retention","dashboard_trigger_matched_write_and_read_latency"):
         for line in p.stdout.splitlines():
-            if line.startswith("ORIGINPILOT_APP_CONCURRENT_PASS "):
+            if line.startswith(("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ")):
                 print(line, flush=True)
 
 def main():
@@ -130,6 +130,11 @@ def main():
         with ExitStack() as report:
             cargo("timescaledb_reports_during_probe_retention",{
                 "ORIGINPILOT_FIXTURE_FRESH": create(report,ts,"op_ts_fresh",True),
+            })
+        with ExitStack() as dash:
+            cargo("dashboard_trigger_matched_write_and_read_latency",{
+                "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
+                "ORIGINPILOT_FIXTURE_FRESH":create(dash,ts,"op_ts_fresh_dashboard",True),
             })
         suffix = uuid4().hex[:12]
         cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,

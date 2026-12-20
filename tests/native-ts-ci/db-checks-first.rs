@@ -83,3 +83,104 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
         db.pool.close().await;
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "disposable native TimescaleDB only"]
+async fn dashboard_trigger_matched_write_and_read_latency() {
+    let url=std::env::var("ORIGINPILOT_FIXTURE_FRESH").unwrap();
+    let parsed=url::Url::parse(&url).unwrap();
+    assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+    assert!(parsed.path().starts_with("/op_ts_fresh"));
+    let expected=std::env::var("ORIGINPILOT_TEST_DATA_DIRECTORY").unwrap();
+    let guard=PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    let dir:String=sqlx::query_scalar("SHOW data_directory").fetch_one(&guard).await.unwrap();
+    assert_eq!(dir,expected);
+    let existing:bool=sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NOT NULL").fetch_one(&guard).await.unwrap();
+    assert!(!existing);
+    guard.close().await;
+    let db=Db::connect(&url).await.unwrap();
+    let mut listener=sqlx::postgres::PgListener::connect(&url).await.unwrap();
+    listener.listen("originpilot_dashboard_update").await.unwrap();
+    let notifications=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count=notifications.clone();
+    let marker=std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let markers=marker.clone();
+    let receiver=tokio::spawn(async move {
+        while let Ok(note)=listener.recv().await {
+            if note.payload()=="admin" { count.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
+            if note.payload()=="fixture-marker" { markers.add_permits(1); }
+        }
+    });
+    fn describe(values:&mut [f64])->(f64,f64) {
+        values.sort_by(f64::total_cmp);
+        (values[(values.len()+1)/2-1],values[(values.len()*95+99)/100-1])
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    for (round,order) in [[false,true],[true,false]].into_iter().enumerate() {
+        for enabled in order {
+            let ddl=if enabled{"ALTER TABLE op_sites ENABLE TRIGGER op_dashboard_site_update"}
+                else{"ALTER TABLE op_sites DISABLE TRIGGER op_dashboard_site_update"};
+            sqlx::query(ddl).execute(&db.pool).await.unwrap();
+            let base=now()-3500;
+            let mut sites=Vec::new();
+            for i in 0..4 {
+                let mut cfg=crate::tests::config();
+                cfg.zone_id=format!("dash-ab-{round}-{i}-{}",id());
+                let site=Site{id:id(),config:cfg,runtime:Runtime::default(),has_credentials:false};
+                db.create_owned(&site,"","admin").await.unwrap();
+                sqlx::query("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail)
+                             SELECT $1, CASE WHEN i%4=0 THEN '@public' ELSE 'synthetic-'|| (i%4)::text END,
+                               $2::bigint+i,1,0,22,200,'HTTP 200' FROM generate_series(1,20000) i")
+                    .bind(&site.id).bind(base-30000).execute(&db.pool).await.unwrap();
+                sites.push(site);
+            }
+            sqlx::query("SELECT pg_notify('originpilot_dashboard_update','fixture-marker')").execute(&db.pool).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3),marker.acquire()).await.unwrap().unwrap().forget();
+            let before=notifications.load(Relaxed);
+            let mut set=tokio::task::JoinSet::new();
+            let next=std::sync::Arc::new(tokio::sync::Barrier::new(5));
+            for mut site in sites.clone() {
+                let db=db.clone();let b=next.clone();
+                set.spawn(async move {
+                    let mut writes=Vec::new();
+                    let mut reports=Vec::new();
+                    b.wait().await;
+                    for i in 0..55 {
+                        let ts=base+i;
+                        site.runtime.last_cycle=ts;
+                        let samples=(0..3).map(|j|(format!("check-{j}"),Sample{ts,ok:true,eligible:false,latency:20+j,status_code:200,detail:"HTTP 200".into(),conditions:vec![]})).collect::<Vec<_>>();
+                        let t=Instant::now();db.commit(&site.id,&site.runtime,&samples,&[]).await.unwrap();if i>=10{writes.push(t.elapsed().as_secs_f64()*1000.0);}
+                        if i%5==4 {
+                            let t=Instant::now();
+                            let r=db.report(&site.id,24).await.unwrap();
+                            if i>=10 {reports.push(t.elapsed().as_secs_f64()*1000.0);}
+                            assert_eq!(r.buckets.iter().map(|block|block.total).sum::<i64>(),20000+3*(i+1));
+                        }
+                    }
+                    (writes,reports)
+                });
+            }
+            next.wait().await;
+            let mut dashboards=Vec::new();
+            for i in 0..23 {
+                let t=Instant::now();let metrics=db.metrics_owned("admin").await.unwrap();
+                if i>=3 {dashboards.push(t.elapsed().as_secs_f64()*1000.0);}
+                assert_eq!(metrics.len(),4);
+                assert_eq!(metrics.iter().map(|row|row.total).sum::<i64>(),20000);
+                tokio::task::yield_now().await;
+            }
+            let (mut writes,mut reports)=(Vec::new(),Vec::new());
+            while let Some(res)=set.join_next().await {let (w,r)=res.unwrap();writes.extend(w);reports.extend(r);}
+            let delay=Instant::now()+Duration::from_secs(3);
+            while enabled && notifications.load(Relaxed)<before+220 && Instant::now()<delay {tokio::time::sleep(Duration::from_millis(5)).await;}
+            let delivered=notifications.load(Relaxed)-before;
+            assert_eq!(delivered,if enabled{220}else{0});
+            let (w50,w95)=describe(&mut writes);let (r50,r95)=describe(&mut reports);let(d50,d95)=describe(&mut dashboards);
+            println!("ORIGINPILOT_DASHBOARD_TRIGGER_AB round={} enabled={enabled} writes_n={} p50={w50:.3} p95={w95:.3} reports_n={} p50={r50:.3} p95={r95:.3} dashboards_n={} p50={d50:.3} p95={d95:.3}",round+1,writes.len(),reports.len(),dashboards.len());
+            for site in &sites {db.delete(&site.id).await.unwrap();}
+
+        }
+    }
+    receiver.abort();
+}
