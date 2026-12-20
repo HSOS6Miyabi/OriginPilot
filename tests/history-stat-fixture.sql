@@ -28,6 +28,17 @@ WHERE own.username='fixture-owner' AND h.site_id='fixture-4' AND h.ts>=179800000
 ORDER BY h.ts DESC,h.origin_id ASC LIMIT 51;
 SELECT COUNT(*) FROM op_events h JOIN op_site_owners own ON own.site_id=h.site_id WHERE own.username='fixture-owner' AND h.ts>=1797500000 AND h.ts<1800000000 AND h.kind='public_down';
 SELECT COUNT(*) FROM op_checks h JOIN op_site_owners own ON own.site_id=h.site_id WHERE own.username='fixture-owner' AND h.site_id='fixture-4' AND h.ts>=1798000000 AND h.ts<1800000000 AND h.ok=0 AND h.eligible=1;
+-- A positive selective check path; the even-numbered fixture-4 above was a zero-match control.
+EXPLAIN (ANALYZE,BUFFERS,SUMMARY,TIMING OFF)
+SELECT h.origin_id,h.ts,h.ok,h.eligible,h.latency,h.status_code,h.detail FROM op_checks h JOIN op_site_owners own ON own.site_id=h.site_id
+WHERE own.username='fixture-owner' AND h.site_id='fixture-5' AND h.ts>=1798000000 AND h.ts<1800000000 AND h.ok=0 AND h.eligible=1
+ORDER BY h.ts DESC,h.origin_id ASC LIMIT 51;
+DO $
+BEGIN
+  IF (SELECT COUNT(*) FROM op_checks h JOIN op_site_owners own ON own.site_id=h.site_id WHERE own.username='fixture-owner' AND h.site_id='fixture-5' AND h.ts>=1798000000 AND h.ts<1800000000 AND h.ok=0 AND h.eligible=1) < 51 THEN
+    RAISE EXCEPTION 'positive combined probe filter did not return a full page';
+  END IF;
+END $;
 SELECT queryid,calls,rows,shared_blks_hit,shared_blks_read,temp_blks_written,round(total_exec_time::numeric,3) AS aggregate_ms
 FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
 ORDER BY total_exec_time DESC LIMIT 8;

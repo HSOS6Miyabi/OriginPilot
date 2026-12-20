@@ -118,5 +118,5 @@ def run(binary, db):
 
 
 if __name__=='__main__':
-    with timescale_database(os.environ['TEST_POSTGRES_URL'],'op_history') as url:
+    with timescale_database(os.environ['TEST_POSTGRES_URL'],'history') as url:
         run(str(pathlib.Path(sys.argv[1]).resolve(strict=True)),url)
