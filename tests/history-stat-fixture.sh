@@ -20,7 +20,11 @@ docker run -d --name "$fixture" --network none --label "originpilot.history-stat
 unset pass
 ready() {
   for i in $(seq 1 45); do
-    if docker exec "$fixture" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null; then return; fi
+    if [ "$(docker inspect --format='{{.State.Running}}' "$fixture")" != true ]; then
+      docker logs "$fixture" 2>&1 | grep -E "FATAL:|PANIC:" | tail -n 8 || true
+      return 1
+    fi
+    if docker exec "$fixture" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then return; fi
     sleep 1
   done
   return 1
@@ -32,8 +36,17 @@ default_preload="$(pg -d postgres -Atc 'SHOW shared_preload_libraries')"
 # This exact pinned container normally ships with Timescale. Preserve its configured entries and append only the test module.
 [[ "$default_preload" =~ ^[[:alnum:]_,[:space:]]+$ ]]
 [[ ",${default_preload// /}," == *,timescaledb,* ]]
+test "$(pg -d postgres -Atc "SELECT COUNT(*) FROM pg_available_extensions WHERE name='pg_stat_statements'")" = 1
 case ",${default_preload// /}," in *,pg_stat_statements,*) ;; *)
-  pg -d postgres -c "ALTER SYSTEM SET shared_preload_libraries TO '$default_preload,pg_stat_statements'"
+  IFS=, read -ra libs <<< "${default_preload// /}"
+  fragments=()
+  for lib in "${libs[@]}"; do
+    [[ "$lib" =~ ^[a-zA-Z0-9_]+$ ]]
+    fragments+=("'$lib'")
+  done
+  fragments+=("'pg_stat_statements'")
+  list="$(IFS=,; echo "${fragments[*]}")"
+  pg -d postgres -c "ALTER SYSTEM SET shared_preload_libraries TO $list"
   docker restart "$fixture" >/dev/null
   ready
 ;; esac
