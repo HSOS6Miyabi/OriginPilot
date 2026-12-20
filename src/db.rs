@@ -488,7 +488,7 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
         INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,'');")
         .execute(&legacy).await.unwrap();
     let err = Db::connect(&legacy_url).await.err().expect("legacy table must not auto-convert");
-    assert!(format!("{err:#}").contains("must be a TimescaleDB hypertable"));
+    assert!(format!("{err:#}").contains("尚未导入安装状态"));
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&legacy).await.unwrap();
     assert_eq!(before, 2);
     sqlx::raw_sql("BEGIN;
@@ -496,8 +496,9 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
         SELECT create_hypertable('public.op_checks'::regclass, by_range('ts',86400::bigint),
             if_not_exists=>TRUE, migrate_data=>TRUE, create_default_indexes=>FALSE)::text;
         COMMIT;").execute(&legacy).await.unwrap();
-    let migrated = Db::connect(&legacy_url).await.expect("explicitly converted database");
-    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&migrated.pool).await.unwrap();
+    let err = Db::connect(&legacy_url).await.err().expect("hypertable conversion does not silently adopt old auth");
+    assert!(format!("{err:#}").contains("尚未导入安装状态"));
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&legacy).await.unwrap();
     assert_eq!(after, before);
 }
 
@@ -566,4 +567,28 @@ async fn missing_timescale_database_is_not_created() {
     let err = Db::connect(url.as_str()).await.err().expect("missing database rejected");
     assert!(format!("{err:#}").contains("provision the database and install TimescaleDB"));
     assert!(missing().await.unwrap());
+}
+
+#[cfg(test)]
+pub(crate) async fn test_url()->String {
+    // Native tests may create databases only on the explicit isolated CI service.
+    let mut url:url::Url=std::env::var("OP_TS_TEST_CONTROL_URL")
+        .expect("set OP_TS_TEST_CONTROL_URL to the isolated disposable Timescale test service")
+        .parse().unwrap();
+    assert!(matches!(url.host_str(),Some("postgres"|"localhost"|"127.0.0.1")) && url.path()=="/postgres");
+    let control=PgPoolOptions::new().max_connections(1).connect(url.as_str()).await.unwrap();
+    let name=format!("op_test_{}",crate::model::id().replace("-",""));
+    assert!(name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'));
+    sqlx::query(&format!("CREATE DATABASE \"{name}\" TEMPLATE template0")).execute(&control).await.unwrap();
+    control.close().await;
+    url.set_path(&format!("/{name}"));
+    let bootstrap=PgPoolOptions::new().max_connections(1).connect(url.as_str()).await.unwrap();
+    sqlx::query("CREATE EXTENSION timescaledb").execute(&bootstrap).await.unwrap();
+    bootstrap.close().await;
+    url.to_string()
+}
+#[cfg(test)]
+pub(crate) async fn test_db()->Db {
+    let url=test_url().await;
+    Db::connect(&url).await.unwrap()
 }

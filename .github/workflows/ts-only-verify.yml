@@ -30,8 +30,14 @@ jobs:
         with:
           key: op-ts-only-rust-bookworm
           cache-on-failure: true
+      - name: Install native fixture tools
+        run: apt-get update && apt-get install -y --no-install-recommends postgresql-client python3 python3-psycopg nodejs
       - name: Check the actual PostgreSQL-only release executable
         run: |
           cargo check --release --bin originpilot
           cargo tree --edges normal --no-default-features > /tmp/op-runtime-deps
           ! grep -F sqlx-sqlite /tmp/op-runtime-deps
+      - name: Verify native TimescaleDB behavioral contracts
+        run: cargo test --release -- --nocapture
+      - name: Verify OpenWrt script syntax
+        run: sh -n packaging/openwrt/originpilot.init
