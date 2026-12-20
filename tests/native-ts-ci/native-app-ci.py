@@ -148,7 +148,7 @@ def main():
         with ExitStack() as busy:
             cargo("dashboard_busy_http_and_probe_match",{
                 "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
-                **{f"ORIGINPILOT_FIXTURE_DASH_HTTP_{n}_{mode}":create_profiled(busy,ts,f"op_ts_dash_http_{n}_{mode.lower()}",True)
+                **{f"ORIGINPILOT_FIXTURE_DASH_HTTP_{n}_{mode}":create_profiled(busy,ts,f"op_ts_dash_http_{n}_{mode.lower()}")
                    for n in (1,2) for mode in ("OFF","ON")},
             })
         suffix = uuid4().hex[:12]
