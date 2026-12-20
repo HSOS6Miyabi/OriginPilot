@@ -113,21 +113,20 @@ async fn dns_pod(State(f):State<Arc<Fixture>>,headers:HeaderMap,Json(body):Json<
 }
 
 async fn make_app(db:Db)->Arc<App> {
-    let bootstrap=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+    let bootstrap=db.pool.clone();
     Arc::new(App{
-        db:RwLock::new(Some(db)),bootstrap,vault:crate::db::Vault::new(&[17;32]).unwrap(),data:std::env::temp_dir(),
-        env_db:None,prepared_db:Mutex::new(None),setup_token:Mutex::new(String::new()),setup_lock:Mutex::new(()),
+        db:RwLock::new(Some(db.clone())),bootstrap,vault:crate::db::Vault::new(&[17;32]).unwrap(),data:std::env::temp_dir(),
+        prepared_db:db,setup_token:Mutex::new(String::new()),setup_lock:Mutex::new(()),
         password:RwLock::new(String::new()),login_attempts:Mutex::new(HashMap::new()),
         registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(1)),
         site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(1),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),
         prober:Prober::new().unwrap(),cloud_client:client_builder().timeout(Duration::from_secs(3)).build().unwrap(),
-        cloud_permits:Semaphore::new(1),notification_lock:Mutex::new(()),
+        cloud_permits:Semaphore::new(1),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new(),
     })
 }
 
 async fn run_scenario(scenario:Scenario) {
-    sqlx::any::install_default_drivers();
-    let db=Db::connect("sqlite","sqlite::memory:").await.unwrap();
+    let db=crate::db::test_db().await;
     let site_id=id();
     let fixture=Arc::new(Fixture{db:db.clone(),site:site_id.clone(),provider:Mutex::new(Mock{
         record:matches!(scenario,Scenario::Modify).then(||Record{id:42,value:PRIMARY.into(),ttl:900}),
