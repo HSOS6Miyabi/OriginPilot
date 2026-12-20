@@ -50,6 +50,7 @@ def main():
                     res={'kind':'domains','items':[{'domain':'dns.example.com','zone_id':zone,'record_id':ids[provider],'origin_type':'A','origin':'192.0.2.10','ttl':120,'status':'DNS only'}],'groups':[],'next':None,'group_next':None}
             elif not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
+        elif path=='/overview/updates':return route.fulfill(status=200, content_type='text/event-stream', body=': offline fixture\n\n')
         elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
         elif path=='/sites' and method=='POST':
             cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'] if cfg['origins'] else None;health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])

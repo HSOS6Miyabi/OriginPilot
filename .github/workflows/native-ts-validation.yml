@@ -38,6 +38,27 @@ jobs:
               test "$attempt" -lt 60; sleep 1
             done
           done
+          ts_psql() { docker exec -e PGPASSWORD="$pass" "$ts" psql -XqAt -w -h 127.0.0.1 -U postgres -d postgres "$@"; }
+          old_preload="$(ts_psql -c 'SHOW shared_preload_libraries')"
+          [[ "$old_preload" =~ ^[[:alnum:]_,[:space:]]+$ ]]
+          [[ ",${old_preload// /}," == *,timescaledb,* ]]
+          test "$(ts_psql -c "SELECT COUNT(*) FROM pg_available_extensions WHERE name='pg_stat_statements'")" = 1
+          case ",${old_preload// /}," in *,pg_stat_statements,*) ;; *)
+            IFS=, read -ra libs <<< "${old_preload// /}"
+            parts=()
+            for lib in "${libs[@]}"; do [[ "$lib" =~ ^[a-zA-Z0-9_]+$ ]]; parts+=("'$lib'"); done
+            parts+=("'pg_stat_statements'")
+            setting="$(IFS=,; echo "${parts[*]}")"
+            ts_psql -c "ALTER SYSTEM SET shared_preload_libraries TO $setting"
+            docker restart "$ts" >/dev/null
+            for attempt in $(seq 1 45); do
+              if docker exec "$ts" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then break; fi
+              test "$attempt" -lt 45; sleep 1
+            done
+          ;; esac
+          active_preload="$(ts_psql -c 'SHOW shared_preload_libraries')"
+          [[ ",${active_preload// /}," == *,timescaledb,* && ",${active_preload// /}," == *,pg_stat_statements,* ]]
+          ts_port="$(docker port "$ts" 5432/tcp)"; ts_port="${ts_port##*:}"
           export ORIGINPILOT_DISPOSABLE_CI=1
           export OP_TEST_TS_ADMIN_URL="postgresql://postgres:$pass@127.0.0.1:$ts_port/postgres"
           export OP_TEST_PLAIN_ADMIN_URL="postgresql://postgres:$pass@127.0.0.1:$plain_port/postgres"

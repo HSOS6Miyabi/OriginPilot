@@ -78,7 +78,7 @@ pub fn require_postgres_url(url:&str)->Result<()> {
         "数据库连接地址必须使用 postgres: 或 postgresql:，并预装 TimescaleDB");
     Ok(())
 }
-const SCHEMA_VERSION:i64=8;
+const SCHEMA_VERSION:i64=9;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -145,6 +145,11 @@ async fn migrate(pool:&PgPool)->Result<()> {
     }
     if version<8 {
         for statement in include_str!("migrations/008_auth_pg.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+    }
+    if version<9 {
+        for statement in include_str!("migrations/009_dashboard_updates.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
     }
@@ -469,8 +474,10 @@ impl Db {
         }
         Ok(())
     }
-    pub async fn metrics_owned(&self,username:&str)->Result<Vec<Metric>> {
-        let rows=sqlx::query("SELECT c.site_id,COUNT(*) AS total,CAST(SUM(c.ok) AS BIGINT) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_site_owners o JOIN op_checks c ON c.site_id=o.site_id WHERE o.username=$1 AND c.origin_id='@public' AND c.ts >= $2 GROUP BY c.site_id").bind(username).bind(now()-86400).fetch_all(&self.pool).await?;
+    #[cfg(test)]
+    pub async fn metrics_owned(&self, username:&str) -> Result<Vec<Metric>> { self.metrics_owned_since(username,now()-86400).await }
+    pub async fn metrics_owned_since(&self,username:&str,since:i64)->Result<Vec<Metric>> {
+        let rows=sqlx::query("SELECT c.site_id,COUNT(*) AS total,CAST(SUM(c.ok) AS BIGINT) AS passed,CAST(AVG(c.latency) AS BIGINT) AS avg_ms FROM op_site_owners o JOIN op_checks c ON c.site_id=o.site_id WHERE o.username=$1 AND c.origin_id='@public' AND c.ts >= $2 GROUP BY c.site_id").bind(username).bind(since).fetch_all(&self.pool).await?;
         rows.iter().map(|r|Ok(Metric{site_id:r.try_get("site_id")?,total:r.try_get("total")?,passed:r.try_get("passed")?,avg_ms:r.try_get("avg_ms")?})).collect()
     }
     pub async fn events_owned(&self,username:&str,since:i64,limit:i64)->Result<Vec<Event>> {

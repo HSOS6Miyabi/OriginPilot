@@ -30,6 +30,7 @@ def run(browser,base,width,height,out):
         path=route.request.url.split('/api',1)[1]
         method=route.request.method
         if path=='/status':return route.fulfill(json={'initialized':True,'authenticated':state['active'],'username':'admin','version':'0.5.2'})
+        if path=='/overview/updates':return route.fulfill(status=200, content_type='text/event-stream', body=': offline fixture\n\n')
         if path=='/overview':return route.fulfill(json={'username':'admin','is_admin':True,'sites':state['sites'],'metrics':[],'events':[],
             'features':{key:True for key in NAMES},'database':'sqlite','retention_days':30})
         if path=='/ddns/interfaces':
