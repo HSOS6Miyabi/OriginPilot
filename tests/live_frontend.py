@@ -95,6 +95,10 @@ def run(binary,db_url):
                         errors=[]
                         page.on("pageerror",lambda e:errors.append(str(e)))
                         assert context.request.get(url+"/api/overview").status==401
+                        overview_calls=[]
+                        update_streams=[]
+                        page.on("request",lambda req: (overview_calls if req.url==url+"/api/overview" else update_streams).append(req)
+                                if req.url in (url+"/api/overview", url+"/api/overview/updates") else None)
                         page.goto(url)
                         expect(page.get_by_role("heading",name="初始化服务")).to_be_visible()
                         expect(page.locator("[name=db_kind]")).to_have_count(0)
@@ -108,6 +112,19 @@ def run(binary,db_url):
                             assert response.ok,(path,response.status,response.text())
                             return response.json()
                         assert api("/status")["authenticated"]
+                        # With no sites, genuine monitor work cannot explain dashboard requests.
+                        page.wait_for_function("performance.getEntriesByName(location.origin+'/api/overview').length>=1")
+                        with page.expect_response(lambda r:r.url==url+"/api/overview" and r.ok):
+                            response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":89})
+                            assert response.ok
+                        assert len(update_streams)==1
+                        after_commit=len(overview_calls)
+                        page.wait_for_timeout(6200)  # crosses the previous five-second GET interval
+                        assert len(overview_calls)==after_commit
+                        assert len(update_streams)==1
+                        with page.expect_response(lambda r:r.url==url+"/api/overview" and r.ok):
+                            response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":90})
+                            assert response.ok
                         # Create a group-mode instance entirely through the real WebUI.
                         page.get_by_role("button",name="＋ 添加站点").click()
                         f=page.locator("#editor")
