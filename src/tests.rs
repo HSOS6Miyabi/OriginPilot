@@ -146,7 +146,7 @@ async fn migrates_existing_sqlite() {
     sqlx::any::install_default_drivers();
     let dir=std::env::temp_dir().join(format!("originpilot-{}",id()));
     std::fs::create_dir(&dir).unwrap();
-    let url=format!("sqlite://{}/database.sqlite?mode=rwc",dir.display());
+    let url=crate::db::sqlite_setup_url(&dir.join("database.sqlite")).unwrap();
     let db=Db::connect("sqlite",&url).await.unwrap();
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
     assert_eq!(version,7);
@@ -300,7 +300,7 @@ async fn sqlite_space_reclamation() {
         let dir=std::env::temp_dir().join(format!("originpilot-vacuum-{}",id()));
         std::fs::create_dir(&dir).unwrap();
         let path=dir.join("database.sqlite");
-        let url=format!("sqlite://{}?mode=rwc",path.display());
+        let url=crate::db::sqlite_setup_url(&path).unwrap();
         let mut db=Db::connect("sqlite",&url).await.unwrap();
         let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
         assert_eq!(mode,2);
@@ -472,7 +472,7 @@ async fn cloudflare_record_identity_migration_preserves_existing_site(){
     sqlx::any::install_default_drivers();
     let dir=std::env::temp_dir().join(format!("originpilot-migration-{}",id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let url=format!("sqlite://{}/db.sqlite?mode=rwc",dir.display());
+    let url=crate::db::sqlite_setup_url(&dir.join("db.sqlite")).unwrap();
     let db=Db::connect("sqlite",&url).await.unwrap();
     let mut c=config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
     let site=Site{id:id(),config:c.clone(),runtime:Runtime::default(),has_credentials:false};

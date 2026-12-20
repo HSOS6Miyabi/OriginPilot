@@ -112,6 +112,6 @@ def run(binary,kind,url=""):
 if __name__=="__main__":
     run(sys.argv[1],"sqlite")
     if os.getenv("TEST_POSTGRES_URL"):
-        from urllib.parse import urlsplit,urlunsplit
-        u=urlsplit(os.environ["TEST_POSTGRES_URL"]);url=urlunsplit(u._replace(path="/originpilot_mail_"+uuid.uuid4().hex[:12]))
-        run(sys.argv[1],"postgresql",url)
+        from timescale_fixture import timescale_database
+        with timescale_database(os.environ["TEST_POSTGRES_URL"], "mail") as url:
+            run(sys.argv[1],"postgresql",url)

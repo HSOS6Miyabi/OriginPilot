@@ -1,0 +1,50 @@
+name: OriginPilot native Timescale validation (no release)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-timescale:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'dot/verify-tsdb-op-')) ||
+      (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/dot/verify-tsdb-op-'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate exact Rust storage path (isolated synthetic DBs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ts="op-ts-fixture-${{ github.run_id }}-${{ github.run_attempt }}"
+          plain="op-pg-fixture-${{ github.run_id }}-${{ github.run_attempt }}"
+          trap 'docker rm -f -v "$ts" "$plain" >/dev/null 2>&1 || true' EXIT
+          pass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          docker run -d --name "$ts" --publish 127.0.0.1::5432 -e POSTGRES_PASSWORD="$pass" -e TIMESCALEDB_TELEMETRY=off \
+            timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0 >/dev/null
+          docker run -d --name "$plain" --publish 127.0.0.1::5432 -e POSTGRES_PASSWORD="$pass" \
+            postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5 >/dev/null
+          ts_port="$(docker port "$ts" 5432/tcp)"; ts_port="${ts_port##*:}"
+          plain_port="$(docker port "$plain" 5432/tcp)"; plain_port="${plain_port##*:}"
+          for db in "$ts" "$plain"; do
+            for attempt in $(seq 1 60); do
+              if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then break; fi
+              test "$attempt" -lt 60; sleep 1
+            done
+          done
+          export ORIGINPILOT_DISPOSABLE_CI=1
+          export OP_TEST_TS_ADMIN_URL="postgresql://postgres:$pass@127.0.0.1:$ts_port/postgres"
+          export OP_TEST_PLAIN_ADMIN_URL="postgresql://postgres:$pass@127.0.0.1:$plain_port/postgres"
+          OP_TEST_TS_DATA_DIRECTORY="$(docker exec -e PGPASSWORD="$pass" "$ts" psql -XqAt -w -h 127.0.0.1 -U postgres -d postgres -c 'SHOW data_directory')"
+          OP_TEST_PLAIN_DATA_DIRECTORY="$(docker exec -e PGPASSWORD="$pass" "$plain" psql -XqAt -w -h 127.0.0.1 -U postgres -d postgres -c 'SHOW data_directory')"
+          export OP_TEST_TS_DATA_DIRECTORY OP_TEST_PLAIN_DATA_DIRECTORY
+          docker run --rm --network host --mount "type=bind,source=$PWD,target=/work" --workdir /work \
+            -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e ORIGINPILOT_DISPOSABLE_CI \
+            -e OP_TEST_TS_ADMIN_URL -e OP_TEST_PLAIN_ADMIN_URL -e OP_TEST_TS_DATA_DIRECTORY -e OP_TEST_PLAIN_DATA_DIRECTORY \
+            rust:1-bookworm bash -ec 'apt-get update -qq; apt-get install -y -qq --no-install-recommends python3 postgresql-client >/dev/null; rustc -Vv; python3 tests/native-ts-ci/native-app-ci.py'

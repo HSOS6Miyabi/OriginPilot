@@ -34,7 +34,7 @@ docker logs originpilot
 ssh -L 8080:127.0.0.1:8080 user@server.example.com
 ```
 
-初次安装时，从启动日志取得一次性初始化令牌，输入管理员密码（12–256 字节），选择数据库，然后登录。SQLite 的默认监控数据库为数据目录内的 monitor.sqlite；PostgreSQL 由初始化向导填写连接地址。已经完成初始化的服务直接显示登录界面。
+初次安装时，从启动日志取得一次性初始化令牌，输入管理员密码（12–256 字节），选择数据库，然后登录。SQLite 的默认监控数据库为数据目录内的 monitor.sqlite；TimescaleDB 通过初始化向导填写 PostgreSQL 连接地址。已经完成初始化的服务直接显示登录界面。
 
 ### Docker Compose（SQLite）
 
@@ -55,23 +55,24 @@ volumes:
 
 保存为 compose.yaml，运行 docker compose up -d 和 docker compose logs originpilot。数据库在启动时自动准备；业务配置仍通过 WebUI 设置。
 
-### Docker Compose（PostgreSQL）
+### Docker Compose（TimescaleDB / PostgreSQL 18）
 
-以下示例由 PostgreSQL 镜像初始化数据库；OriginPilot 启动后负责建表及结构迁移。设置环境变量 POSTGRES_PASSWORD 和 ORIGINPILOT_DATABASE_URL 后再执行 docker compose up -d。连接地址中的用户名、密码必须正确进行 URL 百分号编码。
+以下新安装示例由 TimescaleDB 镜像初始化数据库并启用扩展；OriginPilot 启动后负责建表及结构迁移。请勿将 PostgreSQL 17 或更早版本的数据卷直接挂到 PostgreSQL 18；已有实例先核对主版本及 TimescaleDB 兼容性，按切换文档安排迁移。设置环境变量 POSTGRES_PASSWORD 和 ORIGINPILOT_DATABASE_URL 后再执行 docker compose up -d。连接地址中的用户名、密码必须正确进行 URL 百分号编码。
 
 ```yaml
 services:
   postgres:
-    image: postgres:16
+    image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
     restart: unless-stopped
     environment:
       POSTGRES_DB: originpilot
+      TIMESCALEDB_TELEMETRY: 'off'
       POSTGRES_USER: originpilot
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U originpilot -d originpilot"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U originpilot -d originpilot"]
       interval: 5s
       timeout: 5s
       retries: 15
@@ -92,7 +93,7 @@ volumes:
   originpilot-data:
 ```
 
-连接地址格式：postgresql://originpilot:URL_ENCODED_PASSWORD@postgres:5432/originpilot 。生产环境也可连接已有的外部 PostgreSQL 服务；请使用独立数据库账号及受保护的连接。
+连接地址格式：postgresql://originpilot:URL_ENCODED_PASSWORD@postgres:5432/originpilot 。生产环境也可连接已安装 TimescaleDB 的外部 PostgreSQL 服务；请使用独立数据库账号及受保护的连接。
 
 ### 登录与重新部署
 
@@ -115,7 +116,7 @@ volumes:
 - SQLite：sqlite:///data/monitor.sqlite?mode=rwc
 - PostgreSQL：postgresql://originpilot:URL_ENCODED_PASSWORD@db.example.net:5432/originpilot
 
-SQLite 文件所在目录应预先存在并可写。目标 PostgreSQL 数据库不存在时，程序尝试创建，账号需要 CREATEDB 权限及连接维护数据库的权限。使用已存在的数据库时，账号应具有建表、创建索引、更新结构和读写监控数据的权限。
+SQLite 文件所在目录应预先存在并可写。管理员须先创建目标数据库并安装 TimescaleDB 扩展。OriginPilot 不会自动创建网络数据库；应用账号应具备建表、创建索引、更新结构和读写监控数据所需权限。
 
 每次连接数据库时检查结构版本，依次在事务中执行尚未执行的迁移。数据库版本高于程序支持的版本时拒绝启动。数据库连接或迁移失败时，服务不会自动切换至另一个数据库。
 

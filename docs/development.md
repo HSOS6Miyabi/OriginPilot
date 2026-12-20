@@ -14,7 +14,7 @@
 | src/providers/discovery.rs | 云资源只读发现及分页 |
 | src/notifications.rs | SMTP、通知设置、持久化邮件队列及事件汇总 |
 | src/providers/extended.rs | Cloudflare、CloudFront、华为云 CDN、bunny.net |
-| src/db.rs | SQLite/PostgreSQL 访问、加密存储、数据库迁移 |
+| src/db.rs | SQLite/TimescaleDB 访问、加密存储、数据库迁移 |
 | src/schema.sql | 初始数据表结构 |
 | src/migrations/ | 后续数据库结构迁移 |
 | web/ | 嵌入二进制文件的 HTML、CSS 和 JavaScript |
@@ -22,7 +22,7 @@
 | tests/ | 数据库、服务及 Chromium 集成测试 |
 | .github/workflows/ci.yml | CI 构建、测试及发布流程 |
 
-Rust 后端采用 Tokio 异步任务调度、Axum、reqwest 和 SQLx。SQLite 与 PostgreSQL 使用相同的数据模型及参数化 SQL。加密凭据使用 AES-256-GCM，管理员密码使用 Argon2 哈希，HTTP 会话令牌保存在内存中。
+Rust 后端采用 Tokio 异步任务调度、Axum、reqwest 和 SQLx。SQLite 与 TimescaleDB 使用相同的数据模型及参数化 SQL。加密凭据使用 AES-256-GCM，管理员密码使用 Argon2 哈希，HTTP 会话令牌保存在内存中。
 
 ## 2. 本地开发
 
@@ -40,7 +40,7 @@ python3 tests/notifications.py target/release/originpilot
 
 默认服务地址为 http://127.0.0.1:8080。开发时使用独立数据目录，避免测试配置影响生产环境。
 
-PostgreSQL 测试使用 TEST_POSTGRES_URL 指定专用测试数据库。环境变量初始化测试可能需要创建额外测试数据库，因此账号应具有相应权限；不要连接生产数据库。SQLite 测试使用临时数据或内存数据库。
+TimescaleDB 测试使用 TEST_POSTGRES_URL 指定专用测试数据库；该库必须已启用扩展。环境配置及 SMTP 测试通过 psql 显式创建合成数据库并启用扩展，因此仅限具有相应权限的隔离测试账号；不要连接生产数据库。SQLite 测试使用临时数据或内存数据库。
 
 ### 浏览器测试与截图
 
