@@ -443,13 +443,23 @@ async fn persist_then_write<T>(
     Ok(write.await)
 }
 
-async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind)->Result<()> {
+async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,expected:Option<Schedule>)->Result<()> {
     let _features=crate::features::read_guard().await;
     let Ok(_account)=app.account_gate(&owner).await.try_read_owned() else{return Ok(())};
     if !crate::accounts::is_active(&app,&owner).await?{db.invalidate_schedules().await;return Ok(())}
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get_owned(&site_id,&owner).await? else{db.invalidate_schedules().await;return Ok(())};
-    let cfg=&site.config;let mut rt=site.runtime;let mut events=Vec::new();let mut samples=Vec::new();
+    let cfg=&site.config;let mut rt=site.runtime;
+    // The cached decision may already have raced a committed control update.
+    // Compare live, owner-scoped scheduling inputs while the existing per-site guard is held.
+    if let Some(stamp)=expected {
+        if (cfg.enabled,cfg.interval,cfg.mode,cfg.origin_mode,rt.last_cycle,rt.last_cloud_attempt,rt.pending.is_some())
+            != (stamp.enabled,stamp.interval,stamp.mode,stamp.origin_mode,stamp.last_cycle,stamp.last_cloud_attempt,stamp.pending) {
+            db.invalidate_schedules().await;
+            return Ok(());
+        }
+    }
+    let mut events=Vec::new();let mut samples=Vec::new();
     let scope_lock=match cfg.dns_write_scope() {
         Some(scope)=>Some(app.site_lock(&format!("dns-scope:{scope}")).await),
         None=>None,
@@ -620,7 +630,7 @@ pub async fn run(app:Arc<App>) {
             if last.updated_at!=s.updated_at {*last=LaunchTimes{updated_at:s.updated_at,..Default::default()};}
             if kind==CycleKind::Health{last.health=t;}
             last.cloud=t;
-            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),s.id.clone(),s.owner.clone(),kind));
+            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),s.id.clone(),s.owner.clone(),kind,Some(s)));
             cycles.inflight.insert(job.id(),s.id);
         }
     }
