@@ -56,6 +56,7 @@ jobs:
         run: |
           node --check web/app.js
           python3 tests/integration.py target/release/originpilot
+          python3 tests/session_persistence.py target/release/originpilot
           python3 tests/timescale_only_environment.py target/release/originpilot
           python3 tests/timescale_offline_import.py target/release/originpilot
           python3 tests/notifications.py target/release/originpilot

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import http.cookiejar
+import http.client
 import json
 import os
 import pathlib
@@ -101,6 +102,64 @@ def test(binary,kind,postgres_url):
 
             def database():
                 return psycopg.connect(postgres_url,connect_timeout=5)
+
+            def dashboard_stream(raw, timeout=5):
+                until = time.monotonic()+timeout
+                while True:
+                    connection = http.client.HTTPConnection('127.0.0.1',port,timeout=2)
+                    connection.request('GET','/api/overview/updates',headers={
+                        'Cookie':'op_session='+raw,'X-OriginPilot-Request':'1',
+                        'Accept':'text/event-stream',
+                    })
+                    response = connection.getresponse()
+                    if response.status != 503 or time.monotonic() >= until:
+                        assert response.status == 200 and response.getheader('Content-Type').startswith('text/event-stream'), response.status
+                        assert response.getheader('X-Accel-Buffering') == 'no'
+                        return connection,response
+                    connection.close()
+                    time.sleep(.1)
+
+            def next_sse(response):
+                for _ in range(12):
+                    line=response.readline(512)
+                    if not line:return None
+                    if line.startswith(b'event:'):
+                        return line.split(b':',1)[1].strip()
+                raise AssertionError('SSE expected an event')
+
+            def live_dashboard(raw, unrelated):
+                c,response=dashboard_stream(raw)
+                try:
+                    assert next_sse(response)==b'invalidate'
+                    # Foreign data updates and rolled back own updates share the same connection.
+                    with database() as d:
+                        d.execute("SELECT pg_notify('originpilot_dashboard_update','other-actor')")
+                    with database() as d:
+                        d.execute("SELECT pg_notify('originpilot_dashboard_update','admin')")
+                        d.rollback()
+                    # Only app-backed committed change is allowed to invalidate.
+                    api('/retention','PUT',{'days':89},cookie=raw)
+                    assert next_sse(response)==b'invalidate'
+                    # Lease deletion for another session belonging to this account is not public data.
+                    api('/logout','POST',{},cookie=unrelated)
+                    api('/retention','PUT',{'days':90},cookie=raw)
+                    assert next_sse(response)==b'invalidate'
+                    api('/logout','POST',{},cookie=raw)
+                    assert next_sse(response)==b'session-ended'
+                    assert next_sse(response) is None
+                finally:
+                    c.close()
+                # Fresh stream sees full initial invalidation after a reconnect.
+                fresh,_=login('admin',ADMIN)
+                c,response=dashboard_stream(fresh)
+                try:
+                    assert next_sse(response)==b'invalidate'
+                    with database() as d:
+                        d.execute('UPDATE op_auth_sessions SET expires_at=extract(epoch from now())::bigint-1 WHERE username=%s',('admin',))
+                    assert next_sse(response)==b'session-ended'
+                finally:
+                    c.close()
+                print('postgresql: dashboard stream commit/rollback, scope, logout and expiry passed',flush=True)
 
             def stored(raw):
                 with database() as db:
@@ -225,10 +284,15 @@ def test(binary,kind,postgres_url):
                 cookie_attributes(clear_secure['Set-Cookie'], age=0, secure=True)
                 active(secure)
                 active(issued[-1], 'admin')
+                stream_raw,_=login('admin',ADMIN)
+                unrelated,_=login('admin',ADMIN)
+                live_dashboard(stream_raw,unrelated)
+                # Restore valid session after the synthetic expiry test.
+                last_valid,_=login('admin',ADMIN)
                 # Database failure is a service error, never "not signed in".
                 with database() as db:
                     db.execute('DROP TABLE op_auth_sessions')
-                api('/status',cookie=issued[-1],expected=500)
+                api('/status',cookie=last_valid,expected=500)
                 print(f'{kind}: real process replacement, cookie policy, expiry, cap and revocations passed', flush=True)
             finally:
                 stop()

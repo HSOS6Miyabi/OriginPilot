@@ -70,7 +70,7 @@ pub fn require_postgres_url(url:&str)->Result<()> {
         "数据库连接地址必须使用 postgres: 或 postgresql:，并预装 TimescaleDB");
     Ok(())
 }
-const SCHEMA_VERSION:i64=8;
+const SCHEMA_VERSION:i64=9;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -137,6 +137,11 @@ async fn migrate(pool:&PgPool)->Result<()> {
     }
     if version<8 {
         for statement in include_str!("migrations/008_auth_pg.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+    }
+    if version<9 {
+        for statement in include_str!("migrations/009_dashboard_updates.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
     }

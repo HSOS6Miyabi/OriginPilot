@@ -321,8 +321,8 @@ const healthTag=s=>statusTag(healthText[s]||'等待检查',({healthy:'good',unhe
 // The latest failed sample is not shown green while the failover streak is still accumulating.
 const latestHealthTag=h=>h?.last&&!availableSample(h.last)?sampleTag(h.last):healthTag(h?.status);
 function setError(form,e){form.querySelector(':scope > .error').textContent=e?.message??String(e??'')}
-function clearSession(){sessionEpoch++;sessionActive=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
-async function start(){const s=await api('/status');if(!s.initialized||!s.authenticated){clearSession();renderAuth(!s.initialized,s.environment_database,s.registration_enabled);return;}sessionActive=true;await refresh();}
+function clearSession(){pauseUpdates();dirtyDashboard=false;updateDelay=500;sessionEpoch++;sessionActive=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
+async function start(){const s=await api('/status');if(!s.initialized||!s.authenticated){clearSession();renderAuth(!s.initialized,s.environment_database,s.registration_enabled);return;}sessionActive=true;startUpdates();await refresh();}
 function themeControl(){const choice=document.documentElement.dataset.themePreference||'system';return `<label class="theme-control"><span>外观</span><select data-theme-control>${[['system','跟随系统'],['light','浅色'],['dark','深色']].map(([value,label])=>`<option value="${value}" ${value===choice?'selected':''}>${label}</option>`).join('')}</select></label>`;}
 function renderAuth(setup,environmentDatabase,registrationEnabled=false,register=false){clearTimeout(toast.timer);$('#toast').classList.remove('visible');app.innerHTML=`<main class="panel auth"><div class="auth-heading">${brand()}${themeControl()}</div><h1>${setup?'初始化服务':register?'注册用户':'用户登录'}</h1><p class="muted">${setup?(environmentDatabase?'数据库已由环境变量配置，请设置管理员密码。初始化令牌位于服务启动日志。':'选择数据库，设置管理员密码。初始化令牌位于服务启动日志。'):'登录后管理源站、切换策略与监控报告。'}</p><form id="auth-form">${setup?input('初始化令牌','token','','password','required autocomplete="off"'):''}${setup?'':input('用户名','username',register?'':'admin','text','required minlength="3" maxlength="32" autocomplete="username"')}${input(setup?'管理员密码':'密码','password','','password',`required maxlength="256" ${setup||register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"'}`)}${setup&&!environmentDatabase?select('数据库','db_kind',{sqlite:'SQLite · 内置数据库',postgresql:'TimescaleDB · PostgreSQL 外部数据库'},'sqlite')+'<div id="pg" hidden>'+input('TimescaleDB 连接地址','db_url','','password','placeholder="postgresql://user:password@host:5432/database"')+'</div>':''}${!setup&&!register?'<label class="checkline"><input name="remember" type="checkbox" aria-describedby="remember-hint"> 在此设备记住我（30 天）</label><p class="hint" id="remember-hint">仅在自己的设备上勾选。</p>':''}<button class="primary" type="submit">${setup?'初始化并登录':register?'注册并登录':'登录'}</button><div class="error"></div></form>${!setup&&registrationEnabled?`<button id="auth-toggle" type="button">${register?'返回登录':'注册新账户'}</button>`:''}</main>`;let f=$('#auth-form');const toggle=$('#auth-toggle');if(toggle)toggle.onclick=()=>renderAuth(false,environmentDatabase,registrationEnabled,!register);if(setup&&!environmentDatabase)f.db_kind.onchange=()=>{$('#pg').hidden=f.db_kind.value!=='postgresql'};f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('button');b.disabled=true;if(toggle)toggle.disabled=true;try{const payload=Object.fromEntries(new FormData(f));if(!setup&&!register)payload.remember=f.elements.remember.checked;await api(setup?'/setup':register?'/register':'/login','POST',payload);sessionEpoch++;sessionActive=true;await refresh()}catch(e){setError(f,e)}finally{b.disabled=false;if(toggle)toggle.disabled=false}};}
 function shell(content){app.innerHTML=`<header>${brand()}<div class="row">${themeControl()}<span class="tag" title="当前用户">${esc(data.username||'admin')}</span><span class="tag">${esc(data.database||'')}</span>${data.is_admin!==false?'<button data-action="settings">设置</button>':''}<button data-action="account">${data.is_admin!==false&&hasFeature('accounts')?'用户管理':'账户设置'}</button><button data-action="logout">退出</button></div></header><main>${content}</main>`;}
@@ -749,4 +749,55 @@ async function settings(){
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;const act=b.dataset.action,i=Number(b.dataset.index),j=Number(b.dataset.ci),s=data.sites.find(s=>s.id===b.dataset.id);try{switch(act){case 'new':if(canCreate())showEditor();break;case 'clone':if(s&&canCreate())cloneInstance(s);break;case 'export':if(s)await exportReport(s);break;case 'edit':if(s)showEditor(s);break;case 'close':modal.close();editing=null;break;case 'view':if(s){current=s.id;await refresh()}break;case 'back':current=null;await refresh();break;case 'settings':await settings();break;case 'account':await accountSettings();break;case 'logout':await api('/logout','POST',{});clearSession();await start();break;case 'toggle':{if(s){b.disabled=true;try{await api('/sites/'+s.id+'/enable','PUT',{enabled:!s.config.enabled});toast(s.config.enabled?'已暂停监视':'已启用监视');await refresh()}finally{b.disabled=false}}break;}case 'probe':{if(!s)break;b.disabled=true;try{const result=await api('/sites/'+s.id+'/probe','POST',{});modal.innerHTML='<div class="dialog-head"><h2>独立源站检查结果</h2><button data-action="close">关闭</button></div><div class="hint">此次检查不会修改云端配置或连续检查次数。</div>'+result.origins.map(o=>'<div class="origin-editor"><div class="row between"><strong>'+esc(o.name)+'</strong>'+sampleTag(o.sample)+'</div><p>'+esc(o.sample.detail)+'</p><small>'+fmt(o.sample.latency)+'</small></div>').join('');modal.showModal()}finally{b.disabled=false}break;}case 'verify':{const v=await api('/sites/'+s.id+'/verify','POST',{});toast((dnsProvider(s.config)?'云端 DNS 记录 '+(v.record_type||dnsType(s.config))+'：':'云端源站：')+v.target+(v.managed?'（已配置）':'（未受管理）'));break;}case 'discover':{syncEditor();b.disabled=true;try{await loadDiscovery(discoveryScope(editing.config))}finally{b.disabled=false}break;}case 'discover-scope':{const scope=$('#discover-scope')?.value;if(scope)await loadDiscovery(scope);break;}case 'discover-more':{const d=validDiscovery();if(d?.next)await loadDiscovery(d.scope,d.next,true);break;}case 'discover-group-more':{const d=validDiscovery();if(d?.group_next)await loadDiscovery(d.scope,d.group_next,true);break;}case 'discover-use':useDiscoveredDomain();break;case 'discover-group-members':useDiscoveredGroup(false);break;case 'discover-group-add':useDiscoveredGroup(true);break;case 'remove':if(confirm('确认永久删除此站点及监控历史？')){await api('/sites/'+editing.id,'DELETE');modal.close();editing=null;current=null;await refresh()}break;default:if(!editing)break;syncEditor();let a=editing.config.origins,m=Number(b.closest('[data-member]')?.dataset.member),o=Number.isFinite(m)?a[i]?.members?.[m]:a[i];if(act==='origin-add'&&a.length<16){if(grouped(editing.config)){const g=newGroup(a.length);g.priority=Math.min(65535,Math.max(...a.map(priorityOf))+1);a.push(g);}else a.push(newOrigin(a.length));}if(act==='member-up'&&m>0)[a[i].members[m],a[i].members[m-1]]=[a[i].members[m-1],a[i].members[m]];if(act==='member-down'&&m<a[i].members.length-1)[a[i].members[m],a[i].members[m+1]]=[a[i].members[m+1],a[i].members[m]];if(act==='member-add'&&a[i].members.length<16)a[i].members.push(newOrigin(a[i].members.length));if(act==='member-remove'&&a[i].members.length>1&&Number.isFinite(m)){a[i].members.splice(m,1);a[i].min_healthy=Math.min(a[i].min_healthy,a[i].members.length);}if(act==='origin-remove'&&a.length>2)a.splice(i,1);if(act==='up'&&i>0)[a[i],a[i-1]]=[a[i-1],a[i]];if(act==='down'&&i<a.length-1)[a[i],a[i+1]]=[a[i+1],a[i]];if(act==='condition-add'&&o&&o.failure_conditions.length<16)o.failure_conditions.push(newCondition());if(act==='condition-remove'&&o&&o.failure_conditions.length>1)o.failure_conditions.splice(j,1);renderEditor()}}catch(err){toast(err.message)}});
 modal.addEventListener('close',()=>{editing=null;modal.classList.remove('ddns-dialog');modal.removeAttribute('aria-labelledby')});
 start().catch(e=>{app.innerHTML=`<main class="panel auth">${brand()}<p class="error">${esc(e.message)}</p><button id="retry">重新连接</button></main>`;$('#retry').onclick=()=>location.reload()});
-setInterval(()=>{if(!modal.open&&document.visibilityState==='visible'&&document.querySelector('header')&&!document.activeElement?.matches('input,select'))refresh().catch(e=>toast(e.message))},5000);
+let updateStream=null,updateTimer=null,updateDelay=500,dirtyDashboard=false;
+function pauseUpdates(){
+    if(updateStream){updateStream.abort();updateStream=null;}
+    clearTimeout(updateTimer);updateTimer=null;
+}
+function consumeDashboardChange(){
+    if(!dirtyDashboard||!sessionActive||document.visibilityState!=='visible'||modal.open||document.activeElement?.matches('input,select'))return;
+    dirtyDashboard=false;
+    refresh().catch(e=>{if(sessionActive)toast(e.message)});
+}
+function startUpdates(){
+    if(!sessionActive||updateStream||updateTimer||document.visibilityState!=='visible')return;
+    const controller=new AbortController(),epoch=sessionEpoch;
+    updateStream=controller;
+    const current=()=>updateStream===controller&&epoch===sessionEpoch&&sessionActive;
+    (async()=>{
+        const response=await fetch('/api/overview/updates',{headers:{'x-originpilot-request':'1','accept':'text/event-stream'},signal:controller.signal,credentials:'same-origin'});
+        if(!current())return;
+        if(response.status===401){clearSession();await start();return;}
+        if(!response.ok||!response.body||!response.headers.get('content-type')?.startsWith('text/event-stream'))throw Error('实时更新暂不可用');
+        const reader=response.body.getReader(),decoder=new TextDecoder();
+        let buffer='';
+        try{
+            for(;;){
+                const {value,done}=await reader.read();
+                if(!current()||done)break;
+                buffer+=decoder.decode(value,{stream:true});
+                let end;
+                while((end=buffer.indexOf('\n\n'))!==-1){
+                    const frame=buffer.slice(0,end);
+                    buffer=buffer.slice(end+2);
+                    const kind=frame.split('\n').find(line=>line.startsWith('event:'))?.slice(6).trim();
+                    if(kind==='session-ended'){clearSession();await start();return;}
+                    if(kind==='invalidate'){updateDelay=500;dirtyDashboard=true;consumeDashboardChange();}
+                }
+                if(buffer.length>4096)throw Error('实时更新响应无效');
+            }
+        }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
+    })().catch(()=>{}).finally(()=>{
+        if(!current())return;
+        updateStream=null;
+        if(document.visibilityState!=='visible')return;
+        updateTimer=setTimeout(()=>{updateTimer=null;startUpdates()},updateDelay);
+        updateDelay=Math.min(15000,2*updateDelay);
+    });
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){startUpdates();consumeDashboardChange();}else pauseUpdates();});
+document.addEventListener('focusout',()=>queueMicrotask(consumeDashboardChange));
+modal.addEventListener('close',consumeDashboardChange);
+window.addEventListener('pagehide',pauseUpdates);
+window.addEventListener('pageshow',startUpdates);
+
