@@ -96,6 +96,8 @@ def run(binary,db_url):
                         page.on("pageerror",lambda e:errors.append(str(e)))
                         assert context.request.get(url+"/api/overview").status==401
                         overview_calls=[]
+                        overview_responses=[]
+                        page.on('response',lambda r: overview_responses.append(r) if r.ok and r.url==url+'/api/overview' else None)
                         update_streams=[]
                         page.on("request",lambda req: (overview_calls if req.url==url+"/api/overview" else update_streams).append(req)
                                 if req.url in (url+"/api/overview", url+"/api/overview/updates") else None)
@@ -114,19 +116,24 @@ def run(binary,db_url):
                             return response.json()
                         assert api("/status")["authenticated"]
                         # With no sites, genuine monitor work cannot explain dashboard requests.
-                        page.wait_for_function("performance.getEntriesByName(location.origin+'/api/overview').length>=1")
-                        response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":89})
-                        assert response.ok
-                        page.wait_for_function("data.retention_days===89")
+                        initial_deadline=time.monotonic()+8
+                        while len(overview_responses)<2 and time.monotonic()<initial_deadline:
+                            page.wait_for_timeout(50)
+                        assert len(overview_responses)>=2 and all(r.finished() is None for r in overview_responses[:2])
+                        with page.expect_response(lambda r:r.url==url+"/api/overview" and r.ok) as first_update:
+                            response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":89})
+                            assert response.ok
+                        assert first_update.value.json()["retention_days"]==89
                         after_commit=len(overview_calls)
                         stream_count=len(update_streams)
                         assert stream_count>=1
                         page.wait_for_timeout(6200)  # crosses the previous five-second GET interval
                         assert len(overview_calls)==after_commit
                         assert len(update_streams)==stream_count
-                        response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":90})
-                        assert response.ok
-                        page.wait_for_function("data.retention_days===90")
+                        with page.expect_response(lambda r:r.url==url+"/api/overview" and r.ok) as second_update:
+                            response=context.request.put(url+"/api/retention",headers={"x-originpilot-request":"1"},data={"days":90})
+                            assert response.ok
+                        assert second_update.value.json()["retention_days"]==90
                         # Create a group-mode instance entirely through the real WebUI.
                         page.get_by_role("button",name="＋ 添加站点").click()
                         f=page.locator("#editor")
