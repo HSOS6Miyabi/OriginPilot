@@ -1,4 +1,5 @@
 \set ON_ERROR_STOP on
+\set VERBOSITY verbose
 -- Disposable test DB only. Do not run on any application or live instance.
 DO $fixture$
 BEGIN

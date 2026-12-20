@@ -101,8 +101,8 @@ def typed_storage_fixture(stack, ts):
     )
     if p.returncode:
         for line in p.stderr.splitlines():
-            if re.fullmatch(r".*/typed-storage-fixture\.sql:\d+: ERROR:.*", line):
-                print(line.rsplit("/", 1)[-1][:240], flush=True)
+            if match:=re.search(r"\b(typed-storage-fixture|008_probe_storage_pg|009_event_storage_pg)\.sql:\d+: ERROR:.*$",line):
+                print(match.group(0)[:240],flush=True)
         raise RuntimeError(f"typed storage fixture failed ({p.returncode})")
     sizes = re.findall(r"(?m)^(before|after)\|(\d+)\|(\d+)$", p.stdout)
     plans = re.findall(r"(?m)^(before|after)\|(public|report)\|(11)\|([0-9.]+)\|([0-9.]+)$", p.stdout)
