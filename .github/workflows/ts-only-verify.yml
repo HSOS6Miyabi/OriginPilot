@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: op-ts-only-native
+  group: op-ts-only-validated
   cancel-in-progress: true
 jobs:
   postgres-runtime:
@@ -38,7 +38,7 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends postgresql-client python3 python3-psycopg python3-cryptography nodejs
       - name: Check the actual PostgreSQL-only release executable
         run: |
-          cargo check --release --bin originpilot
+          cargo check --release --locked --bin originpilot
           cargo tree --edges normal --no-default-features > /tmp/op-runtime-deps
           ! grep -F sqlx-sqlite /tmp/op-runtime-deps
       - uses: actions/upload-artifact@v4
@@ -47,11 +47,12 @@ jobs:
           path: Cargo.lock
           if-no-files-found: error
       - name: Verify native TimescaleDB behavioral contracts
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --locked -- --nocapture
       - name: Verify real restart, rejected backends, and offline migration
         run: |
-          cargo build --release
+          cargo build --release --locked
           python3 tests/timescale_only_environment.py target/release/originpilot
           python3 tests/timescale_offline_import.py target/release/originpilot
+          python3 tests/notifications.py target/release/originpilot
       - name: Verify OpenWrt script syntax
         run: sh -n packaging/openwrt/originpilot.init

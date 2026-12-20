@@ -64,7 +64,7 @@ def exercise(binary, url, root, copied_business):
     key=bytes(range(32))
     nonce=os.urandom(12)
     site,user="fixture-site","memberone"
-    fixture_value=b"test-only origin credential"
+    fixture_value=b'{"access_id":"fixture","secret_key":"synthetic-only"}'
     wrapped=(nonce+AESGCM(key).encrypt(nonce,fixture_value,site.encode())).hex()
     session="ab"*32
     digest=fingerprint(session.encode())
@@ -95,7 +95,9 @@ def exercise(binary, url, root, copied_business):
         src.execute("INSERT INTO auth_sessions VALUES(42,?,?,?)",(digest,user,instant+3600))
     # Valid but paused limits the fixture to its own loopback process; no upstream providers.
     config=json.dumps(dict(name="Fixture · UTF-8",domain="fixture.invalid",zone_id="fixture",
-                           provider="edgeone",mode="monitor",enabled=False,origins=[]),ensure_ascii=False)
+                           provider="edgeone",mode="monitor",enabled=False,interval=60,timeout=2,
+                           failure_count=1,recovery_count=1,recovery_seconds=0,dwell_seconds=0,
+                           retry_seconds=10,confirm_seconds=20,origins=[]),ensure_ascii=False)
     runtime='{}'
     site_values=(site,'r:fixture',config,wrapped,runtime,instant)
     checks=[(site,"@public",instant-6,1,0,19,200,""),(site,"α",instant-5,0,1,37,502,"失败\n502")]

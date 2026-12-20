@@ -219,8 +219,9 @@ async fn process(a:&App,db:&Db)->Result<Work>{
         Err(e)=>{
             let failures=s.failures.saturating_add(1);
             let delay=30i64.saturating_mul(1i64<<failures.saturating_sub(1).clamp(0,7)).min(3600);
-            sqlx::query("UPDATE op_notification_settings SET last_error=$1,retry_at=$2,failures=$3 WHERE id=1").bind(e.to_string()).bind(model::now()+delay).bind(failures).execute(&db.pool).await?;
-            Ok(Work::At(model::now()+delay))
+            let retry_at=model::now().saturating_add(delay);
+            sqlx::query("UPDATE op_notification_settings SET last_error=$1,retry_at=$2,failures=$3 WHERE id=1").bind(e.to_string()).bind(retry_at).bind(failures).execute(&db.pool).await?;
+            Ok(Work::At(retry_at))
         }
     }
 }
@@ -269,10 +270,10 @@ pub async fn run(a:Arc<App>){
                     _=a.notification_wake.notified()=>false,
                 },
                 Work::At(at)=>{
-                    let ms=(at.saturating_sub(model::now())).max(0) as u64;
+                    let wait_secs=(at.saturating_sub(model::now())).max(0) as u64;
                     tokio::select! {
                         notification=listener.try_recv()=>!matches!(notification,Ok(Some(_))),
-                        _=tokio::time::sleep(Duration::from_secs(ms))=>false,
+                        _=tokio::time::sleep(Duration::from_secs(wait_secs))=>false,
                         _=a.notification_wake.notified()=>false,
                     }
                 }
