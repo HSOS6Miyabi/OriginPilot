@@ -49,7 +49,9 @@ jobs:
       - name: Verify TimescaleDB test fixture
         run: psql -X -w -v ON_ERROR_STOP=1 "$TEST_POSTGRES_URL" -c 'CREATE EXTENSION IF NOT EXISTS timescaledb'
       - name: Test release profile
-        run: cargo test --release --locked
+        run: |
+          cargo test --release --locked
+          cargo test --release --locked slow_console_cannot_hold_request_writer_and_overflow_is_counted -- --nocapture
       - name: Build release executable
         run: cargo build --release --locked
       - name: Validate frontend and run service integration test
