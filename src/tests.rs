@@ -10,9 +10,8 @@ fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.h
 #[test]fn cascade_and_preferred_return(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{update(&mut r,&c,0,t,false,true);update(&mut r,&c,1,t,false,true);update(&mut r,&c,2,t,true,false);}assert_eq!(decide(&c,&r,105),Decision::Switch(c.origins[2].id.clone()));r.active=Some(c.origins[2].id.clone());r.last_switch=105;for t in [110,115,120]{update(&mut r,&c,1,t,true,false);update(&mut r,&c,2,t,true,false);}assert_eq!(decide(&c,&r,120),Decision::Switch(c.origins[1].id.clone()));r.active=Some(c.origins[1].id.clone());r.last_switch=120;for t in [125,130,135]{update(&mut r,&c,0,t,true,false);update(&mut r,&c,1,t,true,false);}assert_eq!(decide(&c,&r,135),Decision::Switch(c.origins[0].id.clone()));r.active=Some(c.origins[0].id.clone());assert_eq!(decide(&c,&r,135),Decision::Stay);}
 #[test]fn refuses_unknown_and_all_down(){let c=config();let mut r=Runtime{active:Some(c.origins[0].id.clone()),..Default::default()};for t in [100,105]{for i in 0..3{update(&mut r,&c,i,t,false,true);}}assert_eq!(decide(&c,&r,105),Decision::NoHealthy);update(&mut r,&c,1,110,true,false);assert_eq!(decide(&c,&r,110),Decision::NoHealthy);r.pending=Some(Pending{from:c.origins[0].id.clone(),to:c.origins[1].id.clone(),since:110,request_id:"test".into()});assert_eq!(decide(&c,&r,110),Decision::Wait);}
 #[tokio::test]async fn actual_http_checks(){let state=Arc::new(AtomicUsize::new(0));let route=axum::Router::new().route("/health",axum::routing::get({let state=state.clone();move||{let n=state.load(Ordering::SeqCst);async move{let mut h=HeaderMap::new();if n==1{h.insert("x-maintenance",HeaderValue::from_static("true"));}(if n==0{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE},h,"test")}}}));let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,route).await.unwrap()});let mut c=config();c.origins[0].health_url=format!("http://unresolvable.invalid:{}/health", addr.port());c.origins[0].target=addr.ip().to_string();let p=engine::Prober::new().unwrap();assert!(p.check(&c.origins[0],2).await.ok);state.store(1,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&!s.eligible);state.store(2,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&s.eligible);task.abort();}
-async fn db_contract(kind:&str,url:&str){
-    sqlx::any::install_default_drivers();
-    let db=Db::connect(kind,url).await.unwrap();
+async fn db_contract(url:&str){
+    let db=Db::connect(url).await.unwrap();
     let mut c=config();
     c.zone_id=format!("zone-{}",id());
     let mut s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
@@ -96,8 +95,7 @@ async fn db_contract(kind:&str,url:&str){
     assert!(db.get(&s.id).await.unwrap().is_none());
     assert!(worker.schedules().await.unwrap().iter().all(|r|r.id!=s.id));
 }
-#[tokio::test]async fn sqlite_contract(){db_contract("sqlite","sqlite::memory:").await;}
-#[tokio::test]async fn postgres_contract(){if let Ok(url)=std::env::var("TEST_POSTGRES_URL"){db_contract("postgresql",&url).await;}else{eprintln!("TEST_POSTGRES_URL is not configured");}}
+#[tokio::test]async fn postgres_contract(){let url=crate::db::test_url().await;db_contract(&url).await;}
 #[test]fn encrypted_credentials(){let v=Vault::new(&[7;32]).unwrap();let a=v.seal("site-a","private-value").unwrap();assert_eq!(v.open("site-a",&a).unwrap(),"private-value");assert!(v.open("site-b",&a).is_err());assert_ne!(a,v.seal("site-a","private-value").unwrap());}
 
 #[test]
@@ -140,57 +138,6 @@ fn restart_requires_fresh_health_and_preserves_pending() {
     r.reset_observations();
     assert!(r.pending.is_some());
     assert_eq!(decide(&c,&r,130),Decision::Wait);
-}
-#[tokio::test]
-async fn migrates_existing_sqlite() {
-    sqlx::any::install_default_drivers();
-    let dir=std::env::temp_dir().join(format!("originpilot-{}",id()));
-    std::fs::create_dir(&dir).unwrap();
-    let url=crate::db::sqlite_setup_url(&dir.join("database.sqlite")).unwrap();
-    let db=Db::connect("sqlite",&url).await.unwrap();
-    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,7);
-    sqlx::query("DROP INDEX op_checks_site_time").execute(&db.pool).await.unwrap();
-    sqlx::query("DROP INDEX op_checks_public_metrics").execute(&db.pool).await.unwrap();
-    sqlx::query("DROP TABLE op_schema_version").execute(&db.pool).await.unwrap();
-    db.set_retention(42).await.unwrap();
-    db.pool.close().await;
-    let db=Db::connect("sqlite",&url).await.unwrap();
-    assert_eq!(db.retention().await.unwrap(),42);
-    let public_index:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='op_checks_public_metrics'").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(public_index,1);
-    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(version,7);
-    sqlx::query("DROP INDEX op_checks_public_metrics").execute(&db.pool).await.unwrap();
-    sqlx::query("CREATE INDEX op_checks_public_time ON op_checks(ts,site_id) WHERE origin_id='@public'").execute(&db.pool).await.unwrap();
-    sqlx::query("UPDATE op_schema_version SET version=4 WHERE id=1").execute(&db.pool).await.unwrap();
-    db.pool.close().await;
-    let db=Db::connect("sqlite",&url).await.unwrap();
-    let indexes:Vec<String>=sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('op_checks_public_time','op_checks_public_metrics')").fetch_all(&db.pool).await.unwrap();
-    assert_eq!(indexes,vec!["op_checks_public_metrics".to_owned()]);
-    assert_eq!(db.retention().await.unwrap(),42);
-    // A version-six DNS-only site retains its owner, configuration and history.
-    let mut cfg=config();cfg.provider=Provider::CloudflareDns;cfg.zone_id="a".repeat(32);cfg.record_id="b".repeat(32);
-    let s=Site{id:id(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false};
-    db.create_owned(&s,"","alice").await.unwrap();
-    let old_key=format!("user:alice:cloudflare:{}:{}",cfg.zone_id,cfg.domain);
-    sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(old_key).bind(&s.id).execute(&db.pool).await.unwrap();
-    db.commit(&s.id,&s.runtime,&[("@public".into(),sample(now(),true,false))],&[]).await.unwrap();
-    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
-    db.pool.close().await;
-    let db=Db::connect("sqlite",&url).await.unwrap();
-    let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&s.id).fetch_one(&db.pool).await.unwrap();
-    assert_eq!(key,format!("user:alice:{}",cfg.resource_key()));
-    assert_eq!(db.owner(&s.id).await.unwrap().as_deref(),Some("alice"));
-    assert_eq!(db.report(&s.id,1).await.unwrap().buckets.len(),1);
-    assert_eq!(db.get(&s.id).await.unwrap().unwrap().0.config.dns_type(),Some("A"));
-    cfg.record_id="c".repeat(32);
-    for(i,o)in cfg.origins.iter_mut().enumerate(){o.target=format!("2001:db8::{}",i+1);}
-    let v6=Site{id:id(),config:cfg,runtime:Runtime::default(),has_credentials:false};
-    db.create_owned(&v6,"","alice").await.unwrap();
-    assert!(db.create_owned(&Site{id:id(),..v6.clone()},"","alice").await.is_err());
-    db.pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -293,59 +240,6 @@ fn legacy_group_priorities_follow_original_order(){
     assert_eq!(loaded.origins.iter().map(|g|g.id.clone()).collect::<Vec<_>>(),old);
 }
 
-#[tokio::test]
-async fn sqlite_space_reclamation() {
-    sqlx::any::install_default_drivers();
-    for legacy in [false,true] {
-        let dir=std::env::temp_dir().join(format!("originpilot-vacuum-{}",id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path=dir.join("database.sqlite");
-        let url=crate::db::sqlite_setup_url(&path).unwrap();
-        let mut db=Db::connect("sqlite",&url).await.unwrap();
-        let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
-        assert_eq!(mode,2);
-        if legacy {
-            let mut conn=db.pool.acquire().await.unwrap();
-            sqlx::query("PRAGMA auto_vacuum=NONE").execute(&mut *conn).await.unwrap();
-            sqlx::query("VACUUM").execute(&mut *conn).await.unwrap();
-            drop(conn);
-            db.pool.close().await;
-            db=Db::connect("sqlite",&url).await.unwrap();
-            let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
-            assert_eq!(mode,0);
-        }
-        let mut c=config();
-        c.zone_id=format!("zone-{}",id());
-        let s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
-        db.create(&s,"").await.unwrap();
-        let old=now()-31*86400;
-        let mut rows:Vec<_>=(0..1300).map(|i| {
-            let mut value=sample(old+i,true,false);
-            value.detail="x".repeat(4096);
-            ("expired".into(),value)
-        }).collect();
-        rows.push(("@public".into(),sample(now(),true,false)));
-        let mut expired=Event::new(&s.id,"test","expired");
-        expired.ts=old;
-        db.commit(&s.id,&s.runtime,&rows,&[expired,Event::new(&s.id,"test","current")]).await.unwrap();
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&db.pool).await.unwrap();
-        let before=std::fs::metadata(&path).unwrap().len();
-        db.prune().await.unwrap();
-        let after=std::fs::metadata(&path).unwrap().len();
-        assert!(after<before/2,"SQLite file size: {before} -> {after}");
-        let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&db.pool).await.unwrap();
-        let free:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&db.pool).await.unwrap();
-        assert_eq!((mode,free),(2,0));
-        let report=db.report(&s.id,1).await.unwrap();
-        assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),1);
-        assert_eq!(db.events(Some(&s.id),0,10).await.unwrap().len(),1);
-        let integrity:String=sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&db.pool).await.unwrap();
-        assert_eq!(integrity,"ok");
-        assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&db.pool).await.unwrap().is_empty());
-        db.pool.close().await;
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
 
 #[test]
 fn ordinary_users_only_check_public_addresses(){
@@ -356,8 +250,7 @@ fn ordinary_users_only_check_public_addresses(){
 }
 #[tokio::test]
 async fn owned_sites_are_isolated(){
-    sqlx::any::install_default_drivers();
-    let db=crate::db::Db::connect("sqlite","sqlite::memory:").await.unwrap();
+    let db=crate::db::test_db().await;
     let a=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
     let b=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
     db.create_owned(&a,"","alice").await.unwrap();
@@ -372,24 +265,41 @@ async fn owned_sites_are_isolated(){
 }
 
 #[tokio::test]
-async fn migrates_legacy_account_schema(){
-    let dir=std::env::temp_dir().join(format!("originpilot-accounts-{}",id()));
-    std::fs::create_dir(&dir).unwrap();
-    let path=dir.join("installation.sqlite");
-    let pool=crate::db::bootstrap(&path).await.unwrap();
-    sqlx::query("DROP TABLE accounts").execute(&pool).await.unwrap();
-    sqlx::query("CREATE TABLE accounts(username TEXT PRIMARY KEY,password_hash TEXT NOT NULL)").execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO accounts(username,password_hash) VALUES('alice','legacy-hash')").execute(&pool).await.unwrap();
-    pool.close().await;
-    let pool=crate::db::bootstrap(&path).await.unwrap();
-    let row:(String,i64)=sqlx::query_as("SELECT password_hash,enabled FROM accounts WHERE username='alice'").fetch_one(&pool).await.unwrap();
-    assert_eq!(row,("legacy-hash".into(),1));
-    sqlx::query("UPDATE accounts SET enabled=0 WHERE username='alice'").execute(&pool).await.unwrap();
-    pool.close().await;
-    let pool=crate::db::bootstrap(&path).await.unwrap();
-    let enabled:i64=sqlx::query_scalar("SELECT enabled FROM accounts WHERE username='alice'").fetch_one(&pool).await.unwrap();
-    assert_eq!(enabled,0);
-    pool.close().await;std::fs::remove_dir_all(dir).unwrap();
+async fn postgres_account_scope_and_revocation() {
+    let db=crate::db::test_db().await;
+    let pool=&db.pool;
+    sqlx::query("INSERT INTO op_auth_admin(id,password_hash) VALUES(1,'fixture-admin')").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO op_auth_accounts(username,password_hash) VALUES('alice','fixture-a'),('bob','fixture-b')").execute(pool).await.unwrap();
+    for (user,n) in [("alice",1u8),("bob",2),("admin",3)] {
+        sqlx::query("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES($1,$2,$3)")
+            .bind(vec![n;32]).bind(user).bind(now()+60).execute(pool).await.unwrap();
+    }
+    let mut issuing=pool.begin().await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT password_hash FROM op_auth_accounts WHERE username='alice' FOR UPDATE")
+        .fetch_one(&mut *issuing).await.unwrap();
+    let mut changer=pool.begin().await.unwrap();
+    let pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *changer).await.unwrap();
+    let change=tokio::spawn(async move {
+        sqlx::query("UPDATE op_auth_accounts SET enabled=false WHERE username='alice'").execute(&mut *changer).await.unwrap();
+        changer.commit().await.unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5),async{
+        loop{
+            let waiting:bool=sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1))>0").bind(pid).fetch_one(pool).await.unwrap();
+            if waiting{break}
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    sqlx::query("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES($1,'alice',$2)")
+        .bind(vec![4u8;32]).bind(now()+60).execute(&mut *issuing).await.unwrap();
+    issuing.commit().await.unwrap();
+    change.await.unwrap();
+    let sessions:Vec<String>=sqlx::query_scalar("SELECT username FROM op_auth_sessions ORDER BY username").fetch_all(pool).await.unwrap();
+    assert_eq!(sessions,vec!["admin","bob"]);
+    sqlx::query("UPDATE op_auth_admin SET password_hash='fixture-replaced' WHERE id=1").execute(pool).await.unwrap();
+    let sessions:Vec<String>=sqlx::query_scalar("SELECT username FROM op_auth_sessions").fetch_all(pool).await.unwrap();
+    assert_eq!(sessions,vec!["bob"]);
+    db.pool.close().await;
 }
 
 #[test]
@@ -469,18 +379,15 @@ fn explicit_record_type_and_provider_specific_ports(){
 
 #[tokio::test]
 async fn cloudflare_record_identity_migration_preserves_existing_site(){
-    sqlx::any::install_default_drivers();
-    let dir=std::env::temp_dir().join(format!("originpilot-migration-{}",id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let url=crate::db::sqlite_setup_url(&dir.join("db.sqlite")).unwrap();
-    let db=Db::connect("sqlite",&url).await.unwrap();
+    let url=crate::db::test_url().await;
+    let db=Db::connect(&url).await.unwrap();
     let mut c=config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
     let site=Site{id:id(),config:c.clone(),runtime:Runtime::default(),has_credentials:false};
     db.create(&site,"").await.unwrap();
     sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(format!("cloudflare:{}:{}",c.zone_id,c.domain)).bind(&site.id).execute(&db.pool).await.unwrap();
     sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
     db.pool.close().await;
-    let db=Db::connect("sqlite",&url).await.unwrap();
+    let db=Db::connect(&url).await.unwrap();
     let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&site.id).fetch_one(&db.pool).await.unwrap();
     assert_eq!(key,c.resource_key());
     c.mode=Mode::Ddns;c.ddns=Some(crate::ddns::Settings{family:crate::ddns::Family::Ipv6,..Default::default()});c.origins.clear();c.record_id="c".repeat(32);
@@ -489,8 +396,8 @@ async fn cloudflare_record_identity_migration_preserves_existing_site(){
     assert!(db.get(&site.id).await.unwrap().is_some());
     assert!(db.get(&ipv6.id).await.unwrap().is_some());
     db.pool.close().await;
-    std::fs::remove_dir_all(dir).unwrap();
 }
+
 
 // A replayed poll is not another independent observation or a reason to
 // extend the continuous recovery window.
@@ -551,8 +458,7 @@ fn ordinary_dns_allows_name_resolution_but_not_ambiguous_explicit_overwrite() {
 
 #[tokio::test]
 async fn dns_scope_serializes_name_claim_and_preserves_distinct_explicit_ids() {
-    sqlx::any::install_default_drivers();
-    let db=Db::connect("sqlite","sqlite::memory:").await.unwrap();
+    let db=crate::db::test_db().await;
     let mut cfg=config();
     cfg.mode=Mode::Automatic;
     cfg.provider=Provider::Dnspod;

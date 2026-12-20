@@ -15,7 +15,7 @@ uci commit originpilot
 /etc/init.d/originpilot start
 ```
 
-默认仅监听 127.0.0.1:8080，可通过 SSH 本地端口转发访问管理界面。若需局域网访问，请将 listen 配置为路由器的 LAN 地址并配置防火墙，避免向 WAN 直接开放管理端口。首次启动后，按页面提示使用数据目录中的 setup-token 完成初始化。默认使用 SQLite，数据和密钥保存在 /etc/originpilot；备份时应保留整个目录。修改 UCI 配置后执行 /etc/init.d/originpilot restart。
+默认仅监听 127.0.0.1:8080，可通过 SSH 本地端口转发访问管理界面。若需局域网访问，请将 listen 配置为路由器的 LAN 地址并配置防火墙，避免向 WAN 直接开放管理端口。首次启动后，按页面提示使用数据目录中的 setup-token 完成初始化。必须先配置 `database_url_file` 为受保护的连接文件（默认 `/etc/originpilot/database-url`），文件内容为已安装 TimescaleDB 扩展的数据库 URL。缺失时不会启动；密钥仍保存在 `/etc/originpilot`。已有 SQLite 安装先做[离线导入](../../ops/postgres/timescale-only-upgrade.md)，不会自动迁移。修改 UCI 配置后执行 /etc/init.d/originpilot restart。
 
 默认启用 DDNS、手动地址获取、云端查询、资源发现和历史报告，关闭其他运行模式、多用户和邮件通知。可编辑 disable_features，以英文逗号分隔需禁用的功能。网卡模式使用运行程序所在网络命名空间的网卡名称（如 pppoe-wan），不使用 UCI 逻辑接口名称。IPv4、IPv6 分别配置 A、AAAA 记录。
 

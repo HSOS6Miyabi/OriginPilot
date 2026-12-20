@@ -26,7 +26,7 @@ def run(binary, kind, db_url=''):
         with socket.socket() as s:
             s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
         base=f'http://127.0.0.1:{port}'
-        env=dict(os.environ, ORIGINPILOT_DATA=temp, ORIGINPILOT_LISTEN=f'127.0.0.1:{port}')
+        env=dict(os.environ, ORIGINPILOT_DATA=temp, ORIGINPILOT_LISTEN=f'127.0.0.1:{port}', ORIGINPILOT_DATABASE_URL=db_url)
         with open(pathlib.Path(temp)/'output.log','w+') as log:
             process=subprocess.Popen([str(pathlib.Path(binary).resolve())], env=env,stdout=log,stderr=log)
             opener=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -49,7 +49,7 @@ def run(binary, kind, db_url=''):
                 try: api('/api/overview'); raise AssertionError('anonymous access accepted')
                 except urllib.error.HTTPError as e: assert e.code==401
                 token=(pathlib.Path(temp)/'setup-token').read_text()
-                api('/api/setup','POST',{'token':token,'password':'integration-test-password','db_kind':kind,'db_url':db_url})
+                api('/api/setup','POST',{'token':token,'password':'integration-test-password'})
                 cfg={'name':'integration','website':'Production','domain':'www.example.com','provider':'edgeone','mode':'simulation','enabled':True,'zone_id':'zone-integration','record_id':'','region':'cn-hangzhou','origin_host':'','public_url':f'http://127.0.0.1:{origins[0].server_port}/health','interval':5,'timeout':2,'failure_count':1,'recovery_count':1,'recovery_seconds':0,'dwell_seconds':0,'retry_seconds':10,'confirm_seconds':30,'origins':[]}
                 import uuid
                 for i,server in enumerate(origins):
@@ -285,7 +285,11 @@ if __name__=='__main__':
     from ddns_interfaces import test as test_ddns_interfaces
 
     binary=str(pathlib.Path(sys.argv[1]).resolve(strict=True))
-    test_sessions(binary,'sqlite')
-    test_ddns_interfaces(binary)
-    run(binary,'sqlite')
-    if os.environ.get('TEST_POSTGRES_URL'): run(binary,'postgresql',os.environ['TEST_POSTGRES_URL'])
+    from timescale_fixture import timescale_database
+    control=os.environ["TEST_POSTGRES_URL"]
+    with timescale_database(control,"sessions") as url:
+        test_sessions(binary,"postgresql",url)
+    with timescale_database(control,"interfaces") as url:
+        test_ddns_interfaces(binary,url)
+    with timescale_database(control,"integration") as url:
+        run(binary,"postgresql",url)

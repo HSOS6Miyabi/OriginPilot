@@ -3,8 +3,8 @@ use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
-use sqlx::{migrate::MigrateDatabase, Sqlite, any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
-use std::{collections::HashMap, path::Path, sync::Arc, time::{Duration, Instant}};
+use sqlx::{postgres::{PgPoolOptions, PgRow}, PgPool, Row};
+use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 #[derive(Clone)]
 pub struct Vault(Aes256Gcm);
@@ -25,28 +25,9 @@ impl Vault {
     pub fn decode_credentials(&self, site: &str, encoded: &str) -> Result<Credentials> { Ok(serde_json::from_str(&self.open(site, encoded)?)?) }
 }
 
-pub async fn bootstrap(path: &Path) -> Result<SqlitePool> {
-    let options = SqliteConnectOptions::new().filename(path).create_if_missing(true).journal_mode(SqliteJournalMode::Wal).busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY CHECK(id=1), db_kind TEXT NOT NULL, db_url TEXT NOT NULL, password_hash TEXT NOT NULL)").execute(&pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)))").execute(&pool).await?;
-    let enabled_column:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('accounts') WHERE name='enabled'").fetch_one(&pool).await?;
-    if enabled_column==0{
-        sqlx::query("ALTER TABLE accounts ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1))").execute(&pool).await?;
-    }
-    sqlx::query("CREATE TABLE IF NOT EXISTS retired_accounts (username TEXT PRIMARY KEY)").execute(&pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS account_settings (id INTEGER PRIMARY KEY CHECK(id=1), registration_enabled INTEGER NOT NULL CHECK(registration_enabled IN (0,1)))").execute(&pool).await?;
-    sqlx::query("INSERT INTO account_settings(id,registration_enabled) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&pool).await?;
-    let mut tx=pool.begin().await?;
-    sqlx::raw_sql(include_str!("bootstrap_sessions.sql")).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM auth_sessions WHERE expires_at<=?").bind(crate::model::now()).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(pool)
-}
 #[derive(Clone)]
 pub struct Db {
-    pub pool: AnyPool,
-    pub kind: String,
+    pub pool: PgPool,
     schedules: Arc<tokio::sync::Mutex<Option<ScheduleCache>>>,
 }
 
@@ -75,49 +56,25 @@ pub struct Metric { pub site_id: String, pub total: i64, pub passed: i64, pub av
 #[derive(Serialize)]
 pub struct Report { pub since: i64, pub until: i64, pub bucket_seconds: i64, pub buckets: Vec<Bucket>, pub events: Vec<Event> }
 
-fn decode_site(row: &AnyRow) -> Result<(Site, String)> {
+fn decode_site(row: &PgRow) -> Result<(Site, String)> {
     let config: Config = serde_json::from_str(&row.try_get::<String, _>("config")?)?;
     let runtime: Runtime = serde_json::from_str(&row.try_get::<String, _>("runtime")?)?;
     let secret: String = row.try_get("secret")?;
     Ok((Site { id: row.try_get("id")?, config, runtime, has_credentials: !secret.is_empty() }, secret))
 }
-fn event_row(r: &AnyRow) -> Result<Event> {
+fn event_row(r: &PgRow) -> Result<Event> {
     Ok(Event { id: r.try_get("id")?, site_id: r.try_get("site_id")?, ts: r.try_get("ts")?, kind: r.try_get("kind")?, message: r.try_get("message")?, from_origin: r.try_get("from_origin")?, to_origin: r.try_get("to_origin")?, request_id: r.try_get("request_id")? })
 }
-pub(crate) fn sqlite_setup_url(path:&Path)->Result<String> {
-    let filename=path.to_str().context("SQLite 数据库路径必须为 UTF-8")?;
-    // Keep the path opaque to SQLx Any's URL parser, then SQLx SQLite
-    // percent-decodes it back to the native filename (including a Windows
-    // verbatim prefix, backslashes, and any literal query/fragment characters).
-    let encoded=percent_encoding::utf8_percent_encode(filename,percent_encoding::NON_ALPHANUMERIC);
-    Ok(format!("sqlite:{encoded}?mode=rwc"))
+pub fn require_postgres_url(url:&str)->Result<()> {
+    ensure!(url.starts_with("postgres://") || url.starts_with("postgresql://"),
+        "数据库连接地址必须使用 postgres: 或 postgresql:，并预装 TimescaleDB");
+    Ok(())
 }
-
-#[cfg(test)]
-#[test]
-fn sqlite_setup_url_roundtrips_portable_filenames() {
-    for filename in ["/tmp/data ? # % 測試/monitor.sqlite", r"\\?\C:\Data with spaces#100%\monitor.sqlite"] {
-        let path=Path::new(filename);
-        let url=sqlite_setup_url(path).unwrap();
-        let any:url::Url=url.parse().unwrap();
-        assert_eq!(any.scheme(),"sqlite");
-        assert_eq!(any.query(),Some("mode=rwc"));
-        assert_eq!(any.fragment(),None);
-        let sqlite:SqliteConnectOptions=any.as_str().parse().unwrap();
-        assert_eq!(sqlite.get_filename(),path);
-    }
-}
-
-pub fn database_kind(url:&str)->Result<&'static str> {
-    if url.starts_with("sqlite:") { Ok("sqlite") }
-    else if url.starts_with("postgres://") || url.starts_with("postgresql://") { Ok("postgresql") }
-    else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
-}
-const SCHEMA_VERSION:i64=7;
+const SCHEMA_VERSION:i64=8;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
-async fn timescale_before_migrate(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<bool> {
+async fn timescale_before_migrate(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<bool> {
     let installed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='timescaledb')",
     ).fetch_one(&mut **tx).await?;
@@ -133,7 +90,7 @@ async fn timescale_before_migrate(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> 
     Ok(!exists)
 }
 
-async fn timescale_check_dimension(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<()> {
+async fn timescale_check_dimension(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM timescaledb_information.dimensions
          WHERE hypertable_schema='public' AND hypertable_name='op_checks'
@@ -143,14 +100,10 @@ async fn timescale_check_dimension(tx: &mut sqlx::Transaction<'_, sqlx::Any>) ->
     Ok(())
 }
 
-async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
+async fn migrate(pool:&PgPool)->Result<()> {
     let mut tx=pool.begin().await?;
-    let fresh_timescale = if kind=="postgresql" {
-        sqlx::query("SELECT pg_advisory_xact_lock(418027310214)").execute(&mut *tx).await?;
-        timescale_before_migrate(&mut tx).await?
-    } else {
-        false
-    };
+    sqlx::query("SELECT pg_advisory_xact_lock(418027310214)").execute(&mut *tx).await?;
+    let fresh_timescale = timescale_before_migrate(&mut tx).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS op_schema_version (id BIGINT PRIMARY KEY CHECK (id=1), version BIGINT NOT NULL)").execute(&mut *tx).await?;
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
@@ -182,6 +135,11 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
         ).execute(&mut *tx).await.context("creating the empty OriginPilot probe hypertable failed")?;
         timescale_check_dimension(&mut tx).await?;
     }
+    if version<8 {
+        for statement in include_str!("migrations/008_auth_pg.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+    }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
@@ -202,34 +160,27 @@ pub(crate) fn placeholders(rows: usize, columns: usize) -> String {
 }
 
 impl Db {
-    pub async fn connect(kind: &str, url: &str) -> Result<Self> {
-        ensure!(database_kind(url)? == kind, "数据库连接地址与类型不符");
-        if kind == "sqlite" && !url.contains(":memory:") && !Sqlite::database_exists(url).await? {
-            Sqlite::create_database(url).await.context("无法创建 SQLite 数据库")?;
-        }
-        let options = || AnyPoolOptions::new().max_connections(if kind == "sqlite" {1} else {8}).acquire_timeout(Duration::from_secs(10));
-        let pool = match options().connect(url).await {
+    pub async fn connect(url:&str)->Result<Self> {
+        require_postgres_url(url)?;
+        let pool = match PgPoolOptions::new().max_connections(8).acquire_timeout(Duration::from_secs(10)).connect(url).await {
             Ok(pool) => pool,
-            Err(e) if kind == "postgresql" && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("3D000") => {
-                return Err(anyhow!("OriginPilot requires an existing database: provision the database and install TimescaleDB before connecting"));
-            }
-            Err(e) => return Err(e).context("无法连接数据库"),
+            Err(e) if e.as_database_error().and_then(|d| d.code()).as_deref()==Some("3D000") =>
+                return Err(anyhow!("OriginPilot requires an existing database: provision the database and install TimescaleDB before connecting")),
+            Err(_) => return Err(anyhow!("无法连接数据库；请检查受保护的连接配置")),
         };
-        if kind == "sqlite" {
-            sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await?;
-            sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
-            sqlx::query("PRAGMA busy_timeout=5000").execute(&pool).await?;
-            let mut conn=pool.acquire().await?;
-            let tables:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetch_one(&mut *conn).await?;
-            let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&mut *conn).await?;
-            if tables==0 && mode==0 {
-                sqlx::query("PRAGMA auto_vacuum=INCREMENTAL").execute(&mut *conn).await?;
-                // Opening in WAL mode may already have initialized the database header.
-                sqlx::query("VACUUM").execute(&mut *conn).await?;
-            }
+        let extension:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='timescaledb')").fetch_one(&pool).await?;
+        ensure!(extension,"OriginPilot requires the TimescaleDB extension in this database");
+        let has_legacy_schema:bool=sqlx::query_scalar(
+            "SELECT to_regclass('public.op_schema_version') IS NOT NULL")
+            .fetch_one(&pool).await?;
+        let has_auth_schema:bool=sqlx::query_scalar(
+            "SELECT to_regclass('public.op_auth_admin') IS NOT NULL")
+            .fetch_one(&pool).await?;
+        if has_legacy_schema && !has_auth_schema {
+            anyhow::bail!("既有 OriginPilot 数据库尚未导入安装状态；请先执行离线迁移，不可直接启动");
         }
-        migrate(&pool,kind).await.context("无法升级数据库结构")?;
-        Ok(Self { pool, kind: kind.into(), schedules: Arc::default() })
+        migrate(&pool).await.context("无法升级数据库结构")?;
+        Ok(Self { pool, schedules: Arc::default() })
     }
     pub async fn reset_runtime(&self)->Result<()> {
         let mut tx=self.pool.begin().await?;
@@ -340,7 +291,7 @@ impl Db {
         }
         Ok(())
     }
-    async fn guard_dns_write_scope(tx:&mut sqlx::Transaction<'_,sqlx::Any>,site:&Site)->Result<()> {
+    async fn guard_dns_write_scope(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&Site)->Result<()> {
         let Some(scope)=site.config.dns_write_scope() else{return Ok(())};
         // Serialize configuration claims without replacing legacy explicit
         // record IDs. This lock is only for saving site configurations, not polling.
@@ -478,52 +429,9 @@ impl Db {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    async fn reclaim_sqlite(&self) -> Result<()> {
-        let mut conn=self.pool.acquire().await?;
-        let mode:i64=sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&mut *conn).await?;
-        let free:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *conn).await?;
-        let pages:i64=sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *conn).await?;
-        // Legacy databases need one rebuild to enable incremental reclamation.
-        // Defer this until the reusable space is large enough to justify the rebuild.
-        if mode==0 && free>=256 && (free>=4096 || free*10>=pages) {
-            tracing::info!(free_pages=free,"enabling SQLite incremental vacuum");
-            sqlx::query("PRAGMA auto_vacuum=INCREMENTAL").execute(&mut *conn).await?;
-            sqlx::query("VACUUM").execute(&mut *conn).await?;
-        }
-        drop(conn);
-        if mode==2 {
-            // Bound the work per maintenance pass and release the sole SQLite
-            // pool connection between batches so monitor writes can proceed.
-            let mut remaining=free.min(32768);
-            while remaining>0 {
-                let mut conn=self.pool.acquire().await?;
-                let before:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *conn).await?;
-                if before==0 { break; }
-                sqlx::query("PRAGMA incremental_vacuum(256)").execute(&mut *conn).await?;
-                let after:i64=sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *conn).await?;
-                drop(conn);
-                let reclaimed=before-after;
-                if reclaimed<=0 { break; }
-                remaining-=reclaimed;
-                if remaining>0 && after>0 { tokio::time::sleep(Duration::from_millis(10)).await; }
-            }
-        }
-        // Incremental vacuum updates the logical database size in WAL mode.
-        // Checkpoint the WAL to return the space to the filesystem.
-        let row=sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&self.pool).await?;
-        if row.try_get::<i64,_>(0)?!=0 {
-            tracing::warn!("SQLite WAL checkpoint busy; retrying during the next maintenance pass");
-        }
-        Ok(())
-    }
     pub async fn prune(&self) -> Result<()> {
         let cutoff=now()-self.retention().await?*86400;
-        let (checks,events)=if self.kind=="sqlite" {
-            (
-                "DELETE FROM op_checks WHERE (site_id,origin_id,ts) IN (SELECT site_id,origin_id,ts FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2)",
-                "DELETE FROM op_events WHERE id IN (SELECT id FROM op_events WHERE ts < $1 ORDER BY ts LIMIT $2)",
-            )
-        } else {
+        let (checks,events)={
             // Checks may be a hypertable: CTIDs can repeat across chunks.
             // The outer timestamp predicate also lets DELETE prune recent chunks.
             // Events remain a plain PostgreSQL table.
@@ -535,14 +443,9 @@ impl Db {
         let checks=self.prune_rows(checks,cutoff).await?;
         let events=self.prune_rows(events,cutoff).await?;
         if checks>0 || events>0 { tracing::info!(checks,events,"expired monitoring history deleted"); }
-        // Run even when no history expired: site deletion and the notification
-        // worker also release space, and a previous checkpoint may have been busy.
-        if self.kind=="sqlite" {
-            self.reclaim_sqlite().await.context("SQLite space reclamation failed")?;
-        } else {
-            sqlx::raw_sql("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events, op_notification_outbox")
-                .execute(&self.pool).await.context("PostgreSQL space reclamation failed")?;
-        }
+        sqlx::raw_sql("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events, op_notification_outbox")
+            .execute(&self.pool).await.context("PostgreSQL space reclamation failed")?;
+        sqlx::query("DELETE FROM op_auth_sessions WHERE expires_at<=$1").bind(now()).execute(&self.pool).await?;
         Ok(())
     }
 }
@@ -552,13 +455,13 @@ impl Db {
 #[ignore = "requires three empty isolated PostgreSQL fixture databases"]
 async fn timescaledb_mandatory_postgres_bootstrap_contract() {
     use std::env::var;
-    sqlx::any::install_default_drivers();
+    
     let plain_url = var("ORIGINPILOT_FIXTURE_PLAIN").unwrap();
     let fresh_url = var("ORIGINPILOT_FIXTURE_FRESH").unwrap();
     let legacy_url = var("ORIGINPILOT_FIXTURE_LEGACY").unwrap();
-    let plain = AnyPoolOptions::new().max_connections(1).connect(&plain_url).await.unwrap();
-    let fresh = AnyPoolOptions::new().max_connections(1).connect(&fresh_url).await.unwrap();
-    let legacy = AnyPoolOptions::new().max_connections(1).connect(&legacy_url).await.unwrap();
+    let plain = PgPoolOptions::new().max_connections(1).connect(&plain_url).await.unwrap();
+    let fresh = PgPoolOptions::new().max_connections(1).connect(&fresh_url).await.unwrap();
+    let legacy = PgPoolOptions::new().max_connections(1).connect(&legacy_url).await.unwrap();
     for (pool, name) in [(&plain, "op_ts_plain"), (&fresh, "op_ts_fresh"), (&legacy, "op_ts_legacy")] {
         let db: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(pool).await.unwrap();
         assert_eq!(db, name, "refusing nonfixture database");
@@ -566,17 +469,17 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
             .fetch_one(pool).await.unwrap();
         assert!(empty, "refusing nonempty fixture");
     }
-    let err = Db::connect("postgresql", &plain_url).await.err().expect("ordinary PostgreSQL rejected");
+    let err = Db::connect(&plain_url).await.err().expect("ordinary PostgreSQL rejected");
     assert!(format!("{err:#}").contains("requires the TimescaleDB extension"));
     let untouched: bool = sqlx::query_scalar("SELECT to_regclass('public.op_schema_version') IS NULL")
         .fetch_one(&plain).await.unwrap();
     assert!(untouched);
 
-    let fresh_db = Db::connect("postgresql", &fresh_url).await.expect("fresh TimescaleDB bootstrap");
+    let fresh_db = Db::connect(&fresh_url).await.expect("fresh TimescaleDB bootstrap");
     let mut tx = fresh_db.pool.begin().await.unwrap();
     timescale_check_dimension(&mut tx).await.unwrap();
     tx.rollback().await.unwrap();
-    assert!(Db::connect("postgresql", &fresh_url).await.is_ok(), "repeat startup");
+    assert!(Db::connect(&fresh_url).await.is_ok(), "repeat startup");
 
     sqlx::raw_sql(include_str!("schema.sql")).execute(&legacy).await.unwrap();
     sqlx::raw_sql("CREATE TABLE op_schema_version(id bigint PRIMARY KEY,version bigint NOT NULL);
@@ -584,8 +487,8 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
         INSERT INTO op_sites VALUES('a','r:a','{}','{}','{}',100);
         INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,'');")
         .execute(&legacy).await.unwrap();
-    let err = Db::connect("postgresql", &legacy_url).await.err().expect("legacy table must not auto-convert");
-    assert!(format!("{err:#}").contains("must be a TimescaleDB hypertable"));
+    let err = Db::connect(&legacy_url).await.err().expect("legacy table must not auto-convert");
+    assert!(format!("{err:#}").contains("尚未导入安装状态"));
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&legacy).await.unwrap();
     assert_eq!(before, 2);
     sqlx::raw_sql("BEGIN;
@@ -593,8 +496,9 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
         SELECT create_hypertable('public.op_checks'::regclass, by_range('ts',86400::bigint),
             if_not_exists=>TRUE, migrate_data=>TRUE, create_default_indexes=>FALSE)::text;
         COMMIT;").execute(&legacy).await.unwrap();
-    let migrated = Db::connect("postgresql", &legacy_url).await.expect("explicitly converted database");
-    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&migrated.pool).await.unwrap();
+    let err = Db::connect(&legacy_url).await.err().expect("hypertable conversion does not silently adopt old auth");
+    assert!(format!("{err:#}").contains("尚未导入安装状态"));
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&legacy).await.unwrap();
     assert_eq!(after, before);
 }
 
@@ -603,9 +507,9 @@ async fn timescaledb_mandatory_postgres_bootstrap_contract() {
 #[tokio::test]
 #[ignore = "requires the empty op_ts_fresh TimescaleDB fixture"]
 async fn timescaledb_reports_during_probe_retention() {
-    sqlx::any::install_default_drivers();
+    
     let url = std::env::var("ORIGINPILOT_FIXTURE_FRESH").unwrap();
-    let db = Db::connect("postgresql", &url).await.unwrap();
+    let db = Db::connect(&url).await.unwrap();
     let database: String = sqlx::query_scalar("SELECT current_database()::text")
         .fetch_one(&db.pool).await.unwrap();
     assert_eq!(database, "op_ts_fresh");
@@ -648,9 +552,9 @@ async fn timescaledb_reports_during_probe_retention() {
 #[tokio::test]
 #[ignore = "requires an isolated plain PostgreSQL fixture"]
 async fn missing_timescale_database_is_not_created() {
-    sqlx::any::install_default_drivers();
+    
     let plain_url = std::env::var("ORIGINPILOT_FIXTURE_PLAIN").unwrap();
-    let pool = AnyPoolOptions::new().max_connections(1).connect(&plain_url).await.unwrap();
+    let pool = PgPoolOptions::new().max_connections(1).connect(&plain_url).await.unwrap();
     let db: String = sqlx::query_scalar("SELECT current_database()::text")
         .fetch_one(&pool).await.unwrap();
     assert_eq!(db, "op_ts_plain");
@@ -660,7 +564,31 @@ async fn missing_timescale_database_is_not_created() {
     assert!(missing().await.unwrap());
     let mut url: url::Url = plain_url.parse().unwrap();
     url.set_path(&format!("/{name}"));
-    let err = Db::connect("postgresql", url.as_str()).await.err().expect("missing database rejected");
+    let err = Db::connect(url.as_str()).await.err().expect("missing database rejected");
     assert!(format!("{err:#}").contains("provision the database and install TimescaleDB"));
     assert!(missing().await.unwrap());
+}
+
+#[cfg(test)]
+pub(crate) async fn test_url()->String {
+    // Native tests may create databases only on the explicit isolated CI service.
+    let mut url:url::Url=std::env::var("OP_TS_TEST_CONTROL_URL")
+        .expect("set OP_TS_TEST_CONTROL_URL to the isolated disposable Timescale test service")
+        .parse().unwrap();
+    assert!(matches!(url.host_str(),Some("postgres"|"localhost"|"127.0.0.1")) && url.path()=="/postgres");
+    let control=PgPoolOptions::new().max_connections(1).connect(url.as_str()).await.unwrap();
+    let name=format!("op_test_{}",crate::model::id().replace("-",""));
+    assert!(name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'));
+    sqlx::query(&format!("CREATE DATABASE \"{name}\" TEMPLATE template0")).execute(&control).await.unwrap();
+    control.close().await;
+    url.set_path(&format!("/{name}"));
+    let bootstrap=PgPoolOptions::new().max_connections(1).connect(url.as_str()).await.unwrap();
+    sqlx::query("CREATE EXTENSION timescaledb").execute(&bootstrap).await.unwrap();
+    bootstrap.close().await;
+    url.to_string()
+}
+#[cfg(test)]
+pub(crate) async fn test_db()->Db {
+    let url=test_url().await;
+    Db::connect(&url).await.unwrap()
 }

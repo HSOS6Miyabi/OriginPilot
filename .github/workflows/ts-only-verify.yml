@@ -1,0 +1,124 @@
+name: OriginPilot TimescaleDB-only candidate
+on:
+  push:
+    branches: ['dot/verify-op-timescale-only']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: op-ts-only-native-account-conformance
+  cancel-in-progress: true
+jobs:
+  postgres-runtime:
+    if: github.event_name == 'push' || github.head_ref == 'dot/verify-op-timescale-only'
+    runs-on: ubuntu-24.04
+    container: rust:1-bookworm
+    services:
+      postgres:
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: op-ci-local-only
+          TIMESCALEDB_TELEMETRY: 'off'
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      OP_TS_TEST_CONTROL_URL: postgres://postgres:op-ci-local-only@postgres:5432/postgres
+      TEST_POSTGRES_URL: postgres://postgres:op-ci-local-only@postgres:5432/postgres
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: op-ts-only-rust-bookworm
+          cache-on-failure: true
+      - name: Install native fixture tools
+        run: apt-get update && apt-get install -y --no-install-recommends postgresql-client python3 python3-psycopg python3-cryptography python3-argon2 nodejs
+      - name: Check the actual PostgreSQL-only release executable
+        run: |
+          cargo check --release --locked --bin originpilot
+          cargo tree --edges normal --no-default-features > /tmp/op-runtime-deps
+          ! grep -F sqlx-sqlite /tmp/op-runtime-deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regenerated-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+      - name: Verify native TimescaleDB behavioral contracts
+        run: cargo test --release --locked -- --nocapture
+      - name: Verify real restart, rejected backends, and offline migration
+        run: |
+          cargo build --release --locked
+          python3 tests/timescale_only_environment.py target/release/originpilot
+          python3 tests/timescale_offline_import.py target/release/originpilot
+          python3 tests/notifications.py target/release/originpilot
+          python3 tests/timescale_smtp_idle.py target/release/originpilot
+      - name: Verify OpenWrt script syntax
+        run: |
+          sh -n packaging/openwrt/originpilot.init
+          sh tests/openwrt-timescale-config.sh
+
+  actual-driver-ab:
+    if: github.event_name == 'push' || github.head_ref == 'dot/verify-op-timescale-only'
+    runs-on: ubuntu-24.04
+    container: rust:1-bookworm
+    services:
+      postgres:
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: op-ci-local-only
+          TIMESCALEDB_TELEMETRY: 'off'
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      CARGO_INCREMENTAL: '0'
+      OP_CONTROL_URL: postgres://postgres:op-ci-local-only@postgres:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+      - name: Detect changes that require a fresh performance comparison
+        id: changes
+        working-directory: candidate
+        run: |
+          if git diff --quiet HEAD^ HEAD -- src/db.rs src/notifications.rs src/migrations Cargo.toml Cargo.lock tests/native-ts-ci/timescale-driver-ab.rs; then
+            echo "needed=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.changes.outputs.needed == 'yes'
+        with:
+          ref: 53b5983fd10473b3337b0eda2e1f73aebd4d4a76
+          path: baseline
+      - name: Install isolated PostgreSQL fixture tools
+        if: steps.changes.outputs.needed == 'yes'
+        run: apt-get update && apt-get install -y --no-install-recommends postgresql-client
+      - name: Matched hot read/write A/B in both orders
+        if: steps.changes.outputs.needed == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat candidate/tests/native-ts-ci/timescale-driver-ab.rs >> baseline/src/db.rs
+          cat candidate/tests/native-ts-ci/timescale-driver-ab.rs >> candidate/src/db.rs
+          printf '\n#[cfg(test)] async fn bench_connect(url:&str)->Db { sqlx::any::install_default_drivers(); Db::connect("postgresql",url).await.unwrap() }\n' >> baseline/src/db.rs
+          printf '\n#[cfg(test)] async fn bench_connect(url:&str)->Db { Db::connect(url).await.unwrap() }\n' >> candidate/src/db.rs
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-ab"
+          (cd baseline; cargo test --release --locked --no-run)
+          (cd candidate; cargo test --release --locked --no-run)
+          for spec in a:baseline a:candidate b:candidate b:baseline; do
+            pair="${spec%%:*}"
+            arm="${spec##*:}"
+            database="op_compare_${pair}_${arm}"
+            psql -X -v ON_ERROR_STOP=1 "$OP_CONTROL_URL" -c "CREATE DATABASE $database TEMPLATE template0"
+            export OP_DRIVER_BENCH_URL="${OP_CONTROL_URL%/postgres}/$database"
+            psql -X -v ON_ERROR_STOP=1 "$OP_DRIVER_BENCH_URL" -c 'CREATE EXTENSION timescaledb'
+            echo "ORIGINPILOT_DRIVER_ARM pair=$pair arm=$arm"
+            (cd "$arm"; cargo test --release --locked timescale_driver_acceptance_hot_path -- --ignored --nocapture)
+          done

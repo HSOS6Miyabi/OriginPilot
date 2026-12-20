@@ -5,7 +5,7 @@ use axum::{extract::State,http::HeaderMap,Json};
 use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,header::ContentType},transport::smtp::authentication::Credentials};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use sqlx::{Any,Row,Transaction};
+use sqlx::{postgres::{PgListener,PgPoolOptions},Postgres,Row,Transaction};
 use std::{collections::{BTreeMap,BTreeSet},sync::Arc,time::Duration};
 
 const SECRET_LABEL:&str="notification-smtp";
@@ -77,7 +77,7 @@ fn origin_name(c:&Config,id:&str)->String{
 fn notice(c:&Config,e:&Event)->Notice{
     Notice{event_id:e.id.clone(),site_id:e.site_id.clone(),website:if c.website.is_empty(){c.domain.clone()}else{c.website.clone()},name:c.name.clone(),domain:c.domain.clone(),provider:serde_json::to_value(c.provider).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default(),kind:e.kind.clone(),ts:e.ts,message:e.message.clone(),from:origin_name(c,&e.from_origin),to:origin_name(c,&e.to_origin)}
 }
-pub async fn enqueue(tx:&mut Transaction<'_,Any>,site:&str,events:&[Event])->Result<()>{
+pub async fn enqueue(tx:&mut Transaction<'_,Postgres>,site:&str,events:&[Event])->Result<()>{
     if !crate::features::enabled("notifications"){return Ok(())}
     let owner:Option<String>=sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(site).fetch_optional(&mut **tx).await?;
     if owner.as_deref()!=Some("admin"){return Ok(())}
@@ -104,7 +104,7 @@ async fn load(db:&Db)->Result<Stored>{
     Ok(Stored{config:serde_json::from_str(&r.try_get::<String,_>("config")?)?,secret:r.try_get("secret")?,last_sent:r.try_get("last_sent")?,last_error:r.try_get("last_error")?,retry_at:r.try_get("retry_at")?,failures:r.try_get("failures")?})
 }
 async fn pending(db:&Db)->Result<i64>{Ok(sqlx::query_scalar("SELECT COUNT(*) FROM op_notification_outbox").fetch_one(&db.pool).await?)}
-async fn discard_unselected(conn:&mut sqlx::AnyConnection,config:&Settings)->Result<i64>{
+async fn discard_unselected(conn:&mut sqlx::PgConnection,config:&Settings)->Result<i64>{
     if !config.enabled || config.event_types.is_empty(){
         Ok(sqlx::query("DELETE FROM op_notification_outbox").execute(conn).await?.rows_affected() as i64)
     }else{
@@ -180,28 +180,29 @@ fn format_batch(rows:&[Notice])->(String,String){
     }
     (subject,body)
 }
-async fn process(a:&App,db:&Db)->Result<()>{
+enum Work { Idle, At(i64), More }
+async fn process(a:&App,db:&Db)->Result<Work>{
     let _g=a.notification_lock.lock().await;
     let s=load(db).await?;
     let n=pending(db).await?;
-    if n==0{return Ok(())}
+    if n==0{return Ok(Work::Idle)}
     // A concurrent monitor cycle may have queued events using the previous settings.
     let n=n-discard_unselected(&mut *db.pool.acquire().await?,&s.config).await?;
-    if n<=0{return Ok(())}
+    if n<=0{return Ok(Work::Idle)}
     if n>MAX_PENDING{
         // Keep the most recent bounded backlog and make the overflow visible.
         sqlx::query("DELETE FROM op_notification_outbox WHERE event_id IN (SELECT event_id FROM op_notification_outbox ORDER BY queued_at,event_id LIMIT $1)").bind(n-MAX_PENDING).execute(&db.pool).await?;
         sqlx::query("UPDATE op_notification_settings SET last_error=$1 WHERE id=1").bind("通知队列达到 10000 条上限，已清理最早事件；监控历史仍按保留策略保存").execute(&db.pool).await?;
     }
     let t=model::now();
-    if s.retry_at>t{return Ok(())}
+    if s.retry_at>t{return Ok(Work::At(s.retry_at))}
     let first:Option<i64>=sqlx::query_scalar("SELECT queued_at FROM op_notification_outbox ORDER BY queued_at,event_id LIMIT 1").fetch_optional(&db.pool).await?;
-    let Some(first)=first else{return Ok(())};
+    let Some(first)=first else{return Ok(Work::Idle)};
     let cutoff=first.saturating_add(s.config.window_seconds as i64);
-    if t<cutoff{return Ok(())}
+    if t<cutoff{return Ok(Work::At(cutoff))}
     let rows=sqlx::query("SELECT payload FROM op_notification_outbox WHERE queued_at <= $1 ORDER BY queued_at,event_id LIMIT $2").bind(cutoff).bind(MAX_BATCH as i64).fetch_all(&db.pool).await?;
     let notices:Vec<Notice>=rows.iter().map(|r|Ok(serde_json::from_str(&r.try_get::<String,_>("payload")?)?)).collect::<Result<_>>()?;
-    if notices.is_empty(){return Ok(())}
+    if notices.is_empty(){return Ok(Work::Idle)}
     let (subject,body)=format_batch(&notices);
     let outcome=match password(a,&s){Ok(p)=>send(&s.config,&p,subject,body).await,Err(e)=>Err(e)};
     match outcome{
@@ -213,23 +214,78 @@ async fn process(a:&App,db:&Db)->Result<()>{
             query.execute(&mut *tx).await?;
             sqlx::query("UPDATE op_notification_settings SET last_sent=$1,last_error='',retry_at=0,failures=0 WHERE id=1").bind(model::now()).execute(&mut *tx).await?;
             tx.commit().await?;
+            Ok(Work::More)
         }
         Err(e)=>{
             let failures=s.failures.saturating_add(1);
             let delay=30i64.saturating_mul(1i64<<failures.saturating_sub(1).clamp(0,7)).min(3600);
-            sqlx::query("UPDATE op_notification_settings SET last_error=$1,retry_at=$2,failures=$3 WHERE id=1").bind(e.to_string()).bind(model::now()+delay).bind(failures).execute(&db.pool).await?;
+            let retry_at=model::now().saturating_add(delay);
+            sqlx::query("UPDATE op_notification_settings SET last_error=$1,retry_at=$2,failures=$3 WHERE id=1").bind(e.to_string()).bind(retry_at).bind(failures).execute(&db.pool).await?;
+            Ok(Work::At(retry_at))
         }
     }
-    Ok(())
 }
+
+// Listen before the initial scan so a concurrent commit cannot be lost.
+// A reconnect is an explicit recovery scan, not an idle-query timer.
 pub async fn run(a:Arc<App>){
-    let mut ticks=tokio::time::interval(Duration::from_secs(5));ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop{
-        ticks.tick().await;
-        let _features=crate::features::read_guard().await;
-        if !crate::features::enabled("notifications"){continue;}
-        let Some(db)=a.db.read().await.clone() else{continue};
-        if let Err(e)=process(&a,&db).await{tracing::warn!(error=%e,"notification worker failed");}
+    // One dedicated connection; do not consume a slot from the API pool.
+    // PgListener and this pool are dropped with the worker task at shutdown.
+    let stream_options=(*a.bootstrap.connect_options()).clone().application_name("originpilot-smtp-listener");
+    let stream_pool=PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5))
+        .connect_lazy_with(stream_options);
+    let mut backoff=Duration::from_secs(1);
+    loop {
+        let connected=async {
+            let mut listener=PgListener::connect_with(&stream_pool).await?;
+            listener.listen("op_notification_wake").await?;
+            Ok::<_,sqlx::Error>(listener)
+        }.await;
+        let mut listener=match connected {
+            Ok(listener)=>listener,
+            Err(e)=>{
+                tracing::warn!(error=%e,"notification listener unavailable");
+                tokio::time::sleep(backoff).await;
+                backoff=(backoff*2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        backoff=Duration::from_secs(1);
+        let mut error_backoff=Duration::from_secs(1);
+        loop {
+            let result={
+                let _features=crate::features::read_guard().await;
+                if crate::features::enabled("notifications") {
+                    if let Some(db)=a.db.read().await.clone(){process(&a,&db).await}else{Ok(Work::Idle)}
+                }else{Ok(Work::Idle)}
+            };
+            let next=match result {
+                Ok(work)=>{error_backoff=Duration::from_secs(1);work}
+                Err(e)=>{
+                    tracing::warn!(error=%e,"notification worker failed; retrying after backoff");
+                    let at=model::now().saturating_add(error_backoff.as_secs() as i64);
+                    error_backoff=(error_backoff*2).min(Duration::from_secs(30));
+                    Work::At(at)
+                }
+            };
+            let lost=match next{
+                Work::More=>{tokio::task::yield_now().await;false}
+                Work::Idle=>tokio::select! {
+                    notification=listener.try_recv()=>!matches!(notification,Ok(Some(_))),
+                    _=a.notification_wake.notified()=>false,
+                },
+                Work::At(at)=>{
+                    let wait_secs=(at.saturating_sub(model::now())).max(0) as u64;
+                    tokio::select! {
+                        notification=listener.try_recv()=>!matches!(notification,Ok(Some(_))),
+                        _=tokio::time::sleep(Duration::from_secs(wait_secs))=>false,
+                        _=a.notification_wake.notified()=>false,
+                    }
+                }
+            };
+            if lost{break;}
+        }
+        tokio::time::sleep(backoff).await;
     }
 }
 #[cfg(test)]
@@ -248,4 +304,25 @@ mod tests{
         s.security=Security::Plain;assert!(s.validate("password",true).is_err());
         s.security=Security::Starttls;s.window_seconds=901;assert!(s.validate("password",true).is_err());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn postgres_notification_wake_only_after_commit() {
+    let db=crate::db::test_db().await;
+    let mut listener=PgListener::connect_with(&db.pool).await.unwrap();
+    listener.listen("op_notification_wake").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES ('synthetic',1,'fixture','{}')")
+        .execute(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(150),listener.try_recv()).await.is_err());
+    let mut tx=db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES ('synthetic',1,'fixture','{}')")
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let event=tokio::time::timeout(Duration::from_secs(3),listener.try_recv()).await.unwrap().unwrap().unwrap();
+    assert_eq!(event.channel(),"op_notification_wake");
+    assert_eq!(event.payload(),"");
+    assert!(tokio::time::timeout(Duration::from_millis(150),listener.try_recv()).await.is_err());
 }

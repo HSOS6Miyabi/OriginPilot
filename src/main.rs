@@ -17,21 +17,22 @@ use model::*;
 use rand::{rngs::OsRng,RngCore};
 use serde::Deserialize;
 use serde_json::{json,Value};
-use sqlx::{Row,SqlitePool};
+use sqlx::{PgPool};
 use std::{collections::HashMap,fs::{self,OpenOptions},path::PathBuf,sync::Arc};
 use subtle::ConstantTimeEq;
 use std::time::Duration;
 use tokio::sync::{Mutex,RwLock,Semaphore};
 
 pub struct App {
-    db:RwLock<Option<Db>>, bootstrap:SqlitePool, vault:Vault, data:PathBuf,
-    env_db:Option<(String,String)>, prepared_db:Mutex<Option<Db>>,
+    db:RwLock<Option<Db>>, bootstrap:PgPool, vault:Vault, data:PathBuf,
+    prepared_db:Db,
     setup_token:Mutex<String>, setup_lock:Mutex<()>, password:RwLock<String>,
     login_attempts:Mutex<HashMap<String,(i64,u32)>>,
     registration_attempts:Mutex<(i64,u32)>, account_lock:Mutex<()>, password_permits:Arc<Semaphore>, site_creation_lock:Mutex<()>, manual_probe_permits:Semaphore,
     locks:Mutex<HashMap<String,std::sync::Weak<Mutex<()>>>>, account_gates:Mutex<HashMap<String,std::sync::Weak<RwLock<()>>>>, prober:engine::Prober,
     cloud_client:reqwest::Client, cloud_permits:Semaphore,
     notification_lock:Mutex<()>,
+    notification_wake:tokio::sync::Notify,
 }
 impl App {
     async fn account_gate(&self,user:&str)->Arc<RwLock<()>>{
@@ -67,39 +68,42 @@ async fn status(State(a):State<Arc<App>>,h:HeaderMap)->Api {
         Err(ApiError(StatusCode::UNAUTHORIZED|StatusCode::FORBIDDEN,_))=>None,
         Err(error)=>return Err(error),
     };
-    Ok(Json(json!({"initialized":initialized,"authenticated":user.is_some(),"username":user,"version":env!("CARGO_PKG_VERSION"),"environment_database":a.env_db.as_ref().map(|(kind,_)|kind),"registration_enabled":initialized&&accounts::registration_enabled(&a).await?,"features":features::snapshot()})))
+    Ok(Json(json!({"initialized":initialized,"authenticated":user.is_some(),"username":user,"version":env!("CARGO_PKG_VERSION"),"environment_database":"postgresql","registration_enabled":initialized&&accounts::registration_enabled(&a).await?,"features":features::snapshot()})))
 }
-#[derive(Deserialize)]struct Setup{token:String,password:String,#[serde(default)]db_kind:String,#[serde(default)]db_url:String}
+#[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Setup{token:String,password:String}
 async fn hash_password(password:String)->Result<String>{hash_password_with_permit(password,None).await}
 async fn hash_password_with_permit(password:String,permit:Option<tokio::sync::OwnedSemaphorePermit>)->Result<String>{
     anyhow::ensure!((12..=256).contains(&password.len()),"密码须为 12–256 字节");
     tokio::task::spawn_blocking(move||{let _permit=permit;Argon2::default().hash_password(password.as_bytes(),&SaltString::generate(&mut OsRng)).map(|h|h.to_string()).map_err(|_|anyhow!("无法创建密码哈希"))}).await.context("密码处理失败")?
 }
-fn environment_database()->Result<Option<(String,String)>>{
-    match std::env::var("ORIGINPILOT_DATABASE_URL"){
-        Ok(url)=>Ok(Some((db::database_kind(&url)?.to_owned(),url))),
-        Err(std::env::VarError::NotPresent)=>Ok(None),
-        Err(_)=>Err(anyhow!("ORIGINPILOT_DATABASE_URL 编码无效")),
-    }
+fn environment_database()->Result<String>{
+    let direct=std::env::var("ORIGINPILOT_DATABASE_URL");
+    let file=std::env::var_os("ORIGINPILOT_DATABASE_URL_FILE");
+    let url=match (direct,file) {
+        (Ok(url),None)=>url,
+        (Err(std::env::VarError::NotPresent),Some(path))=>{
+            fs::read_to_string(path).map_err(|_|anyhow!("无法读取 TimescaleDB 连接配置文件"))?.trim().to_owned()
+        }
+        (Err(std::env::VarError::NotPresent),None)=>return Err(anyhow!("必须配置 ORIGINPILOT_DATABASE_URL_FILE 或 ORIGINPILOT_DATABASE_URL")),
+        _=>return Err(anyhow!("TimescaleDB 连接配置不唯一或编码无效")),
+    };
+    db::require_postgres_url(&url)?;
+    Ok(url)
 }
 async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result<Response,ApiError>{csrf(&h)?;let _g=a.setup_lock.lock().await;if a.db.read().await.is_some(){return Err(ApiError(StatusCode::CONFLICT,"已完成初始化".into()))}
     if !constant_eq(&i.token,a.setup_token.lock().await.as_str()){return Err(ApiError(StatusCode::FORBIDDEN,"初始化令牌无效".into()))}ensure!((12..=256).contains(&i.password.len()),"管理员密码须为 12–256 字节");
-    let (kind,url)=if let Some(pair)=&a.env_db {pair.clone()}else{
-        let url=if i.db_kind=="sqlite"{db::sqlite_setup_url(&a.data.join("monitor.sqlite"))?}else{i.db_url};
-        (i.db_kind,url)
-    };
-    let prepared=a.prepared_db.lock().await.clone();
-    let db=if let Some(db)=prepared{db}else{Db::connect(&kind,&url).await.map_err(|_|ApiError(StatusCode::BAD_REQUEST,"无法连接或初始化数据库，请检查连接参数和权限；使用 PostgreSQL 地址时须预建数据库并安装 TimescaleDB".into()))?};
-    db.reset_runtime().await?;
+    let db=a.prepared_db.clone();
     let hash=hash_password(i.password).await?;
-    let encrypted=a.vault.seal("database",&url)?;sqlx::query("INSERT INTO installation(id,db_kind,db_url,password_hash) VALUES(1,?,?,?)").bind(&kind).bind(encrypted).bind(&hash).execute(&a.bootstrap).await?;
-    *a.prepared_db.lock().await=None;
+    let inserted=sqlx::query("INSERT INTO op_auth_admin(id,password_hash) VALUES(1,$1) ON CONFLICT(id) DO NOTHING")
+        .bind(&hash).execute(&a.bootstrap).await?;
+    if inserted.rows_affected()!=1{return Err(ApiError(StatusCode::CONFLICT,"已完成初始化".into()))}
     *a.password.write().await=hash.clone();*a.db.write().await=Some(db);a.setup_token.lock().await.clear();let _=fs::remove_file(a.data.join("setup-token"));
+    a.notification_wake.notify_one();
     cookie(&a,&h,"admin",&hash,false).await
 }
 async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api {
     let (user,_account)=authorize(&a,&h).await?;let d=a.database().await?;
-    Ok(Json(json!({"sites":d.list_owned(&user).await?,"metrics":d.metrics_owned(&user).await?,"events":d.events_owned(&user,now()-86400,50).await?,"database":d.kind,"environment_database":a.env_db.is_some(),"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin","features":features::snapshot()})))
+    Ok(Json(json!({"sites":d.list_owned(&user).await?,"metrics":d.metrics_owned(&user).await?,"events":d.events_owned(&user,now()-86400,50).await?,"database":"postgresql","environment_database":true,"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin","features":features::snapshot()})))
 }
 async fn ddns_interfaces(State(a): State<Arc<App>>, h: HeaderMap) -> Result<Response, ApiError> {
     require_admin(&a, &h).await?;
@@ -206,38 +210,44 @@ async fn css()->impl IntoResponse{([("content-type","text/css; charset=utf-8")],
 async fn headers(req:axum::extract::Request,next:axum::middleware::Next)->Response{let mut r=next.run(req).await;let h=r.headers_mut();h.insert("cache-control",HeaderValue::from_static("no-store"));h.insert("x-content-type-options",HeaderValue::from_static("nosniff"));h.insert("x-frame-options",HeaderValue::from_static("DENY"));h.insert("referrer-policy",HeaderValue::from_static("no-referrer"));h.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));r}
 fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Write;let mut o=OpenOptions::new();o.write(true).create_new(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;o.mode(0o600);}let mut f=o.open(path)?;f.write_all(bytes)?;f.sync_all()?;Ok(())}
 #[tokio::main]async fn main()->Result<()> {
-    tracing_subscriber::fmt().init();features::init()?;sqlx::any::install_default_drivers();let data=PathBuf::from(std::env::var("ORIGINPILOT_DATA").unwrap_or_else(|_|"./data".into()));fs::create_dir_all(&data)?;let data=data.canonicalize()?;
+    tracing_subscriber::fmt().init();features::init()?;let data=PathBuf::from(std::env::var("ORIGINPILOT_DATA").unwrap_or_else(|_|"./data".into()));fs::create_dir_all(&data)?;let data=data.canonicalize()?;
     let lock=OpenOptions::new().create(true).read(true).write(true).open(data.join("instance.lock"))?;lock.try_lock_exclusive().context("数据目录已由另一个实例使用")?;
-    let keypath=data.join("master.key");if !keypath.exists(){let mut k=[0;32];OsRng.fill_bytes(&mut k);private_file(&keypath,&k)?;}let vault=Vault::new(&fs::read(keypath)?)?;
-    let bootstrap=db::bootstrap(&data.join("installation.sqlite")).await?;features::load(&bootstrap).await?;let row=sqlx::query("SELECT db_kind,db_url,password_hash FROM installation WHERE id=1").fetch_optional(&bootstrap).await?;
-    let env_db=environment_database()?;
-    let mut prepared_db=None;
-    let (database,password,setup_token)=if let Some(r)=row {
-        let (kind,url)=match &env_db{
-            Some(pair)=>pair.clone(),
-            None=>{let kind:String=r.try_get("db_kind")?;let encrypted:String=r.try_get("db_url")?;(kind,vault.open("database",&encrypted)?)}
-        };
-        let db=Db::connect(&kind,&url).await.map_err(|_|anyhow!("无法连接或初始化环境变量配置的数据库；使用 PostgreSQL 地址时须预建数据库并安装 TimescaleDB"))?;
-        db.reset_runtime().await?;
-        (Some(db),r.try_get("password_hash")?,String::new())
+    let url=environment_database()?;
+    let prepared_db=Db::connect(&url).await?;
+    let bootstrap=prepared_db.pool.clone();
+    let row:Option<String>=sqlx::query_scalar("SELECT password_hash FROM op_auth_admin WHERE id=1")
+        .fetch_optional(&bootstrap).await?;
+    let known_data:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM op_sites)")
+        .fetch_one(&bootstrap).await?;
+    if row.is_none() {
+        anyhow::ensure!(!known_data && !data.join("installation.sqlite").exists() && !data.join("monitor.sqlite").exists(),
+            "未迁移的既有数据：请先离线导入 OriginPilot 安装账户、配置与会话，不可重新初始化");
+    }
+    let keypath=data.join("master.key");
+    if !keypath.exists(){
+        anyhow::ensure!(row.is_none() && !known_data,"既有安装缺少 master.key；拒绝生成新密钥");
+        let mut key=[0;32]; OsRng.fill_bytes(&mut key); private_file(&keypath,&key)?;
+    }
+    let vault=Vault::new(&fs::read(keypath)?)?;
+    features::load(&bootstrap).await?;
+    let (database,password,setup_token)=if let Some(hash)=row {
+        prepared_db.reset_runtime().await?;
+        (Some(prepared_db.clone()),hash,String::new())
+    }else if let Ok(password)=std::env::var("ORIGINPILOT_ADMIN_PASSWORD"){
+        let hash=hash_password(password).await?;
+        let inserted=sqlx::query("INSERT INTO op_auth_admin(id,password_hash) VALUES(1,$1) ON CONFLICT(id) DO NOTHING")
+            .bind(&hash).execute(&bootstrap).await?;
+        anyhow::ensure!(inserted.rows_affected()==1,"已有进程完成初始化");
+        let _=fs::remove_file(data.join("setup-token"));
+        (Some(prepared_db.clone()),hash,String::new())
     }else{
-        let mut initialized=None;
-        if let Some((kind,url))=&env_db {
-            let db=Db::connect(kind,url).await.map_err(|_|anyhow!("无法连接或初始化安装向导指定的数据库；使用 PostgreSQL 地址时须预建数据库并安装 TimescaleDB"))?;
-            if let Ok(password)=std::env::var("ORIGINPILOT_ADMIN_PASSWORD"){
-                let hash=hash_password(password).await?;
-                db.reset_runtime().await?;
-                sqlx::query("INSERT INTO installation(id,db_kind,db_url,password_hash) VALUES(1,?,?,?)").bind(kind).bind(vault.seal("database",url)?).bind(&hash).execute(&bootstrap).await?;
-                let _=fs::remove_file(data.join("setup-token"));
-                initialized=Some((db,hash));
-            }else{prepared_db=Some(db);}
-        }
-        if let Some((db,hash))=initialized{(Some(db),hash,String::new())}else{
-            let p=data.join("setup-token");if !p.exists(){private_file(&p,token().as_bytes())?;}
-            let t=fs::read_to_string(p)?;tracing::info!("首次初始化令牌：{t}");(None,String::new(),t)
-        }
+        let path=data.join("setup-token");
+        if !path.exists(){private_file(&path,token().as_bytes())?;}
+        let value=fs::read_to_string(path)?;
+        tracing::info!("初始化令牌已保存于数据目录的 setup-token 文件");
+        (None,String::new(),value)
     };
-    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,env_db,prepared_db:Mutex::new(prepared_db),setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(())});
+    let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,prepared_db,setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new()});
     let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/ddns/interfaces",get(ddns_interfaces)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
     let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
 }

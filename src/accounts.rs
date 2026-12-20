@@ -28,19 +28,19 @@ fn session_digest(id:&str)->Option<[u8;32]> {
 }
 async fn session_user(a:&App,h:&HeaderMap)->Result<String,ApiError>{
     let digest=session_id(h).and_then(session_digest).ok_or_else(||error(StatusCode::UNAUTHORIZED,"请先登录"))?;
-    sqlx::query_scalar("SELECT username FROM auth_sessions WHERE token_digest=? AND expires_at>?")
+    sqlx::query_scalar("SELECT username FROM op_auth_sessions WHERE token_digest=$1 AND expires_at>$2")
         .bind(digest.as_slice()).bind(now()).fetch_optional(&a.bootstrap).await?
         .ok_or_else(||error(StatusCode::UNAUTHORIZED,"请先登录"))
 }
 pub async fn is_active(a:&App,user:&str)->Result<bool,sqlx::Error>{
     if user==ADMIN{return Ok(true)}
     if !crate::features::enabled("accounts"){return Ok(false)}
-    let enabled:Option<i64>=sqlx::query_scalar("SELECT enabled FROM accounts WHERE username=?").bind(user).fetch_optional(&a.bootstrap).await?;
-    Ok(enabled==Some(1))
+    let enabled:Option<bool>=sqlx::query_scalar("SELECT enabled FROM op_auth_accounts WHERE username=$1").bind(user).fetch_optional(&a.bootstrap).await?;
+    Ok(enabled==Some(true))
 }
 pub async fn active_users(a:&App)->Result<HashSet<String>,sqlx::Error>{
     if !crate::features::enabled("accounts"){return Ok(HashSet::from([ADMIN.to_owned()]));}
-    let mut names:HashSet<String>=sqlx::query_scalar::<_,String>("SELECT username FROM accounts WHERE enabled=1").fetch_all(&a.bootstrap).await?.into_iter().collect();
+    let mut names:HashSet<String>=sqlx::query_scalar::<_,String>("SELECT username FROM op_auth_accounts WHERE enabled IS TRUE").fetch_all(&a.bootstrap).await?.into_iter().collect();
     names.insert(ADMIN.into());
     Ok(names)
 }
@@ -68,8 +68,8 @@ async fn target_gate(a:&App,raw:&str)->Result<(String,OwnedRwLockWriteGuard<()>)
     Ok((user,guard))
 }
 async fn target_state(a:&App,user:&str)->Result<bool,ApiError>{
-    let enabled:Option<i64>=sqlx::query_scalar("SELECT enabled FROM accounts WHERE username=?").bind(user).fetch_optional(&a.bootstrap).await?;
-    enabled.map(|v|v==1).ok_or_else(||error(StatusCode::NOT_FOUND,"用户不存在"))
+    let enabled:Option<bool>=sqlx::query_scalar("SELECT enabled FROM op_auth_accounts WHERE username=$1").bind(user).fetch_optional(&a.bootstrap).await?;
+    enabled.ok_or_else(||error(StatusCode::NOT_FOUND,"用户不存在"))
 }
 pub async fn require_admin(a:&App,h:&HeaderMap)->Result<(),ApiError>{
     if auth(a,h).await?!=ADMIN{return Err(error(StatusCode::FORBIDDEN,"需要管理员权限"))}
@@ -88,7 +88,7 @@ fn cleared_session()->Response {
 pub async fn logout(State(a):State<Arc<App>>,h:HeaderMap)->Result<Response,ApiError>{
     csrf(&h)?;
     if let Some(digest)=session_id(&h).and_then(session_digest){
-        sqlx::query("DELETE FROM auth_sessions WHERE token_digest=?").bind(digest.as_slice()).execute(&a.bootstrap).await?;
+        sqlx::query("DELETE FROM op_auth_sessions WHERE token_digest=$1").bind(digest.as_slice()).execute(&a.bootstrap).await?;
     }
     Ok(cleared_session())
 }
@@ -97,22 +97,32 @@ pub async fn cookie(a:&App,h:&HeaderMap,user:&str,verified_hash:&str,remember:bo
     let digest=session_digest(&id).expect("generated session token");
     let ttl=if remember{REMEMBER_SECONDS}else{SESSION_SECONDS};
     let mut tx=a.bootstrap.begin().await?;
-    // Acquire the write lock before checking the concurrently valid credential,
-    // so a scoped invalidation and a token issue cannot leave a stale session.
-    let time=now();
-    sqlx::query("DELETE FROM auth_sessions WHERE expires_at<=?").bind(time).execute(&mut *tx).await?;
-    let inserted=if user==ADMIN{
-        sqlx::query("INSERT INTO auth_sessions(token_digest,username,expires_at) SELECT ?,'admin',? FROM installation WHERE id=1 AND password_hash=?")
-            .bind(digest.as_slice()).bind(time+ttl).bind(verified_hash).execute(&mut *tx).await?
+    // PostgreSQL does not serialize writers like SQLite. Pin the exact identity
+    // before deriving a session; password changes/disable and their trigger
+    // acquire that same row lock. Reject a concurrently obsolete credential.
+    let current:Option<String>=if user==ADMIN {
+        sqlx::query_scalar("SELECT password_hash FROM op_auth_admin WHERE id=1 FOR UPDATE").fetch_optional(&mut *tx).await?
     }else{
-        sqlx::query("INSERT INTO auth_sessions(token_digest,username,expires_at) SELECT ?,username,? FROM accounts WHERE username=? AND password_hash=? AND enabled=1")
-            .bind(digest.as_slice()).bind(time+ttl).bind(user).bind(verified_hash).execute(&mut *tx).await?
+        let disabled:String=sqlx::query_scalar("SELECT disabled::text FROM op_feature_settings WHERE id=1 FOR SHARE").fetch_one(&mut *tx).await?;
+        let disabled:HashSet<String>=serde_json::from_str(&disabled).map_err(anyhow::Error::from)?;
+        if disabled.contains("accounts") || !crate::features::enabled("accounts"){
+            return Err(error(StatusCode::UNAUTHORIZED,"请重新登录"));
+        }
+        sqlx::query_scalar("SELECT password_hash FROM op_auth_accounts WHERE username=$1 AND enabled IS TRUE FOR UPDATE")
+            .bind(user).fetch_optional(&mut *tx).await?
     };
-    if inserted.rows_affected()!=1{return Err(error(StatusCode::UNAUTHORIZED,"请重新登录"))}
+    if current.as_deref()!=Some(verified_hash){return Err(error(StatusCode::UNAUTHORIZED,"请重新登录"))}
+    let time=now();
+    // Preserve immediate cleanup for the signed-in principal. The identity row
+    // above serializes this principal; do not acquire unrelated session rows.
+    sqlx::query("DELETE FROM op_auth_sessions WHERE username=$1 AND expires_at<=$2")
+        .bind(user).bind(time).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES ($1,$2,$3)")
+        .bind(digest.as_slice()).bind(user).bind(time+ttl).execute(&mut *tx).await?;
     if let Some(old)=session_id(h).and_then(session_digest){
-        sqlx::query("DELETE FROM auth_sessions WHERE token_digest=?").bind(old.as_slice()).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM op_auth_sessions WHERE token_digest=$1").bind(old.as_slice()).execute(&mut *tx).await?;
     }
-    sqlx::query("DELETE FROM auth_sessions WHERE id IN (SELECT id FROM auth_sessions WHERE username=? ORDER BY id DESC LIMIT -1 OFFSET ?)")
+    sqlx::query("DELETE FROM op_auth_sessions WHERE id IN (SELECT id FROM op_auth_sessions WHERE username=$1 ORDER BY id DESC OFFSET $2)")
         .bind(user).bind(MAX_SESSIONS_PER_USER).execute(&mut *tx).await?;
     tx.commit().await?;
     let mut response=Json(json!({"ok":true,"username":user,"is_admin":user==ADMIN})).into_response();
@@ -121,15 +131,15 @@ pub async fn cookie(a:&App,h:&HeaderMap,user:&str,verified_hash:&str,remember:bo
 }
 pub async fn registration_enabled(a:&App)->Result<bool,ApiError>{
     if !crate::features::enabled("accounts")||!crate::features::enabled("registration"){return Ok(false)}
-    let enabled:i64=sqlx::query_scalar("SELECT registration_enabled FROM account_settings WHERE id=1").fetch_one(&a.bootstrap).await?;
-    Ok(enabled!=0)
+    let enabled:bool=sqlx::query_scalar("SELECT registration_enabled FROM op_auth_settings WHERE id=1").fetch_one(&a.bootstrap).await?;
+    Ok(enabled)
 }
 #[derive(Deserialize)]
 pub struct Login{#[serde(default="default_username")]username:String,password:String,#[serde(default)]remember:bool}
 async fn stored_hash(a:&App,user:&str)->Result<Option<String>,ApiError>{
-    if user==ADMIN{Ok(sqlx::query_scalar("SELECT password_hash FROM installation WHERE id=1").fetch_optional(&a.bootstrap).await?)}else{
+    if user==ADMIN{Ok(sqlx::query_scalar("SELECT password_hash FROM op_auth_admin WHERE id=1").fetch_optional(&a.bootstrap).await?)}else{
         if !crate::features::enabled("accounts"){return Ok(None)}
-        Ok(sqlx::query_scalar("SELECT password_hash FROM accounts WHERE username=? AND enabled=1").bind(user).fetch_optional(&a.bootstrap).await?)
+        Ok(sqlx::query_scalar("SELECT password_hash FROM op_auth_accounts WHERE username=$1 AND enabled IS TRUE").bind(user).fetch_optional(&a.bootstrap).await?)
     }
 }
 async fn verify_password(a:&App,password:String,hash:String)->Result<bool,ApiError>{
@@ -173,15 +183,15 @@ async fn insert_account(a:&App,i:NewAccount,public:bool)->Result<(String,String)
     }
     let name=username(&i.username)?;
     if name==ADMIN{return Err(error(StatusCode::CONFLICT,"用户名已存在"))}
-    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM accounts").fetch_one(&a.bootstrap).await?;
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_auth_accounts").fetch_one(&a.bootstrap).await?;
     if count>=MAX_USERS{return Err(error(StatusCode::CONFLICT,"账户数量已达到上限"))}
-    let exists:i64=sqlx::query_scalar("SELECT COUNT(*) FROM accounts WHERE username=?").bind(&name).fetch_one(&a.bootstrap).await?;
+    let exists:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_auth_accounts WHERE username=$1").bind(&name).fetch_one(&a.bootstrap).await?;
     if exists!=0{return Err(error(StatusCode::CONFLICT,"用户名已存在"))}
-    let retired:i64=sqlx::query_scalar("SELECT COUNT(*) FROM retired_accounts WHERE username=?").bind(&name).fetch_one(&a.bootstrap).await?;
+    let retired:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_auth_retired_accounts WHERE username=$1").bind(&name).fetch_one(&a.bootstrap).await?;
     if retired!=0{return Err(error(StatusCode::CONFLICT,"该用户名已永久注销，请使用其他用户名"))}
     let permit=a.password_permits.clone().try_acquire_owned().map_err(|_|error(StatusCode::TOO_MANY_REQUESTS,"密码处理请求过多，请稍后重试"))?;
     let hash=hash_password_with_permit(i.password,Some(permit)).await?;
-    sqlx::query("INSERT INTO accounts(username,password_hash) VALUES(?,?)").bind(&name).bind(&hash).execute(&a.bootstrap).await?;
+    sqlx::query("INSERT INTO op_auth_accounts(username,password_hash) VALUES($1,$2)").bind(&name).bind(&hash).execute(&a.bootstrap).await?;
     Ok((name,hash))
 }
 pub async fn register(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<NewAccount>)->Result<Response,ApiError>{
@@ -194,13 +204,13 @@ pub async fn create(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<NewAccount
 pub async fn list(State(a):State<Arc<App>>,h:HeaderMap)->Api{
     require_admin(&a,&h).await?;
     let counts=a.database().await?.account_site_counts().await?;
-    let rows=sqlx::query("SELECT username,enabled FROM accounts ORDER BY username").fetch_all(&a.bootstrap).await?;
+    let rows=sqlx::query("SELECT username,enabled FROM op_auth_accounts ORDER BY username").fetch_all(&a.bootstrap).await?;
     let mut names=Vec::with_capacity(rows.len());
     let mut accounts=vec![json!({"username":ADMIN,"role":"admin","enabled":true,"site_count":counts.get(ADMIN).copied().unwrap_or(0)})];
     for row in rows{
         let name:String=row.try_get("username")?;
-        let enabled:i64=row.try_get("enabled")?;
-        accounts.push(json!({"username":name,"role":"user","enabled":enabled==1,"site_count":counts.get(&name).copied().unwrap_or(0)}));
+        let enabled:bool=row.try_get("enabled")?;
+        accounts.push(json!({"username":name,"role":"user","enabled":enabled,"site_count":counts.get(&name).copied().unwrap_or(0)}));
         names.push(name);
     }
     Ok(Json(json!({"registration_enabled":registration_enabled(&a).await?,"users":names,"accounts":accounts,"max_users":MAX_USERS})))
@@ -217,7 +227,7 @@ pub async fn set_enabled(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<Str
         if i.enabled{
             a.database().await?.reset_owned_runtime(&user).await?;
         }
-        sqlx::query("UPDATE accounts SET enabled=? WHERE username=?").bind(i64::from(i.enabled)).bind(&user).execute(&a.bootstrap).await?;
+        sqlx::query("UPDATE op_auth_accounts SET enabled=$1 WHERE username=$2").bind(i.enabled).bind(&user).execute(&a.bootstrap).await?;
         clear_login_attempts(&a,&user).await;
     }
     Ok(Json(json!({"username":user,"enabled":i.enabled})))
@@ -232,7 +242,7 @@ pub async fn reset_password(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<
     target_state(&a,&user).await?;
     let permit=a.password_permits.clone().try_acquire_owned().map_err(|_|error(StatusCode::TOO_MANY_REQUESTS,"密码处理请求过多，请稍后重试"))?;
     let hash=hash_password_with_permit(i.new_password,Some(permit)).await?;
-    sqlx::query("UPDATE accounts SET password_hash=? WHERE username=?").bind(hash).bind(&user).execute(&a.bootstrap).await?;
+    sqlx::query("UPDATE op_auth_accounts SET password_hash=$1 WHERE username=$2").bind(hash).bind(&user).execute(&a.bootstrap).await?;
     clear_login_attempts(&a,&user).await;
     Ok(Json(json!({"ok":true})))
 }
@@ -245,12 +255,12 @@ pub async fn delete_account(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<
     let db=a.database().await?;
     // Disable before touching the monitor database. A failed deletion leaves a
     // disabled account that can be retried without assigning its sites to others.
-    sqlx::query("UPDATE accounts SET enabled=0 WHERE username=?").bind(&user).execute(&a.bootstrap).await?;
+    sqlx::query("UPDATE op_auth_accounts SET enabled=FALSE WHERE username=$1").bind(&user).execute(&a.bootstrap).await?;
     clear_login_attempts(&a,&user).await;
     let removed=db.delete_owned(&user).await?;
     let mut tx=a.bootstrap.begin().await?;
-    sqlx::query("INSERT INTO retired_accounts(username) VALUES(?)").bind(&user).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM accounts WHERE username=?").bind(&user).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO op_auth_retired_accounts(username) VALUES($1)").bind(&user).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM op_auth_accounts WHERE username=$1").bind(&user).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true,"deleted_sites":removed})))
 }
@@ -259,7 +269,7 @@ pub struct Registration{enabled:bool}
 pub async fn set_registration(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Registration>)->Api{
     csrf(&h)?;require_admin(&a,&h).await?;
     let _guard=account_guard(&a)?;
-    sqlx::query("UPDATE account_settings SET registration_enabled=? WHERE id=1").bind(i64::from(i.enabled)).execute(&a.bootstrap).await?;
+    sqlx::query("UPDATE op_auth_settings SET registration_enabled=$1 WHERE id=1").bind(i.enabled).execute(&a.bootstrap).await?;
     Ok(Json(json!({"enabled":i.enabled})))
 }
 #[derive(Deserialize)]
@@ -273,10 +283,10 @@ pub async fn change_password(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<P
     let permit=a.password_permits.clone().try_acquire_owned().map_err(|_|error(StatusCode::TOO_MANY_REQUESTS,"密码处理请求过多，请稍后重试"))?;
     let hash=hash_password_with_permit(i.new_password,Some(permit)).await?;
     if user==ADMIN{
-        sqlx::query("UPDATE installation SET password_hash=? WHERE id=1").bind(&hash).execute(&a.bootstrap).await?;
+        sqlx::query("UPDATE op_auth_admin SET password_hash=$1 WHERE id=1").bind(&hash).execute(&a.bootstrap).await?;
         *a.password.write().await=hash;
     }else{
-        sqlx::query("UPDATE accounts SET password_hash=? WHERE username=?").bind(hash).bind(&user).execute(&a.bootstrap).await?;
+        sqlx::query("UPDATE op_auth_accounts SET password_hash=$1 WHERE username=$2").bind(hash).bind(&user).execute(&a.bootstrap).await?;
     }
     clear_login_attempts(&a,&user).await;
     Ok(cleared_session())

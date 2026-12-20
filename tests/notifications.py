@@ -40,7 +40,7 @@ def run(binary,kind,url=""):
         with tempfile.TemporaryDirectory() as root:
             root=pathlib.Path(root)
             with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-            env=dict(os.environ,ORIGINPILOT_DATA=str(root),ORIGINPILOT_LISTEN=f"127.0.0.1:{port}",ORIGINPILOT_DATABASE_URL=url or f"sqlite://{root/'monitor.sqlite'}?mode=rwc",ORIGINPILOT_ADMIN_PASSWORD="notifications-test-password")
+            env=dict(os.environ,ORIGINPILOT_DATA=str(root),ORIGINPILOT_LISTEN=f"127.0.0.1:{port}",ORIGINPILOT_DATABASE_URL=url,ORIGINPILOT_ADMIN_PASSWORD="notifications-test-password")
             log=open(root/"server.log","w+")
             def start():
                 return subprocess.Popen([str(pathlib.Path(binary).resolve())],env=env,stdout=log,stderr=log)
@@ -110,8 +110,6 @@ def run(binary,kind,url=""):
         for s in [relay,first,backup]:s.shutdown();s.server_close()
 
 if __name__=="__main__":
-    run(sys.argv[1],"sqlite")
-    if os.getenv("TEST_POSTGRES_URL"):
-        from timescale_fixture import timescale_database
-        with timescale_database(os.environ["TEST_POSTGRES_URL"], "mail") as url:
-            run(sys.argv[1],"postgresql",url)
+    from timescale_fixture import timescale_database
+    with timescale_database(os.environ["TEST_POSTGRES_URL"],"mail") as url:
+        run(sys.argv[1],"postgresql",url)

@@ -33,7 +33,8 @@ jobs:
           --health-cmd "pg_isready -h 127.0.0.1 -U originpilot -d originpilot"
           --health-interval 5s --health-timeout 5s --health-retries 15
     env:
-      TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@postgres:5432/originpilot
+      TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@postgres:5432/postgres
+      OP_TS_TEST_CONTROL_URL: postgres://originpilot:ci-only-password@postgres:5432/postgres
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
@@ -44,7 +45,7 @@ jobs:
           key: linux-${{ matrix.arch }}-bookworm
           cache-on-failure: true
       - name: Install integration test utilities
-        run: apt-get update && apt-get install -y --no-install-recommends python3 nodejs postgresql-client
+        run: apt-get update && apt-get install -y --no-install-recommends python3 python3-psycopg python3-cryptography python3-argon2 nodejs postgresql-client
       - name: Verify TimescaleDB test fixture
         run: psql -X -w -v ON_ERROR_STOP=1 "$TEST_POSTGRES_URL" -c 'CREATE EXTENSION IF NOT EXISTS timescaledb'
       - name: Test release profile
@@ -54,10 +55,11 @@ jobs:
       - name: Validate frontend and run service integration test
         run: |
           node --check web/app.js
-          python3 tests/sqlite_schema.py
           python3 tests/integration.py target/release/originpilot
-          python3 tests/environment.py target/release/originpilot
+          python3 tests/timescale_only_environment.py target/release/originpilot
+          python3 tests/timescale_offline_import.py target/release/originpilot
           python3 tests/notifications.py target/release/originpilot
+          python3 tests/timescale_smtp_idle.py target/release/originpilot
           python3 tests/features.py target/release/originpilot
       - name: Prepare executable for publication
         run: |
@@ -84,6 +86,17 @@ jobs:
             target: armv7-unknown-linux-musleabihf
             emulator: qemu-arm
     runs-on: ubuntu-24.04
+    services:
+      timescale:
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+        env:
+          POSTGRES_USER: originpilot
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U originpilot"
+          --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - name: Install cross-compilation and emulation tools
@@ -91,7 +104,7 @@ jobs:
           rustup update stable
           cargo install cross --locked --version 0.2.5
           sudo apt-get update
-          sudo apt-get install -y qemu-user
+          sudo apt-get install -y qemu-user postgresql-client
       - name: Build static router executable
         run: |
           cross build --release --locked --target ${{ matrix.target }}
@@ -99,6 +112,8 @@ jobs:
           ! readelf -l target/${{ matrix.target }}/release/originpilot | grep -q INTERP
           ! readelf -d target/${{ matrix.target }}/release/originpilot | grep -q NEEDED
       - name: Test router service
+        env:
+          TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@127.0.0.1:${{ job.services.timescale.ports[5432] }}/postgres
         run: |
           sh -n packaging/openwrt/originpilot.init
           python3 tests/openwrt_luci.py
@@ -160,6 +175,17 @@ jobs:
   ui:
     needs: build
     runs-on: ubuntu-24.04
+    services:
+      timescale:
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+        env:
+          POSTGRES_USER: originpilot
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U originpilot"
+          --health-interval 5s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -181,12 +207,13 @@ jobs:
             fi
           done
           python -m playwright install --with-deps chromium
-          sudo apt-get install -y fonts-noto-cjk
+          sudo apt-get install -y fonts-noto-cjk postgresql-client
       - name: Test browser interactions and responsive layout
+        env:
+          TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@127.0.0.1:${{ job.services.timescale.ports[5432] }}/postgres
         run: |
           mkdir -p ui-screens
-          SCREENSHOT_DIR=ui-screens SCREENSHOT_PATH=ui-screens/report-desktop.png python tests/frontend.py
-          TEST_ENV_DB=postgresql python tests/frontend.py
+          TEST_ENV_DB=postgresql SCREENSHOT_DIR=ui-screens SCREENSHOT_PATH=ui-screens/report-desktop.png python tests/frontend.py
           chmod +x ui-bin/originpilot
           SCREENSHOT_DIR=ui-screens python tests/live_frontend.py ui-bin/originpilot
       - uses: actions/upload-artifact@v4

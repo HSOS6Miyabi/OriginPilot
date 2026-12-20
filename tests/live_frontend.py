@@ -17,6 +17,7 @@ import time
 
 from playwright.sync_api import sync_playwright, expect
 from notifications import Relay
+from timescale_fixture import timescale_database
 
 class Origin(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -52,7 +53,7 @@ def wait(check,seconds=40):
         time.sleep(.3)
     raise AssertionError(f"condition not reached: {last!r}")
 
-def run(binary):
+def run(binary,db_url):
     first=http.server.ThreadingHTTPServer(("127.0.0.1",0),Origin)
     origins=[first]+[http.server.ThreadingHTTPServer((f"127.0.0.{i}",first.server_port),Origin) for i in (2,3)]
     relay=socketserver.ThreadingTCPServer(("127.0.0.1",0),Relay)
@@ -71,7 +72,7 @@ def run(binary):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d)
             port=free_port()
-            env=dict(os.environ,ORIGINPILOT_DATA=str(root),ORIGINPILOT_LISTEN=f"127.0.0.1:{port}",ORIGINPILOT_DATABASE_URL=f"sqlite://{root/'monitor.sqlite'}?mode=rwc")
+            env=dict(os.environ,ORIGINPILOT_DATA=str(root),ORIGINPILOT_LISTEN=f"127.0.0.1:{port}",ORIGINPILOT_DATABASE_URL=db_url)
             env.pop("ORIGINPILOT_ADMIN_PASSWORD",None)
             env.pop("ORIGINPILOT_SECURE_COOKIE",None)
             url=f"http://127.0.0.1:{port}"
@@ -360,4 +361,5 @@ def run(binary):
         for s in [*origins,relay]:s.shutdown();s.server_close()
 
 if __name__=="__main__":
-    run(sys.argv[1])
+    with timescale_database(os.environ["TEST_POSTGRES_URL"],"chromium") as url:
+        run(sys.argv[1],url)

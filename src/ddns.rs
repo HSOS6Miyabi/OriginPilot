@@ -887,8 +887,7 @@ mod tests{
 
     #[tokio::test]
     async fn same_dns_record_has_one_writer_even_across_modes_and_owners() {
-        sqlx::any::install_default_drivers();
-        let db=Db::connect("sqlite","sqlite::memory:").await.unwrap();
+        let db=crate::db::test_db().await;
         let c=fixture(Family::Ipv4);
         let site=|config| model::Site{id:model::id(),config,runtime:Runtime::default(),has_credentials:false};
         let ddns=site(c.clone());
@@ -1156,8 +1155,7 @@ mod tests{
             async fn create(&self,cfg:&Config,target:&str)->Result<providers::DnsCreated>{providers::create_dns(&self.client,cfg,&self.creds,target).await}
             async fn persist(&self,rt:&Runtime,events:&[Event])->Result<()>{self.db.commit(self.site,rt,&[],events).await}
         }
-        sqlx::any::install_default_drivers();
-        let db=Db::connect("sqlite","sqlite::memory:").await.unwrap();
+        let db=crate::db::test_db().await;
         let st=HttpState(Arc::new(Mutex::new(HttpData{
             ip:"192.168.50.8".into(),record:None,fail_patch_reply:false,fail_create_reply:false,dns_reads:0,lb_reads:0,discovery_reads:0,
             creates:Vec::new(),patches:Vec::new(),
@@ -1225,7 +1223,7 @@ mod tests{
             s.record=None;s.ip="192.168.50.8".into();s.fail_create_reply=true;
             s.creates.clear();s.patches.clear();s.discovery_reads=0;
         }
-        let other=Db::connect("sqlite","sqlite::memory:").await.unwrap();
+        let other=crate::db::test_db().await;
         let other_id=model::id();
         other.create(&model::Site{id:other_id.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:true},"mock-secret").await.unwrap();
         let fixture=HttpIo{db:&other,site:&other_id,time:AtomicI64::new(1000),..io};
