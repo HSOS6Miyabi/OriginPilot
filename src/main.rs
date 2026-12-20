@@ -89,7 +89,7 @@ async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result
         (i.db_kind,url)
     };
     let prepared=a.prepared_db.lock().await.clone();
-    let db=if let Some(db)=prepared{db}else{Db::connect(&kind,&url).await.map_err(|_|ApiError(StatusCode::BAD_REQUEST,"无法连接或初始化数据库，请检查连接参数与权限".into()))?};
+    let db=if let Some(db)=prepared{db}else{Db::connect(&kind,&url).await.map_err(|_|ApiError(StatusCode::BAD_REQUEST,"无法连接或初始化数据库，请检查连接参数和权限；使用 PostgreSQL 地址时须预建数据库并安装 TimescaleDB".into()))?};
     db.reset_runtime().await?;
     let hash=hash_password(i.password).await?;
     let encrypted=a.vault.seal("database",&url)?;sqlx::query("INSERT INTO installation(id,db_kind,db_url,password_hash) VALUES(1,?,?,?)").bind(&kind).bind(encrypted).bind(&hash).execute(&a.bootstrap).await?;
@@ -217,13 +217,13 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
             Some(pair)=>pair.clone(),
             None=>{let kind:String=r.try_get("db_kind")?;let encrypted:String=r.try_get("db_url")?;(kind,vault.open("database",&encrypted)?)}
         };
-        let db=Db::connect(&kind,&url).await.map_err(|_|anyhow!("无法连接、创建或升级已配置的数据库"))?;
+        let db=Db::connect(&kind,&url).await.map_err(|_|anyhow!("无法连接或初始化环境变量配置的数据库；使用 PostgreSQL 地址时须预建数据库并安装 TimescaleDB"))?;
         db.reset_runtime().await?;
         (Some(db),r.try_get("password_hash")?,String::new())
     }else{
         let mut initialized=None;
         if let Some((kind,url))=&env_db {
-            let db=Db::connect(kind,url).await.map_err(|_|anyhow!("无法连接、创建或升级环境变量指定的数据库"))?;
+            let db=Db::connect(kind,url).await.map_err(|_|anyhow!("无法连接或初始化安装向导指定的数据库；使用 PostgreSQL 地址时须预建数据库并安装 TimescaleDB"))?;
             if let Ok(password)=std::env::var("ORIGINPILOT_ADMIN_PASSWORD"){
                 let hash=hash_password(password).await?;
                 db.reset_runtime().await?;

@@ -23,13 +23,14 @@ jobs:
     container: rust:1-bookworm
     services:
       postgres:
-        image: postgres:16
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
         env:
           POSTGRES_USER: originpilot
           POSTGRES_PASSWORD: ci-only-password
           POSTGRES_DB: originpilot
+          TIMESCALEDB_TELEMETRY: 'off'
         options: >-
-          --health-cmd "pg_isready -U originpilot -d originpilot"
+          --health-cmd "pg_isready -h 127.0.0.1 -U originpilot -d originpilot"
           --health-interval 5s --health-timeout 5s --health-retries 15
     env:
       TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@postgres:5432/originpilot
@@ -43,7 +44,9 @@ jobs:
           key: linux-${{ matrix.arch }}-bookworm
           cache-on-failure: true
       - name: Install integration test utilities
-        run: apt-get update && apt-get install -y --no-install-recommends python3 nodejs
+        run: apt-get update && apt-get install -y --no-install-recommends python3 nodejs postgresql-client
+      - name: Verify TimescaleDB test fixture
+        run: psql -X -w -v ON_ERROR_STOP=1 "$TEST_POSTGRES_URL" -c 'CREATE EXTENSION IF NOT EXISTS timescaledb'
       - name: Test release profile
         run: cargo test --release --locked
       - name: Build release executable

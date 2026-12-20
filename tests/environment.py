@@ -109,10 +109,8 @@ with tempfile.TemporaryDirectory() as d:
     root = pathlib.Path(d)
     run(sys.argv[1], root, f"sqlite://{root / 'headless.sqlite'}", "environment-test-password")
 if os.getenv("TEST_POSTGRES_URL"):
-    import uuid
-    from urllib.parse import urlsplit, urlunsplit
-    url = urlsplit(os.environ["TEST_POSTGRES_URL"])
-    url = urlunsplit(url._replace(path="/originpilot_env_" + uuid.uuid4().hex[:12]))
-    with tempfile.TemporaryDirectory() as d:
-        run(sys.argv[1], pathlib.Path(d), url, "environment-test-password")
+    from timescale_fixture import timescale_database
+    with timescale_database(os.environ["TEST_POSTGRES_URL"], "env") as url:
+        with tempfile.TemporaryDirectory() as d:
+            run(sys.argv[1], pathlib.Path(d), url, "environment-test-password")
 print("Environment database initialization, account persistence, suspended and resumed monitoring, and restart passed")

@@ -1,0 +1,25 @@
+# TimescaleDB cutover for probe history
+
+TimescaleDB is mandatory for the PostgreSQL connection mode; standalone SQLite is unchanged. The application does not install the extension. Stage the logical-key-retention binary, stop all old writers, then perform the explicit conversion below before starting it. Old physical-tuple retention must never run on a hypertable.
+
+Only `public.op_checks` is a candidate for conversion. It holds probe samples, uses epoch seconds, and has a primary key over `(site_id, origin_id, ts)`. The script uses one-day chunks and retains the existing indexes. Event history, site settings, and write paths for other entities stay on ordinary tables. The per-site report already supplies a direct inclusive time range, enabling chunk exclusion. OriginPilot's existing retention continues to enforce the configured cutoff and bounded batch size; the script does not enable a second retention or compression policy.
+
+For a scheduled change, verify the target database and extension version (2.13+ API), schema, table ownership, counts and available disk space. Inspect existing data volume and arrange a maintenance window: conversion of a populated table can hold locks for an extended period. Pause all writers including the retention worker; run this script once as the table owner with `psql -X -v ON_ERROR_STOP=1 -f ops/postgres/timescale-op-checks.sql`. A lock timeout should stop the change rather than retry it automatically. Verify table type, rows, indexes, insert deduplication, a sample report and the retention plan before resuming. This document does not authorize running it on a live database.
+
+### Required for network database mode
+
+OriginPilot accepts PostgreSQL connection URLs only for a database in which
+the administrator has installed TimescaleDB. Plain PostgreSQL is rejected
+before OriginPilot runs its schema migrations. Standalone SQLite is unchanged.
+
+Fresh TimescaleDB databases create an empty `op_checks` hypertable during
+bootstrap, in the same transaction as schema creation. Existing ordinary
+`op_checks` tables are rejected, even if empty: stop all writers and execute
+the operator conversion script before starting the new binary. Startup does
+not migrate populated tables. The site, event, ownership and notification
+tables remain ordinary PostgreSQL tables.
+
+Do not start a previous binary that deletes probe rows by unqualified tuple
+ID after conversion. Restore to a regular table first if reverting to such
+a binary. Verify the exact row counts, report range, and clean startup before
+bringing writers back.

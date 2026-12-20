@@ -76,7 +76,7 @@ docker run -d --name originpilot --restart unless-stopped \
 docker logs originpilot
 ```
 
-打开 `http://127.0.0.1:8080`，在初始化界面输入启动日志中的一次性令牌、设置管理员密码，并选择 SQLite 或 PostgreSQL。PostgreSQL 连接地址在初始化界面填写，例如 `postgresql://user:password@host:5432/originpilot`。站点、云平台凭据、检查策略、源站优先级和历史保留时间均通过 Web 界面管理。
+打开 `http://127.0.0.1:8080`，在初始化界面输入启动日志中的一次性令牌、设置管理员密码，并选择 SQLite 或 TimescaleDB。TimescaleDB 使用 PostgreSQL 连接地址在初始化界面填写，例如 `postgresql://user:password@host:5432/originpilot`。站点、云平台凭据、检查策略、源站优先级和历史保留时间均通过 Web 界面管理。
 
 初始化管理员用户名为 `admin`。在页面顶部的「用户管理」中可查看账户状态及所属站点数量、创建用户、禁用或启用账户、重置密码、删除用户，以及开启或关闭公开注册（默认关闭）。禁用账户会暂停该账户的监控任务并注销现有会话，重新启用后重新进行健康检查；站点及历史数据保留。永久删除账户会移除当前监控数据库中该账户的站点、凭据和历史记录，保留注销用户名以避免重复分配历史数据。各账户独立管理自己的站点、凭据、监控记录和切换事件；系统设置与邮件通知由管理员管理，邮件通知仅包含管理员的站点。普通用户最多创建 16 个站点，每个站点最多 16 个检查源站，检查间隔至少 30 秒。所有用户均可修改自己的密码。
 
@@ -88,7 +88,7 @@ docker logs originpilot
 
 | 环境变量 | 说明 |
 | --- | --- |
-| `ORIGINPILOT_DATABASE_URL` | SQLite 或 PostgreSQL 连接地址；启动时自动创建数据库并执行版本迁移，优先于安装向导保存的地址。 |
+| `ORIGINPILOT_DATABASE_URL` | SQLite 或 TimescaleDB 连接地址；启动时仅可创建 SQLite 数据库文件，已预建的网络数据库执行版本迁移，优先于安装向导保存的地址。 |
 | `ORIGINPILOT_ADMIN_PASSWORD` | 可选。首次安装时与数据库环境变量同时使用，自动创建管理员，密码至少 12 字节。已有安装不会因该变量而修改密码。 |
 | `ORIGINPILOT_DATA` | 安装信息和加密密钥目录，必须持久化。 |
 | `ORIGINPILOT_LISTEN` | HTTP 监听地址。 |
@@ -102,7 +102,7 @@ docker run -d --name originpilot --restart unless-stopped \
   kenvix/originpilot:latest
 ```
 
-PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。目标数据库不存在时，账号须有 CREATEDB 权限及访问维护数据库的权限；现有数据库只需要建表、升级结构和读写权限。SQLite 文件的父目录须存在且可写。数据库连接失败时服务终止启动，不会改用另一数据库。
+PostgreSQL 示例：`postgresql://user:password@host:5432/originpilot`。管理员须先创建目标数据库并安装 TimescaleDB 扩展。程序不会自动创建网络数据库，也不支持没有该扩展的普通 PostgreSQL；应用账号仅需所需结构迁移和读写权限。SQLite 文件的父目录须存在且可写。数据库连接失败时服务终止启动，不会改用另一数据库。
 
 未设置管理员密码环境变量时，首次启动自动准备数据库，管理员仍通过一次性令牌完成 Web 初始化。已经初始化的服务可使用环境变量覆盖数据库连接地址；该覆盖只在变量存在时生效。不同数据库之间不会自动复制数据。请同时保存数据目录和数据库备份，尤其是加密密钥。
 
@@ -207,7 +207,7 @@ python3 tests/sqlite_schema.py
 python3 tests/integration.py target/release/originpilot
 ```
 
-设置 `TEST_POSTGRES_URL` 可同时运行 PostgreSQL 数据库及服务集成测试。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
+设置 `TEST_POSTGRES_URL` 可运行 TimescaleDB 数据库及服务集成测试，需使用专用测试实例和 psql。`tests/frontend.py` 使用 Python Playwright 和 Chromium 执行界面测试，`CHROMIUM_PATH` 可指定浏览器路径。
 
 GitHub Actions 在 `main` 分支提交和手动触发时构建 Linux amd64、arm64，运行测试，并上传各架构的可执行文件。独立 Chromium 任务验证八种加速服务的表单和资源发现交互，并复用构建任务生成的可执行文件，启动真实后端验证初始化、登录、源站组配置、故障切换与恢复、历史报告及 SMTP 测试邮件；同时上传桌面和移动端 WebUI 截图供检查。全部测试通过后才执行发布。发布任务下载并复用这些构建产物，生成带 SHA-256 校验文件的 GitHub Release 和 Docker Hub 多架构镜像。Pull Request 只执行构建与测试。镜像发布需要仓库 Secret `DOCKER_USERNAME` 和 `DOCKER_PASSWORD`，镜像名称为 `kenvix/originpilot`，包含 `latest`、版本及构建号、提交 SHA 三类标签。
 

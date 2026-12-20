@@ -3,7 +3,7 @@ use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
 use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
-use sqlx::{migrate::MigrateDatabase, Postgres, Sqlite, any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
+use sqlx::{migrate::MigrateDatabase, Sqlite, any::{AnyPoolOptions, AnyRow}, sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions}, AnyPool, Row, SqlitePool};
 use std::{collections::HashMap, path::Path, sync::Arc, time::{Duration, Instant}};
 
 #[derive(Clone)]
@@ -114,15 +114,48 @@ pub fn database_kind(url:&str)->Result<&'static str> {
     else { Err(anyhow!("数据库连接地址必须使用 sqlite:、postgres: 或 postgresql:")) }
 }
 const SCHEMA_VERSION:i64=7;
+
+// PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
+// only. Existing populated tables are converted explicitly by the operator.
+async fn timescale_before_migrate(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<bool> {
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='timescaledb')",
+    ).fetch_one(&mut **tx).await?;
+    ensure!(installed, "OriginPilot requires the TimescaleDB extension in this database");
+    let public_schema: bool = sqlx::query_scalar("SELECT current_schema()='public'")
+        .fetch_one(&mut **tx).await?;
+    ensure!(public_schema, "OriginPilot TimescaleDB requires public as the current schema");
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NOT NULL")
+        .fetch_one(&mut **tx).await?;
+    if exists {
+        timescale_check_dimension(tx).await?;
+    }
+    Ok(!exists)
+}
+
+async fn timescale_check_dimension(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result<()> {
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM timescaledb_information.dimensions
+         WHERE hypertable_schema='public' AND hypertable_name='op_checks'
+           AND dimension_number=1 AND column_name='ts' AND integer_interval>0)",
+    ).fetch_one(&mut **tx).await?;
+    ensure!(valid, "public.op_checks must be a TimescaleDB hypertable; stop all writers and run ops/postgres/timescale-op-checks.sql");
+    Ok(())
+}
+
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     let mut tx=pool.begin().await?;
-    if kind=="postgresql" {
+    let fresh_timescale = if kind=="postgresql" {
         sqlx::query("SELECT pg_advisory_xact_lock(418027310214)").execute(&mut *tx).await?;
-    }
+        timescale_before_migrate(&mut tx).await?
+    } else {
+        false
+    };
     sqlx::query("CREATE TABLE IF NOT EXISTS op_schema_version (id BIGINT PRIMARY KEY CHECK (id=1), version BIGINT NOT NULL)").execute(&mut *tx).await?;
     sqlx::query("INSERT INTO op_schema_version(id,version) VALUES(1,0) ON CONFLICT(id) DO NOTHING").execute(&mut *tx).await?;
     let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await?;
     ensure!((0..=SCHEMA_VERSION).contains(&version),"数据库结构版本高于当前程序支持的版本");
+    ensure!(!fresh_timescale || version==0,"OriginPilot schema is missing public.op_checks");
     for (number,source) in [(1,include_str!("schema.sql")),(2,include_str!("migrations/002_report_index.sql")),(3,include_str!("migrations/003_notifications.sql")),(4,include_str!("migrations/004_public_metrics_index.sql")),(5,include_str!("migrations/005_public_metrics_covering_index.sql")),(6,include_str!("migrations/006_site_owners.sql"))] {
         if version<number {
             // Each migration consists of standalone DDL/DML statements.
@@ -141,6 +174,13 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
             let key=if owner=="admin"||matches!(cfg.mode,Mode::Automatic|Mode::Ddns){key}else{format!("user:{owner}:{key}")};
             sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(key).bind(row.try_get::<String,_>("id")?).execute(&mut *tx).await?;
         }
+    }
+    if fresh_timescale {
+        sqlx::query(
+            "SELECT create_hypertable('public.op_checks'::regclass, by_range('ts',86400::bigint),
+             create_default_indexes=>FALSE, migrate_data=>FALSE)::text",
+        ).execute(&mut *tx).await.context("creating the empty OriginPilot probe hypertable failed")?;
+        timescale_check_dimension(&mut tx).await?;
     }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -171,8 +211,7 @@ impl Db {
         let pool = match options().connect(url).await {
             Ok(pool) => pool,
             Err(e) if kind == "postgresql" && e.as_database_error().and_then(|d| d.code()).as_deref() == Some("3D000") => {
-                Postgres::create_database(url).await.context("无法创建 PostgreSQL 数据库，请检查 CREATEDB 权限")?;
-                options().connect(url).await.context("无法连接新建数据库")?
+                return Err(anyhow!("OriginPilot requires an existing database: provision the database and install TimescaleDB before connecting"));
             }
             Err(e) => return Err(e).context("无法连接数据库"),
         };
@@ -358,7 +397,10 @@ impl Db {
     }
     pub async fn commit(&self, site: &str, rt: &Runtime, samples: &[(String,Sample)], events: &[Event]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut *tx).await?;
+        // Insert checks before taking the FK parent's UPDATE lock. During
+        // first Timescale chunk creation the insert can need a stronger lock
+        // on op_sites; concurrent distinct-site updates must not hold it first.
+        // Runtime, samples, events and outbox still commit atomically below.
         // Use numbered parameters on both backends, staying below SQLite's 999-variable limit.
         for batch in samples.chunks(100) {
             let sql = format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING", placeholders(batch.len(), 8));
@@ -369,6 +411,7 @@ impl Db {
             }
             query.execute(&mut *tx).await?;
         }
+        sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut *tx).await?;
         for batch in events.chunks(100) {
             let sql = format!("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES {}", placeholders(batch.len(), 8));
             let mut query = sqlx::query(&sql);
@@ -400,6 +443,7 @@ impl Db {
         let rows = sqlx::query("SELECT site_id,COUNT(*) AS total,CAST(SUM(ok) AS BIGINT) AS passed,CAST(AVG(latency) AS BIGINT) AS avg_ms FROM op_checks WHERE origin_id='@public' AND ts >= $1 GROUP BY site_id").bind(now()-86400).fetch_all(&self.pool).await?;
         rows.iter().map(|r| Ok(Metric { site_id:r.try_get("site_id")?, total:r.try_get("total")?, passed:r.try_get("passed")?, avg_ms:r.try_get("avg_ms")? })).collect()
     }
+    #[cfg(test)]
     pub async fn events(&self, site: Option<&str>, since: i64, limit: i64) -> Result<Vec<Event>> {
         let rows = if let Some(site) = site {
             sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 ORDER BY ts DESC,id LIMIT $3").bind(site).bind(since).bind(limit).fetch_all(&self.pool).await?
@@ -414,7 +458,10 @@ impl Db {
         let rows = sqlx::query("SELECT origin_id, CAST(ts / $1 AS BIGINT)*$1 AS bucket, COUNT(*) AS total, CAST(SUM(ok) AS BIGINT) AS passed, CAST(SUM(eligible) AS BIGINT) AS eligible, CAST(AVG(latency) AS BIGINT) AS avg_ms, MIN(latency) AS min_ms, MAX(latency) AS max_ms FROM op_checks WHERE site_id=$2 AND ts >= $3 AND ts <= $4 GROUP BY origin_id,bucket ORDER BY bucket,origin_id")
             .bind(bucket_seconds).bind(site).bind(since).bind(until).fetch_all(&self.pool).await?;
         let buckets: Result<Vec<_>> = rows.iter().map(|r| Ok(Bucket { origin_id:r.try_get("origin_id")?, ts:r.try_get("bucket")?, total:r.try_get("total")?, passed:r.try_get("passed")?, eligible:r.try_get("eligible")?, avg_ms:r.try_get("avg_ms")?, min_ms:r.try_get("min_ms")?, max_ms:r.try_get("max_ms")? })).collect();
-        Ok(Report { since,until,bucket_seconds,buckets:buckets?,events:self.events(Some(site),since,200).await? })
+        let events: Result<Vec<_>> = sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts DESC,id LIMIT 200")
+            .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
+            .iter().map(event_row).collect();
+        Ok(Report { since,until,bucket_seconds,buckets:buckets?,events:events? })
     }
     pub async fn retention(&self) -> Result<i64> { Ok(sqlx::query_scalar("SELECT retention_days FROM op_settings WHERE id=1").fetch_one(&self.pool).await?) }
     pub async fn set_retention(&self, days: i64) -> Result<()> {
@@ -477,9 +524,11 @@ impl Db {
                 "DELETE FROM op_events WHERE id IN (SELECT id FROM op_events WHERE ts < $1 ORDER BY ts LIMIT $2)",
             )
         } else {
-            // Tuple IDs are used only within the statement that selected them.
+            // Checks may be a hypertable: CTIDs can repeat across chunks.
+            // The outer timestamp predicate also lets DELETE prune recent chunks.
+            // Events remain a plain PostgreSQL table.
             (
-                "DELETE FROM op_checks WHERE ctid = ANY(ARRAY(SELECT ctid FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2))",
+                "DELETE FROM op_checks WHERE ts < $1 AND (site_id,origin_id,ts) IN (SELECT site_id,origin_id,ts FROM op_checks WHERE ts < $1 ORDER BY ts LIMIT $2)",
                 "DELETE FROM op_events WHERE ctid = ANY(ARRAY(SELECT ctid FROM op_events WHERE ts < $1 ORDER BY ts LIMIT $2))",
             )
         };
@@ -496,4 +545,122 @@ impl Db {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires three empty isolated PostgreSQL fixture databases"]
+async fn timescaledb_mandatory_postgres_bootstrap_contract() {
+    use std::env::var;
+    sqlx::any::install_default_drivers();
+    let plain_url = var("ORIGINPILOT_FIXTURE_PLAIN").unwrap();
+    let fresh_url = var("ORIGINPILOT_FIXTURE_FRESH").unwrap();
+    let legacy_url = var("ORIGINPILOT_FIXTURE_LEGACY").unwrap();
+    let plain = AnyPoolOptions::new().max_connections(1).connect(&plain_url).await.unwrap();
+    let fresh = AnyPoolOptions::new().max_connections(1).connect(&fresh_url).await.unwrap();
+    let legacy = AnyPoolOptions::new().max_connections(1).connect(&legacy_url).await.unwrap();
+    for (pool, name) in [(&plain, "op_ts_plain"), (&fresh, "op_ts_fresh"), (&legacy, "op_ts_legacy")] {
+        let db: String = sqlx::query_scalar("SELECT current_database()::text").fetch_one(pool).await.unwrap();
+        assert_eq!(db, name, "refusing nonfixture database");
+        let empty: bool = sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NULL")
+            .fetch_one(pool).await.unwrap();
+        assert!(empty, "refusing nonempty fixture");
+    }
+    let err = Db::connect("postgresql", &plain_url).await.err().expect("ordinary PostgreSQL rejected");
+    assert!(format!("{err:#}").contains("requires the TimescaleDB extension"));
+    let untouched: bool = sqlx::query_scalar("SELECT to_regclass('public.op_schema_version') IS NULL")
+        .fetch_one(&plain).await.unwrap();
+    assert!(untouched);
+
+    let fresh_db = Db::connect("postgresql", &fresh_url).await.expect("fresh TimescaleDB bootstrap");
+    let mut tx = fresh_db.pool.begin().await.unwrap();
+    timescale_check_dimension(&mut tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(Db::connect("postgresql", &fresh_url).await.is_ok(), "repeat startup");
+
+    sqlx::raw_sql(include_str!("schema.sql")).execute(&legacy).await.unwrap();
+    sqlx::raw_sql("CREATE TABLE op_schema_version(id bigint PRIMARY KEY,version bigint NOT NULL);
+        INSERT INTO op_schema_version VALUES(1,7);
+        INSERT INTO op_sites VALUES('a','r:a','{}','{}','{}',100);
+        INSERT INTO op_checks VALUES('a','@public',100,1,1,17,200,''),('a','@public',86500,0,1,35,502,'');")
+        .execute(&legacy).await.unwrap();
+    let err = Db::connect("postgresql", &legacy_url).await.err().expect("legacy table must not auto-convert");
+    assert!(format!("{err:#}").contains("must be a TimescaleDB hypertable"));
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&legacy).await.unwrap();
+    assert_eq!(before, 2);
+    sqlx::raw_sql("BEGIN;
+        LOCK TABLE public.op_sites IN SHARE ROW EXCLUSIVE MODE;
+        SELECT create_hypertable('public.op_checks'::regclass, by_range('ts',86400::bigint),
+            if_not_exists=>TRUE, migrate_data=>TRUE, create_default_indexes=>FALSE)::text;
+        COMMIT;").execute(&legacy).await.unwrap();
+    let migrated = Db::connect("postgresql", &legacy_url).await.expect("explicitly converted database");
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM op_checks").fetch_one(&migrated.pool).await.unwrap();
+    assert_eq!(after, before);
+}
+
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires the empty op_ts_fresh TimescaleDB fixture"]
+async fn timescaledb_reports_during_probe_retention() {
+    sqlx::any::install_default_drivers();
+    let url = std::env::var("ORIGINPILOT_FIXTURE_FRESH").unwrap();
+    let db = Db::connect("postgresql", &url).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(database, "op_ts_fresh");
+    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM op_sites")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(existing, 0, "only run on an empty application fixture");
+    sqlx::query("INSERT INTO op_sites VALUES('load','r:load','{}','{}','{}',$1)")
+        .bind(now()).execute(&db.pool).await.unwrap();
+    for cutoff in [now()-12000, now()-86400*60] {
+        sqlx::query("INSERT INTO op_checks
+            SELECT 'load','@public',$1+i,1,1,20,200,'' FROM generate_series(1,12000) i")
+            .bind(cutoff).execute(&db.pool).await.unwrap();
+    }
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let local = db.clone();
+        readers.spawn(async move {
+            let mut ms = Vec::new();
+            for _ in 0..12 {
+                let tick = Instant::now();
+                let r = local.report("load", 24).await.unwrap();
+                assert_eq!(r.buckets.iter().map(|b| b.total).sum::<i64>(), 12000);
+                ms.push(tick.elapsed().as_secs_f64()*1000.0);
+            }
+            ms
+        });
+    }
+    db.prune().await.unwrap();
+    let mut ms = Vec::new();
+    while let Some(r) = readers.join_next().await { ms.extend(r.unwrap()); }
+    ms.sort_by(f64::total_cmp);
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM op_checks")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(remaining, 12000);
+    assert_eq!(ms.len(), 48);
+    println!("ORIGINPILOT_APP_CONCURRENT_PASS readers=4 reports=48 p95_ms={:.3} retained={remaining}", ms[45]);
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires an isolated plain PostgreSQL fixture"]
+async fn missing_timescale_database_is_not_created() {
+    sqlx::any::install_default_drivers();
+    let plain_url = std::env::var("ORIGINPILOT_FIXTURE_PLAIN").unwrap();
+    let pool = AnyPoolOptions::new().max_connections(1).connect(&plain_url).await.unwrap();
+    let db: String = sqlx::query_scalar("SELECT current_database()::text")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(db, "op_ts_plain");
+    let name = "op_ts_missing_never_created";
+    let missing = || sqlx::query_scalar::<_, bool>("SELECT NOT EXISTS (SELECT 1 FROM pg_database WHERE datname=$1)")
+        .bind(name).fetch_one(&pool);
+    assert!(missing().await.unwrap());
+    let mut url: url::Url = plain_url.parse().unwrap();
+    url.set_path(&format!("/{name}"));
+    let err = Db::connect("postgresql", url.as_str()).await.err().expect("missing database rejected");
+    assert!(format!("{err:#}").contains("provision the database and install TimescaleDB"));
+    assert!(missing().await.unwrap());
 }
