@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "742f6b3be273b43b68a1e40e67d53424150053912241d9eb02cc6f237e8f3e8f"
-APP_FIXTURE_HASH = "b51c2a0562c9ef0824d3daf2475a441c22275b3cae8219786132df2af11b9e3a"
+APP_FIXTURE_HASH = "1ac3ae5b7571ba5b1e7b4019740fbc27920b125c2f9aa65b394253e392d65e3e"
 WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
 
 def strict_url(value):
@@ -76,7 +76,7 @@ def cargo(selector, env):
     # Assert an actual ignored test ran. Never pass a filter that selected none.
     if p.returncode or not re.search(r"(?m)^test result: ok\. 1 passed; 0 failed;", p.stdout):
         for line in (p.stdout + "\n" + p.stderr).splitlines():
-            if re.fullmatch(r"OP7_COLD_WIRE_SQLSTATE (?:[A-Z0-9]{5}|unknown)",line):
+            if re.fullmatch(r"(?:OP7_COLD_WIRE_SQLSTATE (?:[A-Z0-9]{5}|unknown)|OP7_HOT_PANIC line=\d+ sqlstate=(?:[A-Z0-9]{5}|unknown)|OP7_HOT_PHASE [A-Za-z0-9-]+)",line):
                 print(line,flush=True)
             if re.match(r"^(?:test result:|error(?:\[[A-Z0-9]+\])?:|running \d+ test)", line):
                 # Emit only whitelisted progress categories, not DSNs or values.
@@ -161,6 +161,11 @@ def main():
             cargo("timescaledb_reports_during_probe_retention",{
                 "ORIGINPILOT_FIXTURE_FRESH": create(report,ts,"op_ts_fresh",True),
             })
+        suffix = uuid4().hex[:12]
+        cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
+                "ORIGINPILOT_TEST_COLD_ONE":create(stack,ts,"originpilot_fixture_one_"+suffix,True),
+                "ORIGINPILOT_TEST_COLD_SPLIT":create(stack,ts,"originpilot_fixture_split_"+suffix,True)}
+        cargo("timescaledb_commit_checks_first_disjoint_and_rollback",cold)
         with ExitStack() as writes:
             suffix = uuid4().hex[:12]
             cargo("timescaledb_compare_legacy_typed_hot_writes", {
@@ -168,11 +173,6 @@ def main():
                 "ORIGINPILOT_TYPED_COMPARE_LEGACY":create(writes,ts,"op7_write_fixture_legacy_"+suffix,True),
                 "ORIGINPILOT_TYPED_COMPARE_TYPED":create(writes,ts,"op7_write_fixture_typed_"+suffix,True),
             })
-        suffix = uuid4().hex[:12]
-        cold = {"ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
-                "ORIGINPILOT_TEST_COLD_ONE":create(stack,ts,"originpilot_fixture_one_"+suffix,True),
-                "ORIGINPILOT_TEST_COLD_SPLIT":create(stack,ts,"originpilot_fixture_split_"+suffix,True)}
-        cargo("timescaledb_commit_checks_first_disjoint_and_rollback",cold)
     assert sha256(source.read_bytes()).hexdigest() == DB_HASH
     print("ORIGINPILOT_NATIVE_APPLICATION_GATE_PASS", flush=True)
 

@@ -97,6 +97,19 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
 #[ignore = "requires two disposable pinned TimescaleDB databases"]
 async fn timescaledb_compare_legacy_typed_hot_writes() {
     use std::env::var;
+    struct RestoreHook(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>)+Send+Sync>>);
+    impl Drop for RestoreHook {
+        fn drop(&mut self) { if !std::thread::panicking() { if let Some(hook)=self.0.take() { std::panic::set_hook(hook); } } }
+    }
+    let _restore=RestoreHook(Some(std::panic::take_hook()));
+    std::panic::set_hook(Box::new(|info|{
+        let msg=info.payload().downcast_ref::<String>().map(String::as_str)
+            .or_else(||info.payload().downcast_ref::<&str>().copied()).unwrap_or("");
+        let code=regex::Regex::new(r#"code:\s*"([A-Z0-9]{5})""#).unwrap().captures(msg)
+            .and_then(|m|m.get(1)).map(|m|m.as_str()).unwrap_or("unknown");
+        let line=info.location().map(|l|l.line()).unwrap_or(0);
+        eprintln!("OP7_HOT_PANIC line={line} sqlstate={code}");
+    }));
     sqlx::any::install_default_drivers();
     let expected_data=var("ORIGINPILOT_TEST_DATA_DIRECTORY").unwrap();
     let legacy_url=var("ORIGINPILOT_TYPED_COMPARE_LEGACY").unwrap();
@@ -106,6 +119,7 @@ async fn timescaledb_compare_legacy_typed_hot_writes() {
     const START:i64=1_797_700_000;
     let mut databases=Vec::new();
     for (label,text) in [("legacy",legacy_url),("typed",typed_url)] {
+        eprintln!("OP7_HOT_PHASE prepare-{label}");
         let url:url::Url=text.parse().unwrap();
         assert!(matches!(url.scheme(),"postgres"|"postgresql"));
         assert_eq!(url.host_str(),Some("127.0.0.1"));
@@ -135,11 +149,13 @@ async fn timescaledb_compare_legacy_typed_hot_writes() {
                 db.commit(&site,&rt,&data,&[]).await.unwrap();
             }
         }
+        eprintln!("OP7_HOT_PHASE warmed-{label}");
         databases.push((label,db));
     }
     for round in 0..2 {
         for order in 0..databases.len() {
             let (label,db)=&databases[if round==0 { order } else {databases.len()-1-order}];
+            eprintln!("OP7_HOT_PHASE writers-{label}-{round}");
             let start=START+100+i64::from(round)*1000;
             let gate=Arc::new(tokio::sync::Barrier::new(LANES));
             let mut tasks=tokio::task::JoinSet::new();
