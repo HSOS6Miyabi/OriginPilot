@@ -5,7 +5,7 @@ use axum::{extract::State,http::HeaderMap,Json};
 use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,header::ContentType},transport::smtp::authentication::Credentials};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
-use sqlx::{postgres::PgListener,Postgres,Row,Transaction};
+use sqlx::{postgres::{PgListener,PgPoolOptions},Postgres,Row,Transaction};
 use std::{collections::{BTreeMap,BTreeSet},sync::Arc,time::Duration};
 
 const SECRET_LABEL:&str="notification-smtp";
@@ -229,10 +229,15 @@ async fn process(a:&App,db:&Db)->Result<Work>{
 // Listen before the initial scan so a concurrent commit cannot be lost.
 // A reconnect is an explicit recovery scan, not an idle-query timer.
 pub async fn run(a:Arc<App>){
+    // One dedicated connection; do not consume a slot from the API pool.
+    // PgListener and this pool are dropped with the worker task at shutdown.
+    let stream_options=(*a.bootstrap.connect_options()).clone().application_name("originpilot-smtp-listener");
+    let stream_pool=PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5))
+        .connect_lazy_with(stream_options);
     let mut backoff=Duration::from_secs(1);
     loop {
         let connected=async {
-            let mut listener=PgListener::connect_with(&a.bootstrap).await?;
+            let mut listener=PgListener::connect_with(&stream_pool).await?;
             listener.listen("op_notification_wake").await?;
             Ok::<_,sqlx::Error>(listener)
         }.await;
