@@ -123,9 +123,10 @@ def run(binary,dsn):
             time.sleep(63)
             after=stats()
             assert (after[0]-before[0],after[1]-before[1],hit_count()-hits_idle)==(0,0,0), (before,after)
-            writer_env={**environment,'ORIGINPILOT_WRITER_DSN':dsn}
-            def mutate(enabled):
-                subprocess.run([sys.executable,'-c',UPDATE,site,'true' if enabled else 'false'],
+            writer_env={k:v for k,v in os.environ.items() if not k.startswith('ORIGINPILOT_')}
+            writer_env['ORIGINPILOT_WRITER_DSN']=dsn
+            def mutate(enabled, target=site):
+                subprocess.run([sys.executable,'-c',UPDATE,target,'true' if enabled else 'false'],
                                env=writer_env,check=True,timeout=6)
             mutate(True)
             wait(lambda:hit_count()>hits_idle,5)
@@ -138,7 +139,15 @@ def run(binary,dsn):
             wait(lambda:listener() not in (None,pid),12)
             wait(lambda:hit_count()>quiet,8)
             api('/sites/'+site+'/enable','PUT',{'enabled':False})
-            print(f'scheduler native: 63s idle schedule scans=0, account scans=0, probes=0; committed independent writer enabled actual probe; listener PID changed and fresh snapshot resumed; confirmed disable quiet. writes via separate process, one scheduler.',flush=True)
+            # The admin site is disabled; only the active member's site can produce the next isolated probe.
+            after_admin=hit_count()
+            mutate(True,'idle-member-site')
+            wait(lambda:hit_count()>after_admin,8)
+            api('/accounts/schedule-member','PUT',{'enabled':False})
+            after_member=hit_count()
+            time.sleep(5.5)
+            assert hit_count()==after_member,'member site continued probing after confirmed owner disable'
+            print(f'scheduler native: 63s idle schedule scans=0, account scans=0, probes=0; committed independent writer enabled actual probe; listener PID changed and fresh snapshot resumed; confirmed site and owner disable quiet. writes via separate process, one scheduler.',flush=True)
 
 
 if __name__=='__main__':
