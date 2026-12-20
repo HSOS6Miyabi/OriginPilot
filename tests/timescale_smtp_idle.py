@@ -69,8 +69,25 @@ def verify(binary, control, url, root):
                 ).fetchall())
             with psycopg.connect(url,autocommit=True) as observer:
                 observer.execute("SET stats_fetch_consistency=none")
-                snap=scans(observer)
-                assert len(snap)==2
+                # PostgreSQL can flush cumulative counters much later than the
+                # statement completed. Do not start the measured window before
+                # seeing the startup scans and a stable baseline in both tables.
+                snap=None
+                stable_since=None
+                settle_deadline=time.monotonic()+35
+                while time.monotonic()<settle_deadline:
+                    candidate=scans(observer)
+                    assert len(candidate)==2
+                    n=time.monotonic()
+                    if all(v>0 for v in candidate.values()):
+                        if candidate!=snap:
+                            snap=candidate
+                            stable_since=n
+                        elif n-stable_since>=2:
+                            break
+                    time.sleep(.15)
+                else:
+                    raise AssertionError("startup scan counters never established a stable positive baseline")
                 begin=transactions()
                 observer.execute("SELECT 'originpilot-idle-sampling-start'")
                 initial=stats.execute("SELECT pid,application_name,state FROM pg_stat_activity WHERE datname=%s "
@@ -84,6 +101,9 @@ def verify(binary, control, url, root):
                 print(f"ORIGINPILOT_SMTP_TRACE scans_before={snap} scans_after={end} "
                       f"database_xacts={delta} connections_before={initial} connections_after={final}",flush=True)
                 assert end==snap, "notification table scanned while queue was idle"
+                before_listener=[pid for pid,name,_ in initial if name=="originpilot-smtp-listener"]
+                after_listener=[pid for pid,name,_ in final if name=="originpilot-smtp-listener"]
+                assert len(before_listener)==1 and before_listener==after_listener,"idle listener connection churned"
                 # Prove catalog counters can observe the very class of read we reject.
                 observer.execute("SELECT count(*) FROM public.op_notification_outbox").fetchone()
                 observer.execute("SELECT pg_stat_force_next_flush()")
