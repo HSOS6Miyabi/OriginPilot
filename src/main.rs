@@ -7,6 +7,7 @@ mod accounts;
 mod ddns;
 mod features;
 mod history;
+mod diagnostic;
 use accounts::{auth,authorize,cookie,require_admin};
 use anyhow::{anyhow,Context,Result};
 macro_rules! ensure { ($cond:expr,$msg:literal) => { if !$cond { return Err(anyhow!($msg).into()); } }; }
@@ -98,7 +99,8 @@ async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result
     let inserted=sqlx::query("INSERT INTO op_auth_admin(id,password_hash) VALUES(1,$1) ON CONFLICT(id) DO NOTHING")
         .bind(&hash).execute(&a.bootstrap).await?;
     if inserted.rows_affected()!=1{return Err(ApiError(StatusCode::CONFLICT,"已完成初始化".into()))}
-    *a.password.write().await=hash.clone();*a.db.write().await=Some(db);a.setup_token.lock().await.clear();let _=fs::remove_file(a.data.join("setup-token"));
+    *a.password.write().await=hash.clone();*a.db.write().await=Some(db);a.setup_token.lock().await.clear();drop(_g);
+    let path=a.data.join("setup-token");let _=tokio::task::spawn_blocking(move||fs::remove_file(path)).await;
     a.notification_wake.notify_one();
     cookie(&a,&h,"admin",&hash,false).await
 }
@@ -214,7 +216,8 @@ async fn css()->impl IntoResponse{([("content-type","text/css; charset=utf-8")],
 async fn headers(req:axum::extract::Request,next:axum::middleware::Next)->Response{let mut r=next.run(req).await;let h=r.headers_mut();h.insert("cache-control",HeaderValue::from_static("no-store"));h.insert("x-content-type-options",HeaderValue::from_static("nosniff"));h.insert("x-frame-options",HeaderValue::from_static("DENY"));h.insert("referrer-policy",HeaderValue::from_static("no-referrer"));h.insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));r}
 fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Write;let mut o=OpenOptions::new();o.write(true).create_new(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;o.mode(0o600);}let mut f=o.open(path)?;f.write_all(bytes)?;f.sync_all()?;Ok(())}
 #[tokio::main]async fn main()->Result<()> {
-    tracing_subscriber::fmt().init();features::init()?;let data=PathBuf::from(std::env::var("ORIGINPILOT_DATA").unwrap_or_else(|_|"./data".into()));fs::create_dir_all(&data)?;let data=data.canonicalize()?;
+    let (logger,diagnostics)=diagnostic::console()?;
+    tracing_subscriber::fmt().with_writer(logger).try_init().map_err(|e|anyhow!("初始化诊断日志失败: {e}"))?;features::init()?;let data=PathBuf::from(std::env::var("ORIGINPILOT_DATA").unwrap_or_else(|_|"./data".into()));fs::create_dir_all(&data)?;let data=data.canonicalize()?;
     let lock=OpenOptions::new().create(true).read(true).write(true).open(data.join("instance.lock"))?;lock.try_lock_exclusive().context("数据目录已由另一个实例使用")?;
     let url=environment_database()?;
     let prepared_db=Db::connect(&url).await?;
@@ -253,7 +256,7 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
     };
     let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,prepared_db,setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new()});
     let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/history/events",get(history::events)).route("/api/sites/{id}/history/checks",get(history::checks)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/ddns/interfaces",get(ddns_interfaces)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
-    let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();drop(lock);Ok(())
+    let mail_worker=tokio::spawn(notifications::run(app.clone()));let scheduler=tokio::spawn(engine::run(app));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(shutdown()).await?;scheduler.abort();mail_worker.abort();diagnostics.finish().await;drop(lock);Ok(())
 }
 
 async fn shutdown(){
