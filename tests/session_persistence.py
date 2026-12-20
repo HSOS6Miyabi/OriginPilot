@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import http.cookiejar
 import http.client
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
@@ -150,7 +151,7 @@ def test(binary,kind,postgres_url):
                 finally:
                     c.close()
                 # Fresh stream sees full initial invalidation after a reconnect.
-                fresh,_=login('admin',ADMIN)
+                fresh,_=login('admin',ADMIN_NEW)
                 c,response=dashboard_stream(fresh)
                 try:
                     assert next_sse(response)==b'invalidate'
@@ -160,6 +161,30 @@ def test(binary,kind,postgres_url):
                 finally:
                     c.close()
                 print('postgresql: dashboard stream commit/rollback, scope, logout and expiry passed',flush=True)
+
+            def busy_dashboard(admin_cookie):
+                api('/accounts','POST',{'username':'other-owner','password':USER},cookie=admin_cookie)
+                other,_=login('other-owner',USER)
+                connections=[dashboard_stream(admin_cookie) for _ in range(4)]
+                foreign=dashboard_stream(other)
+                try:
+                    for _,response in connections+[foreign]:
+                        assert next_sse(response)==b'invalidate'
+                    with database() as d:
+                        for _ in range(32):
+                            d.execute("SELECT pg_notify('originpilot_dashboard_update','admin')")
+                            d.commit()
+                    with ThreadPoolExecutor(max_workers=4) as workers:
+                        results=list(workers.map(lambda pair: next_sse(pair[1]),connections))
+                    assert results==[b'invalidate']*4
+                    for c,response in connections+[foreign]:
+                        c.sock.settimeout(.35)
+                        try: unexpected=next_sse(response)
+                        except TimeoutError: pass
+                        else: raise AssertionError(('unexpected repeated or foreign invalidation',unexpected))
+                finally:
+                    for c,_ in connections+[foreign]: c.close()
+                print('postgresql: 32 committed changes coalesced for four real scoped HTTP streams; foreign stayed silent',flush=True)
 
             def stored(raw):
                 with database() as db:
@@ -284,11 +309,12 @@ def test(binary,kind,postgres_url):
                 cookie_attributes(clear_secure['Set-Cookie'], age=0, secure=True)
                 active(secure)
                 active(issued[-1], 'admin')
-                stream_raw,_=login('admin',ADMIN)
-                unrelated,_=login('admin',ADMIN)
+                stream_raw,_=login('admin',ADMIN_NEW)
+                unrelated,_=login('admin',ADMIN_NEW)
+                busy_dashboard(stream_raw)
                 live_dashboard(stream_raw,unrelated)
                 # Restore valid session after the synthetic expiry test.
-                last_valid,_=login('admin',ADMIN)
+                last_valid,_=login('admin',ADMIN_NEW)
                 # Database failure is a service error, never "not signed in".
                 with database() as db:
                     db.execute('DROP TABLE op_auth_sessions')
