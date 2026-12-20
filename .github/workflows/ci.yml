@@ -175,6 +175,19 @@ jobs:
   ui:
     needs: build
     runs-on: ubuntu-24.04
+    services:
+      timescale:
+        image: timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+        env:
+          POSTGRES_USER: originpilot
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U originpilot"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      TEST_POSTGRES_URL: postgres://originpilot:ci-only-password@127.0.0.1:${{ job.services.timescale.ports[5432] }}/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -196,12 +209,11 @@ jobs:
             fi
           done
           python -m playwright install --with-deps chromium
-          sudo apt-get install -y fonts-noto-cjk
+          sudo apt-get install -y fonts-noto-cjk postgresql-client
       - name: Test browser interactions and responsive layout
         run: |
           mkdir -p ui-screens
-          SCREENSHOT_DIR=ui-screens SCREENSHOT_PATH=ui-screens/report-desktop.png python tests/frontend.py
-          TEST_ENV_DB=postgresql python tests/frontend.py
+          TEST_ENV_DB=postgresql SCREENSHOT_DIR=ui-screens SCREENSHOT_PATH=ui-screens/report-desktop.png python tests/frontend.py
           chmod +x ui-bin/originpilot
           SCREENSHOT_DIR=ui-screens python tests/live_frontend.py ui-bin/originpilot
       - uses: actions/upload-artifact@v4
