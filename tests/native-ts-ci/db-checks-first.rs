@@ -217,3 +217,184 @@ async fn dashboard_trigger_matched_write_and_read_latency() {
         }
     }
 }
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "private matched dashboard HTTP/probe fixture"]
+async fn dashboard_busy_http_and_probe_match() {
+    use crate::{dashboard_updates, engine, App};
+    use sha2::{Digest,Sha256};
+    use tokio::time::{sleep_until,timeout,timeout_at,Instant as Clock};
+    use tokio::sync::{Barrier,Mutex,RwLock,Semaphore};
+    fn p95_ms(values:&mut [f64])->f64{
+        assert!(!values.is_empty());values.sort_by(f64::total_cmp);values[(values.len()*95+99)/100-1]
+    }
+    async fn hint(response:&mut reqwest::Response,buffer:&mut Vec<u8>){
+        loop{
+            if let Some(i)=buffer.windows(2).position(|b|b==b"\n\n"){
+                let frame=buffer.drain(..i+2).collect::<Vec<_>>();
+                if frame.split(|&b|b==b'\n').any(|line|line==b"event: invalidate"){return;}
+                assert!(!frame.split(|&b|b==b'\n').any(|line|line==b"event: session-ended"));
+            }else{
+                let data=response.chunk().await.unwrap().expect("SSE closed during authorized measurement");
+                buffer.extend_from_slice(&data);
+                assert!(buffer.len()<8192);
+            }
+        }
+    }
+    async fn get(client:&reqwest::Client, addr:&str, cookie:&str, foreign:bool)->(f64,i64){
+        let t=Instant::now();
+        let body=client.get(format!("{addr}/api/overview")).header("cookie",cookie).timeout(Duration::from_secs(8))
+            .send().await.unwrap().error_for_status().unwrap().json::<serde_json::Value>().await.unwrap();
+        let sites=body["sites"].as_array().unwrap();
+        let metrics=body["metrics"].as_array().unwrap();
+        assert_eq!(sites.len(),if foreign{0}else{4});
+        assert_eq!(metrics.len(),if foreign{0}else{4});
+        (t.elapsed().as_secs_f64()*1e3,metrics.iter().map(|m|m["total"].as_i64().unwrap()).sum())
+    }
+    for (round,order) in [[false,true],[true,false]].into_iter().enumerate(){
+        for enabled in order{
+            let key=format!("ORIGINPILOT_FIXTURE_DASH_HTTP_{}_{}",round+1,if enabled{"ON"}else{"OFF"});
+            let url=std::env::var(key).unwrap();
+            let parsed=url::Url::parse(&url).unwrap();
+            assert_eq!(parsed.host_str(),Some("127.0.0.1"));
+            assert!(parsed.path().starts_with("/op_ts_dash_http_"));
+            let expected=std::env::var("ORIGINPILOT_TEST_DATA_DIRECTORY").unwrap();
+            let guard=PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+            let dir:String=sqlx::query_scalar("SHOW data_directory").fetch_one(&guard).await.unwrap();assert_eq!(dir,expected);
+            let fresh:bool=sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NULL").fetch_one(&guard).await.unwrap();assert!(fresh);
+            guard.close().await;
+            let db=Db::connect(&url).await.unwrap();
+            let pg_profile:(String,String,String)=sqlx::query_as(
+                "SELECT current_setting('shared_preload_libraries'), current_setting('pg_stat_statements.track'), extversion FROM pg_extension WHERE extname='pg_stat_statements'")
+                .fetch_one(&db.pool).await.unwrap();
+            assert!(pg_profile.0.split(',').map(str::trim).any(|m|m=="timescaledb"));
+            assert!(pg_profile.0.split(',').map(str::trim).any(|m|m=="pg_stat_statements"));
+            assert!(matches!(pg_profile.1.as_str(),"top"|"all"));
+            if !enabled {sqlx::query("ALTER TABLE op_sites DISABLE TRIGGER op_dashboard_site_update").execute(&db.pool).await.unwrap();}
+            let baseline_time=now()-3000;
+            let mut sites=Vec::new();
+            for i in 0..4 {
+                let mut cfg=crate::tests::config();cfg.zone_id=format!("real-http-{round}-{i}-{}",id());cfg.enabled=false;
+                let site=Site{id:id(),config:cfg,runtime:Runtime::default(),has_credentials:false};
+                db.create_owned(&site,"","admin").await.unwrap();
+                sqlx::query("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail)
+                    SELECT $1,CASE WHEN i%4=0 THEN '@public' ELSE 'historical-'||(i%4)::text END,
+                           $2::bigint+i,1,0,20,200,'synthetic' FROM generate_series(1,20000) i")
+                    .bind(&site.id).bind(baseline_time-30000).execute(&db.pool).await.unwrap();
+                sites.push(site);
+            }
+            sqlx::query("INSERT INTO op_auth_accounts(username,password_hash) VALUES('foreign-observer','synthetic-not-a-login')")
+                .execute(&db.pool).await.unwrap();
+            let mut tokens=Vec::new();
+            for user in ["admin","admin","admin","admin","foreign-observer"] {
+                let raw=crate::token();let hash=Sha256::digest(raw.as_bytes());
+                sqlx::query("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES($1,$2,$3)")
+                    .bind(hash.to_vec()).bind(user).bind(now()+120).execute(&db.pool).await.unwrap();
+                tokens.push((format!("op_session={raw}"),user!="admin"));
+            }
+            // All following comparisons have identical live PostgreSQL collection. Do not query
+            // statistics while timing; reset this new fixture database only before clients start.
+            sqlx::query("SELECT pg_stat_statements_reset(0::oid,(SELECT oid FROM pg_database WHERE datname=current_database()),0::bigint)::text")
+                .execute(&db.pool).await.unwrap();
+            let a=Arc::new(App{
+                db:RwLock::new(Some(db.clone())),bootstrap:db.pool.clone(),vault:Vault::new(&[23;32]).unwrap(),
+                data:std::env::temp_dir(),prepared_db:db.clone(),setup_token:Mutex::new(String::new()),setup_lock:Mutex::new(()),
+                password:RwLock::new(String::new()),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),
+                account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(1)),site_creation_lock:Mutex::new(()),
+                manual_probe_permits:Semaphore::new(1),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),
+                prober:engine::Prober::new().unwrap(),cloud_client:engine::client_builder().build().unwrap(),
+                cloud_permits:Semaphore::new(1),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new(),
+                updates:dashboard_updates::Updates::new(),
+            });
+            let listener_app=a.clone();
+            let notices=tokio::spawn(async move {listener_app.updates.listen(&listener_app.bootstrap).await});
+            let tcp=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address=format!("http://{}",tcp.local_addr().unwrap());
+            let router=axum::Router::new().route("/api/overview",axum::routing::get(crate::overview))
+                .route("/api/overview/updates",axum::routing::get(dashboard_updates::subscribe)).with_state(a.clone());
+            let web=tokio::spawn(async move{axum::serve(tcp,router).await.unwrap();});
+            let gate=Arc::new(Barrier::new(10)); // Main, four writers, four same-owner clients, distinct owner.
+            let mut writers=tokio::task::JoinSet::new();
+            for mut site in sites {
+                let gate=gate.clone();let db=db.clone();
+                writers.spawn(async move {
+                    gate.wait().await;let start=Clock::now();let mut times=Vec::new();
+                    for i in 0..60 {
+                        sleep_until(start+Duration::from_millis(i as u64*175)).await;
+                        let ts=baseline_time+i;
+                        site.runtime.last_cycle=ts;
+                        let data=["@public","health-a","health-b"].into_iter().map(|o|(o.to_owned(),Sample{
+                            ts,ok:true,eligible:false,latency:21,status_code:200,detail:"synthetic".into(),conditions:vec![]
+                        })).collect::<Vec<_>>();
+                        let t=Instant::now();db.commit(&site.id,&site.runtime,&data,&[]).await.unwrap();
+                        if i>=5{times.push(t.elapsed().as_secs_f64()*1000.0);}
+                    }
+                    times
+                });
+            }
+            let mut clients=tokio::task::JoinSet::new();
+            for (cookie,foreign) in tokens {
+                let gate=gate.clone();let addr=address.clone();
+                clients.spawn(async move{
+                    let client=reqwest::Client::builder().no_proxy().build().unwrap();
+                    let mut buffer=Vec::new();
+                    let mut stream=if enabled {
+                        let deadline=Clock::now()+Duration::from_secs(5);
+                        let mut response=loop {
+                            let response=timeout_at(deadline,client.get(format!("{addr}/api/overview/updates"))
+                                .header("cookie",&cookie).header("x-originpilot-request","1").send()).await.unwrap().unwrap();
+                            if response.status()!=503{break response.error_for_status().unwrap();}
+                            sleep_until(Clock::now()+Duration::from_millis(50)).await;
+                            assert!(Clock::now()<deadline);
+                        };
+                        timeout(Duration::from_secs(4),hint(&mut response,&mut buffer)).await.unwrap();
+                        Some(response)
+                    }else{None};
+                    let (_,first)=get(&client,&addr,&cookie,foreign).await;
+                    assert_eq!(first,if foreign{0}else{20000});
+                    gate.wait().await;let start=Clock::now();let end=start+Duration::from_millis(11750);
+                    let mut times=Vec::new();let mut previous=first;let mut steps=1;
+                    loop {
+                        if let Some(ref mut response)=stream {
+                            if timeout_at(end,hint(response,&mut buffer)).await.is_err(){break;}
+                            assert!(!foreign,"foreign owner received another account's probe invalidation");
+                        } else {
+                            let next=start+Duration::from_secs(5*steps);
+                            if next>=end {break;}
+                            sleep_until(next).await;steps+=1;
+                        }
+                        let (elapsed,count)=get(&client,&addr,&cookie,foreign).await;
+                        assert!(count>=previous);
+                        previous=count;
+                        if !foreign {times.push(elapsed);}
+                    }
+                    if !foreign {assert!(previous>first && !times.is_empty());}
+                    (times,foreign)
+                });
+            }
+            timeout(Duration::from_secs(12),gate.wait()).await.expect("fixture clients must attach before writes");
+            let mut http=Vec::new();let mut writers_ms=Vec::new();let mut observers=0;
+            while let Some(task)=clients.join_next().await {
+                let (times,foreign)=task.unwrap();if !foreign {observers+=1;http.extend(times);}
+            }
+            while let Some(task)=writers.join_next().await{writers_ms.extend(task.unwrap());}
+            assert_eq!(observers,4);assert_eq!(writers_ms.len(),220);
+            assert!((4..=12).contains(&http.len()));
+            let activity:(i64,i64,i64,i64)=sqlx::query_as(
+                "SELECT COALESCE(SUM(calls) FILTER(WHERE ltrim(lower(query)) LIKE 'insert into op_checks%'),0)::bigint,
+                        COALESCE(SUM(calls) FILTER(WHERE lower(query) LIKE '%count(*) as total%sum(c.ok)%'),0)::bigint,
+                        COALESCE(SUM(shared_blks_hit),0)::bigint, COALESCE(SUM(shared_blks_read),0)::bigint
+                 FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())")
+                .fetch_one(&db.pool).await.unwrap();
+            assert_eq!(activity.0,240);
+            assert!(activity.1>=http.len() as i64+4);
+            println!("ORIGINPILOT_DASHBOARD_HTTP_STATS round={} enabled={enabled} extension={} track={} probe_inserts={} metrics_calls={} shared_hits={} shared_reads={}",
+                round+1,pg_profile.2,pg_profile.1,activity.0,activity.1,activity.2,activity.3);
+            let slow=writers_ms.iter().filter(|&&ms|ms>25.0).count();
+            println!("ORIGINPILOT_DASHBOARD_HTTP_MATCH round={} enabled={enabled} writes_n={} p95_write_ms={:.3} writes_over_25ms={slow} http_n={} p95_http_ms={:.3}",
+                round+1,writers_ms.len(),p95_ms(&mut writers_ms),http.len(),p95_ms(&mut http));
+            a.updates.stop();web.abort();notices.abort();let _=web.await;let _=notices.await;
+        }
+    }
+}

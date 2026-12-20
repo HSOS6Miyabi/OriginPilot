@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "9f2946485855021c0f803afd1af443d81c1a40bde575dca094b1137b2decc38e"
-APP_FIXTURE_HASH = "be4c0ed2059e92f872d935432ef30331201c4fcbce112d361627c4194be66198"
+APP_FIXTURE_HASH = "c4938c9be202042a919ffe945826b80fe123bf6ba60df1aa2f70a86161e368bd"
 WORKFLOW_HASH = "16a41cc9a93b5cb6b75e18387de837cd11fab1a00443ed391a9d82294c257c1e"
 
 def strict_url(value):
@@ -57,6 +57,13 @@ def create(stack, p, name, ts):
         assert psql(url,"SELECT extversion FROM pg_extension WHERE extname='timescaledb'") == "2.29.1"
     return url
 
+def create_profiled(stack, p, name):
+    assert re.fullmatch(r"op_ts_dash_http_[12]_(on|off)",name)
+    url=create(stack,p,name,True)
+    psql(url,"CREATE EXTENSION pg_stat_statements")
+    assert psql(url,"SELECT extversion FROM pg_extension WHERE extname='pg_stat_statements'")=="1.12"
+    return url
+
 def known_server(p, key, version):
     u = urlunsplit(p)
     actual = psql(u, "SELECT current_setting('data_directory')")
@@ -80,9 +87,9 @@ def cargo(selector, env):
                 # Emit only whitelisted progress categories, not DSNs or values.
                 print(line.split(":", 1)[0], flush=True)
         raise RuntimeError(f"exact application gate failed: {selector}")
-    if selector in ("timescaledb_reports_during_probe_retention","dashboard_trigger_matched_write_and_read_latency"):
+    if selector in ("timescaledb_reports_during_probe_retention","dashboard_trigger_matched_write_and_read_latency","dashboard_busy_http_and_probe_match"):
         for line in p.stdout.splitlines():
-            marker=next((m for m in ("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ","ORIGINPILOT_DASHBOARD_WAIT_AB ") if m in line),None)
+            marker=next((m for m in ("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ","ORIGINPILOT_DASHBOARD_WAIT_AB ","ORIGINPILOT_DASHBOARD_HTTP_MATCH ","ORIGINPILOT_DASHBOARD_HTTP_STATS ") if m in line),None)
             if marker:
                 print(marker+line.split(marker,1)[1], flush=True)
 
@@ -136,6 +143,12 @@ def main():
             cargo("dashboard_trigger_matched_write_and_read_latency",{
                 "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
                 **{f"ORIGINPILOT_FIXTURE_DASHBOARD_{n}_{mode}":create(dash,ts,f"op_ts_dashboard_{n}_{mode.lower()}",True)
+                   for n in (1,2) for mode in ("OFF","ON")},
+            })
+        with ExitStack() as busy:
+            cargo("dashboard_busy_http_and_probe_match",{
+                "ORIGINPILOT_TEST_DATA_DIRECTORY":ts_data,
+                **{f"ORIGINPILOT_FIXTURE_DASH_HTTP_{n}_{mode}":create_profiled(busy,ts,f"op_ts_dash_http_{n}_{mode.lower()}",True)
                    for n in (1,2) for mode in ("OFF","ON")},
             })
         suffix = uuid4().hex[:12]
