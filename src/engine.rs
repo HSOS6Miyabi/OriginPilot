@@ -618,9 +618,11 @@ pub async fn run(app:Arc<App>) {
         let mut sites:Vec<_>=sites.into_iter().filter_map(|s|{
             if !s.owner_enabled||(s.owner!="admin"&&!crate::features::enabled("accounts"))||cycles.inflight.values().any(|id|id==&s.id){return None;}
             let mut s=s;
+            let stored_enabled=s.enabled;
             if !crate::features::allows(s.mode,s.origin_mode){s.enabled=false;}
             let last=cycles.launched.get(&s.id).copied().unwrap_or_default();
             let (due,kind)=next_cycle(&s,t,last)?;
+            s.enabled=stored_enabled;
             Some((due,kind,s))
         }).collect();
         sites.sort_by_key(|(due,_,_)|*due);
