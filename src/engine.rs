@@ -632,8 +632,9 @@ pub async fn run(app:Arc<App>) {
             if last.updated_at!=s.updated_at {*last=LaunchTimes{updated_at:s.updated_at,..Default::default()};}
             if kind==CycleKind::Health{last.health=t;}
             last.cloud=t;
-            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),s.id.clone(),s.owner.clone(),kind,Some(s)));
-            cycles.inflight.insert(job.id(),s.id);
+            let id=s.id.clone();
+            let job=cycles.jobs.spawn(cycle(app.clone(),db.clone(),id.clone(),s.owner.clone(),kind,Some(s)));
+            cycles.inflight.insert(job.id(),id);
         }
     }
 }
