@@ -20,12 +20,12 @@ docker run -d --name "$fixture" --network none --label "originpilot.history-stat
 unset pass
 ready() {
   for i in $(seq 1 45); do
-    if docker exec "$fixture" pg_isready -U postgres -d postgres >/dev/null; then return; fi
+    if docker exec "$fixture" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null; then return; fi
     sleep 1
   done
   return 1
 }
-pg() { docker exec -i "$fixture" psql -X -v ON_ERROR_STOP=1 -U postgres "$@"; }
+pg() { docker exec -i -u postgres "$fixture" sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 -U postgres "$@"' fixture "$@"; }
 ready
 test "$(docker inspect --format='{{index .Config.Labels "originpilot.history-stat-fixture"}}' "$fixture")" = "$label"
 default_preload="$(pg -d postgres -Atc 'SHOW shared_preload_libraries')"
