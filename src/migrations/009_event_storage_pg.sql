@@ -1,8 +1,12 @@
 -- PostgreSQL/TimescaleDB only; use the same stopped-writer transaction as v8.
 SET LOCAL lock_timeout = '5s';
+-- op:statement
 SET LOCAL statement_timeout = '10min';
+-- op:statement
 SELECT pg_advisory_xact_lock(418027310214);
+-- op:statement
 LOCK TABLE public.op_schema_version, public.op_events IN ACCESS EXCLUSIVE MODE;
+-- op:statement
 
 DO $migration$
 BEGIN
@@ -14,6 +18,7 @@ BEGIN
   END IF;
 END
 $migration$;
+-- op:statement
 
 CREATE TYPE public.op_event_kind AS ENUM (
   'all_down','cloud_error','cloud_observed',
@@ -23,6 +28,7 @@ CREATE TYPE public.op_event_kind AS ENUM (
   'switch_requested','switch_simulated','switch_timeout',
   'ddns_confirmed','ddns_error','ddns_requested','ddns_timeout'
 );
+-- op:statement
 
 ALTER TABLE public.op_events
   ADD COLUMN kind_code public.op_event_kind,
@@ -31,6 +37,7 @@ ALTER TABLE public.op_events
   ADD CONSTRAINT op_event_kind_store_once CHECK (kind_code IS NULL OR kind=''),
   ADD CONSTRAINT op_event_from_host CHECK (from_ip IS NULL OR masklen(from_ip)=CASE family(from_ip) WHEN 4 THEN 32 ELSE 128 END),
   ADD CONSTRAINT op_event_to_host CHECK (to_ip IS NULL OR masklen(to_ip)=CASE family(to_ip) WHEN 4 THEN 32 ELSE 128 END);
+-- op:statement
 
 -- Event origin fields are not universally IPs. Only verified DDNS event
 -- kinds pass through this parser, and only full IPv4 or IPv6 host literals.
@@ -177,6 +184,7 @@ EXCEPTION WHEN invalid_text_representation THEN
   RETURN NULL;
 END
 $ip$;
+-- op:statement
 
 CREATE FUNCTION public.op_event_structure() RETURNS TRIGGER LANGUAGE plpgsql
 SET search_path=pg_catalog,public AS $store$
@@ -199,20 +207,26 @@ BEGIN
   RETURN NEW;
 END
 $store$;
+-- op:statement
 
 CREATE TRIGGER op_events_encode_insert BEFORE INSERT ON public.op_events
 FOR EACH ROW EXECUTE FUNCTION public.op_event_structure();
+-- op:statement
 
 -- Do not install an UPDATE trigger that would reinterpret already-normalized
 -- values; run this one narrowly for the backfill and remove it.
 CREATE TRIGGER op_events_encode_backfill BEFORE UPDATE ON public.op_events
 FOR EACH ROW EXECUTE FUNCTION public.op_event_structure();
+-- op:statement
 
 CREATE TEMP TABLE op_events_v9_parity ON COMMIT DROP AS
 SELECT id,kind,from_origin,to_origin FROM public.op_events;
+-- op:statement
 
 UPDATE public.op_events SET kind=kind;
+-- op:statement
 DROP TRIGGER op_events_encode_backfill ON public.op_events;
+-- op:statement
 
 DO $parity$
 BEGIN
@@ -228,5 +242,6 @@ BEGIN
   END IF;
 END
 $parity$;
+-- op:statement
 
 UPDATE public.op_schema_version SET version=9 WHERE id=1;

@@ -145,6 +145,17 @@ async fn timescale_check_dimension(tx: &mut sqlx::Transaction<'_, sqlx::Any>) ->
     Ok(())
 }
 
+// Markers separate complete SQL statements, including dollar-quoted functions.
+async fn execute_typed_migration(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    source: &'static str,
+) -> Result<()> {
+    for statement in source.split("\n-- op:statement\n").map(str::trim).filter(|s| !s.is_empty()) {
+        sqlx::query(statement).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
     let mut tx=pool.begin().await?;
     let fresh_timescale = if kind=="postgresql" {
@@ -184,8 +195,8 @@ async fn migrate(pool:&AnyPool,kind:&str)->Result<()> {
         ).execute(&mut *tx).await.context("creating the empty OriginPilot probe hypertable failed")?;
         timescale_check_dimension(&mut tx).await?;
         sqlx::query("UPDATE op_schema_version SET version=7 WHERE id=1").execute(&mut *tx).await?;
-        sqlx::raw_sql(include_str!("migrations/008_probe_storage_pg.sql")).execute(&mut *tx).await?;
-        sqlx::raw_sql(include_str!("migrations/009_event_storage_pg.sql")).execute(&mut *tx).await?;
+        execute_typed_migration(&mut tx, include_str!("migrations/008_probe_storage_pg.sql")).await?;
+        execute_typed_migration(&mut tx, include_str!("migrations/009_event_storage_pg.sql")).await?;
     } else if kind=="postgresql" {
         ensure!(version>=9,"stop all OriginPilot writers and run the typed storage migrations before starting; see ops/postgres/README.md");
     }

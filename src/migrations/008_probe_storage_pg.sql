@@ -1,9 +1,13 @@
 -- PostgreSQL/TimescaleDB only. Execute with -1/ON_ERROR_STOP after stopping all OriginPilot writers.
 -- Existing dependency failures and non-representable numeric values abort the whole transaction.
 SET LOCAL lock_timeout = '5s';
+-- op:statement
 SET LOCAL statement_timeout = '10min';
+-- op:statement
 SELECT pg_advisory_xact_lock(418027310214);
+-- op:statement
 LOCK TABLE public.op_schema_version, public.op_sites, public.op_checks IN ACCESS EXCLUSIVE MODE;
+-- op:statement
 
 DO $migration$
 BEGIN
@@ -26,6 +30,7 @@ BEGIN
   END IF;
 END
 $migration$;
+-- op:statement
 
 CREATE TABLE public.op_probe_series (
   id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -33,11 +38,13 @@ CREATE TABLE public.op_probe_series (
   origin_id TEXT NOT NULL,
   UNIQUE (site_id, origin_id)
 );
+-- op:statement
 
 CREATE TABLE public.op_probe_diagnostic (
   id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   value TEXT COLLATE "C" NOT NULL UNIQUE CHECK (octet_length(value) <= 1024)
 );
+-- op:statement
 
 CREATE TABLE public.op_checks_v8 (
   series_id INTEGER NOT NULL REFERENCES public.op_probe_series(id) ON DELETE CASCADE,
@@ -54,19 +61,24 @@ CREATE TABLE public.op_checks_v8 (
   ),
   PRIMARY KEY (series_id, ts) INCLUDE (ok, latency)
 );
+-- op:statement
 
 SELECT create_hypertable('public.op_checks_v8'::regclass,
   by_range('ts', d.integer_interval), create_default_indexes=>FALSE)
 FROM timescaledb_information.dimensions d
 WHERE d.hypertable_schema='public' AND d.hypertable_name='op_checks' AND d.dimension_number=1;
+-- op:statement
 
 CREATE INDEX op_checks_v8_time ON public.op_checks_v8(ts);
+-- op:statement
 
 INSERT INTO public.op_probe_series(site_id,origin_id)
 SELECT DISTINCT site_id,origin_id FROM public.op_checks ORDER BY site_id,origin_id;
+-- op:statement
 
 INSERT INTO public.op_probe_diagnostic(value)
 SELECT DISTINCT detail COLLATE "C" FROM public.op_checks WHERE octet_length(detail)<=1024 ORDER BY 1;
+-- op:statement
 
 INSERT INTO public.op_checks_v8(series_id,ts,ok,eligible,latency,status_code,diagnostic_id,diagnostic_long)
 SELECT s.id,c.ts,c.ok=1,c.eligible=1,c.latency::INTEGER,c.status_code::SMALLINT,d.id,
@@ -75,6 +87,7 @@ FROM public.op_checks c
 JOIN public.op_probe_series s ON (s.site_id,s.origin_id)=(c.site_id,c.origin_id)
 LEFT JOIN public.op_probe_diagnostic d ON d.value=c.detail COLLATE "C"
 ORDER BY c.ts;
+-- op:statement
 
 DO $parity$
 BEGIN
@@ -95,7 +108,10 @@ BEGIN
   END IF;
 END
 $parity$;
+-- op:statement
 
 DROP TABLE public.op_checks;
+-- op:statement
 ALTER TABLE public.op_checks_v8 RENAME TO op_checks;
+-- op:statement
 UPDATE public.op_schema_version SET version=8 WHERE id=1;
