@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "9a8b7aef2a2912254c945915c84ae2bd397d71f39ba3220451d2ad22c008b442"
-APP_FIXTURE_HASH = "7f957decb5b0545102c3711bf45b270b32412f0be4bc05c078efcdeaceecacc8"
+APP_FIXTURE_HASH = "fffde2ed0a8b9c8d1eab2a0eaef1923885fe5369f2d0798e258c7e4911cd2431"
 WORKFLOW_HASH = "bd443a8705303888bb8cbcfd885b411a4473e375970452944d16960d79029cb9"
 
 def strict_url(value):
@@ -57,11 +57,13 @@ def create(stack, p, name, ts):
         assert psql(url,"SELECT extversion FROM pg_extension WHERE extname='timescaledb'") == "2.29.1"
     return url
 
-def known_server(p, key):
+def known_server(p, key, version):
     u = urlunsplit(p)
     actual = psql(u, "SELECT current_setting('data_directory')")
     assert actual == os.environ[key]
-    assert psql(u, "SHOW server_version_num") == "180006"
+    observed = psql(u, "SHOW server_version_num")
+    print(f"ENGINE_IDENTITY {key} PostgreSQL={observed} required={version}", flush=True)
+    assert observed == version, f"pinned PostgreSQL version mismatch: {observed!r}"
     return actual
 
 def cargo(selector, env):
@@ -103,8 +105,8 @@ def main():
     ts = strict_url(os.environ["OP_TEST_TS_ADMIN_URL"])
     plain = strict_url(os.environ["OP_TEST_PLAIN_ADMIN_URL"])
     assert ts.port != plain.port
-    ts_data = known_server(ts,"OP_TEST_TS_DATA_DIRECTORY")
-    plain_data = known_server(plain,"OP_TEST_PLAIN_DATA_DIRECTORY")
+    ts_data = known_server(ts,"OP_TEST_TS_DATA_DIRECTORY","180004")
+    plain_data = known_server(plain,"OP_TEST_PLAIN_DATA_DIRECTORY","180006")
     # Identical private data paths are common in two separate containers:
     # distinct disposable loopback ports plus both explicit directories pin them.
     assert ts_data and plain_data

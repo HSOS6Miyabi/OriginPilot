@@ -19,7 +19,7 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
         let data: String = sqlx::query_scalar("SELECT current_setting('data_directory')").fetch_one(&guard).await.unwrap();
         assert_eq!(data, expected_data, "refuse to modify another database server");
         let engine: String = sqlx::query_scalar("SELECT current_setting('server_version_num')||'|'||extversion FROM pg_extension WHERE extname='timescaledb'").fetch_one(&guard).await.unwrap();
-        assert_eq!(engine, "180006|2.29.1");
+        assert_eq!(engine, "180004|2.29.1");
         let clean: bool = sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NULL").fetch_one(&guard).await.unwrap();
         assert!(clean, "database must be new");
         guard.close().await;

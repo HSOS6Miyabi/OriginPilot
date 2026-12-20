@@ -12,8 +12,8 @@ is insufficient: this job needs two distinct disposable loopback forwarded
 services visible to the runner/its Rust OCI container. Do not weaken address
 guards or use production. The app smoke SQL fixture insists on loopback.
 
-Provide distinct native PG18.6 services with runtime-verified images:
-1) the exact existing pinned TimescaleDB service (shared-preload Timescale);
+Provide distinct PostgreSQL 18 services with runtime-verified exact minors:
+1) the exact existing pinned TimescaleDB 2.29.1 service (PG18.4; shared-preload Timescale);
 2) separate plain PostgreSQL 18.6 official image with expected independent
    verified digest, no available Timescale extension, not merely a different
    database on the Timescale service. This runner does not provision/stage
