@@ -113,6 +113,10 @@ pub async fn cookie(a:&App,h:&HeaderMap,user:&str,verified_hash:&str,remember:bo
     };
     if current.as_deref()!=Some(verified_hash){return Err(error(StatusCode::UNAUTHORIZED,"请重新登录"))}
     let time=now();
+    // Preserve immediate cleanup for the signed-in principal. The identity row
+    // above serializes this principal; do not acquire unrelated session rows.
+    sqlx::query("DELETE FROM op_auth_sessions WHERE username=$1 AND expires_at<=$2")
+        .bind(user).bind(time).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES ($1,$2,$3)")
         .bind(digest.as_slice()).bind(user).bind(time+ttl).execute(&mut *tx).await?;
     if let Some(old)=session_id(h).and_then(session_digest){

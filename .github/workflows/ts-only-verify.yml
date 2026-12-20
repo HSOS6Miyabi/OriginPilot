@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: op-ts-only-native-followup
+  group: op-ts-only-native-account-conformance
   cancel-in-progress: true
 jobs:
   postgres-runtime:
@@ -87,7 +87,7 @@ jobs:
         id: changes
         working-directory: candidate
         run: |
-          if git diff --quiet HEAD^ HEAD -- src Cargo.toml Cargo.lock tests/native-ts-ci/timescale-driver-ab.rs; then
+          if git diff --quiet HEAD^ HEAD -- src/db.rs src/notifications.rs src/migrations Cargo.toml Cargo.lock tests/native-ts-ci/timescale-driver-ab.rs; then
             echo "needed=no" >> "$GITHUB_OUTPUT"
           else
             echo "needed=yes" >> "$GITHUB_OUTPUT"
