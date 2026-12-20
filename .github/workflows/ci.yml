@@ -51,7 +51,7 @@ jobs:
       - name: Test release profile
         run: |
           cargo test --release --locked
-          cargo test --release --locked slow_console_cannot_hold_request_writer_and_overflow_is_counted -- --nocapture
+          cargo test --release --locked slow_console_ -- --nocapture
       - name: Build release executable
         run: cargo build --release --locked
       - name: Validate frontend and run service integration test

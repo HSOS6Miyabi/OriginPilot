@@ -2,7 +2,7 @@
 use std::{
     io::{self, Write},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc::{self, Receiver, SyncSender},
         Arc,
     },
@@ -14,6 +14,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 const MAX_RECORD: usize = 16 * 1024;
 const CAPACITY: usize = 256;
+const BUFFER_BUDGET: usize = 128 * 1024;
 const TRUNCATED: &[u8] = b" [diagnostic record truncated]\n";
 
 enum Entry { Record(Vec<u8>), Stop }
@@ -23,6 +24,7 @@ struct Counters {
     stopping: AtomicBool,
     dropped: AtomicU64,
     errors: AtomicU64,
+    pending_bytes: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -88,8 +90,14 @@ impl Drop for Record {
             self.bytes.extend_from_slice(TRUNCATED);
         }
         let counters=&self.writer.counters;
-        if counters.stopping.load(std::sync::atomic::Ordering::Acquire)
-            || self.writer.queue.try_send(Entry::Record(std::mem::take(&mut self.bytes))).is_err() {
+        let charge=self.bytes.capacity();
+        let reserved=!counters.stopping.load(std::sync::atomic::Ordering::Acquire)
+            && counters.pending_bytes.fetch_update(Relaxed,Relaxed,|used|
+                used.checked_add(charge).filter(|next|*next<=BUFFER_BUDGET)).is_ok();
+        if !reserved {
+            counters.dropped.fetch_add(1,Relaxed);
+        } else if self.writer.queue.try_send(Entry::Record(std::mem::take(&mut self.bytes))).is_err() {
+            counters.pending_bytes.fetch_sub(charge,Relaxed);
             counters.dropped.fetch_add(1,Relaxed);
         }
     }
@@ -103,7 +111,9 @@ fn sink_loop(mut output:impl Write, receiver:Receiver<Entry>, counters:&Counters
         } else { receiver.recv().ok() };
         let Some(event)=event else {break};
         if let Entry::Record(bytes)=event {
-            if output.write_all(&bytes).and_then(|()|output.flush()).is_err() {
+            let result=output.write_all(&bytes).and_then(|()|output.flush());
+            counters.pending_bytes.fetch_sub(bytes.capacity(),Relaxed);
+            if result.is_err() {
                 counters.errors.fetch_add(1,Relaxed);
                 counters.dropped.fetch_add(1,Relaxed);
                 continue;
@@ -175,6 +185,8 @@ mod tests {
             let _=finished.send(samples);
         });
         let result=end.recv_timeout(Duration::from_secs(2));
+        let active_bytes=writer.counters.pending_bytes.load(Relaxed);
+        assert!(active_bytes>0&&active_bytes<=BUFFER_BUDGET);
         // Unblock even on failure so a regression does not leave a stuck sink.
         release.send(()).unwrap();
         let mut samples=result.expect("request writer waited on blocked sink");
@@ -183,7 +195,60 @@ mod tests {
         let p95=samples[(samples.len()*95+99)/100-1];
         assert_eq!(writer.counters.dropped.load(Relaxed),4092);
         assert_eq!(writer.counters.errors.load(Relaxed),0);
-        println!("ORIGINPILOT_DIAGNOSTIC_SLOW_SINK events={} producer_p95_us={:.3} dropped=4092",samples.len(),p95.as_secs_f64()*1e6);
+        println!("ORIGINPILOT_DIAGNOSTIC_SLOW_SINK events={} producer_p95_us={:.3} dropped=4092 buffered_bytes={active_bytes}",samples.len(),p95.as_secs_f64()*1e6);
         drain.finish().await;
+    }
+
+    async fn round_trip(writer: Writer) -> Vec<Duration> {
+        let subscriber=tracing_subscriber::fmt().with_ansi(false).with_writer(writer).finish();
+        let dispatch=tracing::Dispatch::new(subscriber);
+        let router=axum::Router::new().route("/work",axum::routing::get(move||{
+            let dispatch=dispatch.clone();
+            async move {
+                tracing::dispatcher::with_default(&dispatch,||{
+                    tracing::info!(event="synthetic",scope="loopback",success=true,"diagnostic fixture operation");
+                });
+                "ok"
+            }
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let server=tokio::spawn(async move{axum::serve(listener,router).await.unwrap();});
+        let client=reqwest::Client::new();
+        let url=format!("http://{addr}/work");
+        let mut samples=Vec::new();
+        for i in 0..140 {
+            let mark=Instant::now();
+            let body=client.get(&url).timeout(Duration::from_secs(2)).send().await.unwrap().text().await.unwrap();
+            assert_eq!(body,"ok");
+            if i>=12 {samples.push(mark.elapsed());}
+        }
+        server.abort();
+        let _=server.await;
+        samples.sort_unstable();samples
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn slow_console_keeps_real_loopback_http_responsive_and_stop_bounded() {
+        let (open,normal)=start(io::sink(),32).unwrap();
+        let fast=round_trip(open).await;
+        normal.finish().await;
+        let (enter,entered)=mpsc::channel();
+        let (release,unblock)=mpsc::channel();
+        let (blocked,drain)=start(Slow{enter,release:unblock,blocked:false},32).unwrap();
+        blocked.make_writer().write_all(b"stall stdout\n").unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let slow=round_trip(blocked.clone()).await;
+        let bytes=blocked.counters.pending_bytes.load(Relaxed);
+        let drops=blocked.counters.dropped.load(Relaxed);
+        let mark=Instant::now();
+        drain.finish().await;
+        let shutdown=mark.elapsed();
+        release.send(()).unwrap();
+        assert!(shutdown<Duration::from_secs(2));
+        assert!(bytes<=BUFFER_BUDGET && drops>0);
+        let p95=|sorted:&[Duration]|sorted[(95*sorted.len()+99)/100-1].as_secs_f64()*1000.0;
+        println!("ORIGINPILOT_DIAGNOSTIC_HTTP requests_per_arm={} normal_p95_ms={:.3} stuck_sink_p95_ms={:.3} buffered_bytes={} dropped={} shutdown_ms={:.3}",
+           fast.len(),p95(&fast),p95(&slow),bytes,drops,shutdown.as_secs_f64()*1000.0);
     }
 }
