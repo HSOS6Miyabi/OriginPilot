@@ -403,9 +403,14 @@ impl Db {
         };
         rows.iter().map(event_row).collect()
     }
+    #[cfg(test)]
     pub async fn report(&self, site: &str, hours: i64) -> Result<Report> {
-        let until = now(); let since = until-hours*3600;
-        let bucket_seconds = (hours*3600/120).max(30);
+        let latest=now();
+        self.report_between(site,latest-hours*3600,latest+1).await
+    }
+    pub async fn report_between(&self, site:&str, since:i64, exclusive_until:i64) -> Result<Report> {
+        let until=exclusive_until-1;
+        let bucket_seconds=((exclusive_until-since-1)/120).max(30);
         let rows = sqlx::query("SELECT origin_id, CAST(ts / $1 AS BIGINT)*$1 AS bucket, COUNT(*) AS total, CAST(SUM(ok) AS BIGINT) AS passed, CAST(SUM(eligible) AS BIGINT) AS eligible, CAST(AVG(latency) AS BIGINT) AS avg_ms, MIN(latency) AS min_ms, MAX(latency) AS max_ms FROM op_checks WHERE site_id=$2 AND ts >= $3 AND ts <= $4 GROUP BY origin_id,bucket ORDER BY bucket,origin_id")
             .bind(bucket_seconds).bind(site).bind(since).bind(until).fetch_all(&self.pool).await?;
         let buckets: Result<Vec<_>> = rows.iter().map(|r| Ok(Bucket { origin_id:r.try_get("origin_id")?, ts:r.try_get("bucket")?, total:r.try_get("total")?, passed:r.try_get("passed")?, eligible:r.try_get("eligible")?, avg_ms:r.try_get("avg_ms")?, min_ms:r.try_get("min_ms")?, max_ms:r.try_get("max_ms")? })).collect();

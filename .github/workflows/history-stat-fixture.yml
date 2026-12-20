@@ -1,0 +1,19 @@
+name: OriginPilot isolated history PostgreSQL statistics
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  isolated-history-plans:
+    if: github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'dot/op-history-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Isolate PostgreSQL extension and history profiling
+        shell: bash
+        run: bash tests/history-stat-fixture.sh
