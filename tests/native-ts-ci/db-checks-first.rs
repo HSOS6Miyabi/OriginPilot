@@ -85,7 +85,7 @@ async fn timescaledb_commit_checks_first_disjoint_and_rollback() {
 }
 
 #[cfg(test)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "disposable native TimescaleDB only"]
 async fn dashboard_trigger_matched_write_and_read_latency() {
     fn describe(values:&mut [f64])->(f64,f64) {
@@ -106,7 +106,10 @@ async fn dashboard_trigger_matched_write_and_read_latency() {
             let existing:bool=sqlx::query_scalar("SELECT to_regclass('public.op_checks') IS NOT NULL").fetch_one(&guard).await.unwrap();
             assert!(!existing);
             guard.close().await;
-            let db=Db::connect(&url).await.unwrap();
+            let mut tagged=parsed.clone();
+            tagged.query_pairs_mut().append_pair("application_name","originpilot-dashboard-ab-writer");
+            let db=Db::connect(tagged.as_str()).await.unwrap();
+            let mut monitor=sqlx::PgConnection::connect(&url).await.unwrap();
             let mut listener=sqlx::postgres::PgListener::connect(&url).await.unwrap();
             listener.listen("originpilot_dashboard_update").await.unwrap();
             let notifications=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -139,6 +142,31 @@ async fn dashboard_trigger_matched_write_and_read_latency() {
             sqlx::query("SELECT pg_notify('originpilot_dashboard_update','fixture-marker')").execute(&db.pool).await.unwrap();
             tokio::time::timeout(Duration::from_secs(3),marker.acquire()).await.unwrap().unwrap().forget();
             let before=notifications.load(Relaxed);
+            use sqlx::Connection as _;
+            let (done_tx,mut done_rx)=tokio::sync::watch::channel(false);
+            let observer=tokio::spawn(async move {
+                let mut seen=std::collections::BTreeMap::<String,u64>::new();
+                let mut sampler=tokio::time::interval(Duration::from_millis(7));
+                sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut max_scheduler_ms=0.0f64;
+                let mut ticks=0usize;
+                loop {
+                    tokio::select! {
+                        _=done_rx.changed()=>break,
+                        expected=sampler.tick()=>{
+                            ticks+=1;
+                            max_scheduler_ms=max_scheduler_ms.max(tokio::time::Instant::now().saturating_duration_since(expected).as_secs_f64()*1000.0);
+                            let waits=sqlx::query_as::<_,(String,i64)>(
+                              "SELECT COALESCE(wait_event_type||':'||wait_event,'active-no-wait') AS wait,COUNT(*)::bigint
+                                 FROM pg_stat_activity WHERE datname=current_database() AND state='active'
+                                  AND application_name='originpilot-dashboard-ab-writer' GROUP BY 1")
+                                 .fetch_all(&mut monitor).await.unwrap();
+                            for (event,clients) in waits { *seen.entry(event).or_default()+=clients as u64; }
+                        }
+                    }
+                }
+                (seen,max_scheduler_ms,ticks)
+            });
             let mut set=tokio::task::JoinSet::new();
             let next=std::sync::Arc::new(tokio::sync::Barrier::new(5));
             for mut site in sites.clone() {
@@ -173,6 +201,11 @@ async fn dashboard_trigger_matched_write_and_read_latency() {
             }
             let (mut writes,mut reports)=(Vec::new(),Vec::new());
             while let Some(res)=set.join_next().await {let (w,r)=res.unwrap();writes.extend(w);reports.extend(r);}
+            done_tx.send_replace(true);
+            let (waits,scheduler,samples)=observer.await.unwrap();
+            let slow_25=writes.iter().filter(|&&ms|ms>25.0).count();
+            let slow_50=writes.iter().filter(|&&ms|ms>50.0).count();
+            println!("ORIGINPILOT_DASHBOARD_WAIT_AB round={} enabled={enabled} samples={samples} scheduler_max_ms={scheduler:.3} writes_over_25ms={slow_25} writes_over_50ms={slow_50} active_wait_samples={waits:?}",round+1);
             let delay=Instant::now()+Duration::from_secs(3);
             while enabled && notifications.load(Relaxed)<before+220 && Instant::now()<delay {tokio::time::sleep(Duration::from_millis(5)).await;}
             let delivered=notifications.load(Relaxed)-before;

@@ -10,7 +10,7 @@ import sys
 from uuid import uuid4
 
 DB_HASH = "9f2946485855021c0f803afd1af443d81c1a40bde575dca094b1137b2decc38e"
-APP_FIXTURE_HASH = "7dee7d7a166298d433e648f4b9b7f7a09538dd51b6de016381f2feff1628f117"
+APP_FIXTURE_HASH = "be4c0ed2059e92f872d935432ef30331201c4fcbce112d361627c4194be66198"
 WORKFLOW_HASH = "87f0ae88ff43995a791cf1b005a71a6ee601a09c976e4a8c2af2647be9f4992a"
 
 def strict_url(value):
@@ -82,7 +82,7 @@ def cargo(selector, env):
         raise RuntimeError(f"exact application gate failed: {selector}")
     if selector in ("timescaledb_reports_during_probe_retention","dashboard_trigger_matched_write_and_read_latency"):
         for line in p.stdout.splitlines():
-            marker=next((m for m in ("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ") if m in line),None)
+            marker=next((m for m in ("ORIGINPILOT_APP_CONCURRENT_PASS ","ORIGINPILOT_DASHBOARD_TRIGGER_AB ","ORIGINPILOT_DASHBOARD_WAIT_AB ") if m in line),None)
             if marker:
                 print(marker+line.split(marker,1)[1], flush=True)
 
