@@ -47,10 +47,31 @@ def verify(binary, control, url, root):
             def transactions():
                 return stats.execute("SELECT xact_commit+xact_rollback FROM pg_stat_database WHERE datname=%s",
                                      (label,)).fetchone()[0]
-            begin=transactions()
-            time.sleep(13)
-            delta=transactions()-begin
-            assert delta<=1, f"unexpected idle database transaction churn: {delta}"
+            # Database-wide transactions include Timescale background workers and
+            # are useful context, not an attribution test for this worker.
+            def scans(observer):
+                return dict(observer.execute(
+                    "SELECT relname, COALESCE(seq_scan,0)+COALESCE(idx_scan,0) "
+                    "FROM pg_stat_user_tables WHERE schemaname='public' "
+                    "AND relname IN ('op_notification_settings','op_notification_outbox')"
+                ).fetchall())
+            with psycopg.connect(url,autocommit=True) as observer:
+                observer.execute("SET stats_fetch_consistency=none")
+                snap=scans(observer)
+                assert len(snap)==2
+                begin=transactions()
+                time.sleep(13)
+                delta=transactions()-begin
+                assert scans(observer)==snap, "notification table scanned while queue was idle"
+                # Prove catalog counters can observe the very class of read we reject.
+                observer.execute("SELECT count(*) FROM public.op_notification_outbox").fetchone()
+                observer.execute("SELECT pg_stat_force_next_flush()")
+                for _ in range(20):
+                    control=scans(observer)
+                    if control["op_notification_outbox"]>snap["op_notification_outbox"]: break
+                    time.sleep(.1)
+                else:
+                    raise AssertionError("notification scan instrumentation did not see deliberate read")
             assert listener_count()==1
             # Forced closure is sent only to the uniquely named isolated fixture listener.
             ids=stats.execute("SELECT pid FROM pg_stat_activity WHERE datname=%s AND application_name='originpilot-smtp-listener'",
@@ -66,11 +87,15 @@ def verify(binary, control, url, root):
                 time.sleep(.1)
             else:
                 raise AssertionError("listener did not reconnect exactly once")
-            print(f"ORIGINPILOT_SMTP_IDLE_PASS listener_max=1 observations_seconds=13 idle_xacts={delta} reconnected=1")
+            print(f"ORIGINPILOT_SMTP_IDLE_PASS listener_max=1 observations_seconds=13 idle_notification_scans=0 observed_database_xacts={delta} reconnected=1")
         finally:
             proc.terminate()
             proc.wait(timeout=10)
-        assert listener_count()==0
+        for _ in range(30):
+            if listener_count()==0: break
+            time.sleep(.1)
+        else:
+            raise AssertionError("listener survived completed app process exit")
 
 if __name__=="__main__":
     control=os.environ["OP_TS_TEST_CONTROL_URL"]
