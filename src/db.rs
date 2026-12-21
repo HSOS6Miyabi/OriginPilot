@@ -39,8 +39,44 @@ struct ScheduleState {
     epoch: u64,
     sites: Option<HashMap<String, Schedule>>,
     retry_at: Option<tokio::time::Instant>,
-    retried: bool,
-    blocked: bool,
+    retry_failures: u8,
+}
+
+impl ScheduleState {
+    fn clear_retry(&mut self) {
+        self.retry_at=None;
+        self.retry_failures=0;
+    }
+    fn retry_pending(&self, now:tokio::time::Instant)->bool {
+        self.retry_at.is_some_and(|at|at>now)
+    }
+    fn defer_reload(&mut self, now:tokio::time::Instant) {
+        // Only failed snapshots arm this deadline; a healthy cached snapshot never does.
+        let delay=Duration::from_secs((3u64 << self.retry_failures.min(3)).min(15));
+        self.retry_failures=self.retry_failures.saturating_add(1);
+        self.retry_at=Some(now+delay);
+    }
+}
+
+#[cfg(test)]
+mod schedule_retry_tests {
+    use super::*;
+    #[test]
+    fn snapshot_retry_is_failure_only_and_capped() {
+        let mut state=ScheduleState::default();
+        let mut at=tokio::time::Instant::now();
+        assert!(!state.retry_pending(at));
+        for delay in [3,6,12,15,15] {
+            state.defer_reload(at);
+            assert!(state.retry_pending(at+Duration::from_secs(delay-1)));
+            at+=Duration::from_secs(delay);
+            assert!(!state.retry_pending(at));
+        }
+        state.clear_retry();
+        assert!(!state.retry_pending(at));
+        state.defer_reload(at);
+        assert_eq!(state.retry_at,Some(at+Duration::from_secs(3)));
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -224,7 +260,7 @@ impl Db {
         let mut state=self.schedules.lock().await;
         state.epoch=state.epoch.wrapping_add(1);
         state.sites=None;
-        state.retry_at=None;state.retried=false;state.blocked=false;
+        state.clear_retry();
     }
 
     async fn schedule_listener_state(&self,ready:bool) {
@@ -232,7 +268,7 @@ impl Db {
         state.ready=ready;
         state.epoch=state.epoch.wrapping_add(1);
         state.sites=None;
-        state.retry_at=None;state.retried=false;state.blocked=false;
+        state.clear_retry();
     }
 
     pub async fn listen_schedules(&self) {
@@ -265,7 +301,7 @@ impl Db {
         for _ in 0..3 {
             let epoch={
                 let state=self.schedules.lock().await;
-                if !state.ready||state.blocked||state.retry_at.is_some_and(|t|t>tokio::time::Instant::now()){return Ok(None);}
+                if !state.ready||state.retry_pending(tokio::time::Instant::now()){return Ok(None);}
                 if let Some(s)=state.sites.as_ref(){return Ok(Some(s.values().cloned().collect()));}
                 state.epoch
             };
@@ -300,12 +336,11 @@ impl Db {
             let sites=match result{
                 Ok(sites)=>sites,
                 Err(error)=>{
-                    if state.retried{state.blocked=true;}
-                    else{state.retried=true;state.retry_at=Some(tokio::time::Instant::now()+Duration::from_secs(3));}
+                    state.defer_reload(tokio::time::Instant::now());
                     return Err(error);
                 }
             };
-            state.retry_at=None;state.retried=false;state.blocked=false;
+            state.clear_retry();
             let results=sites.values().cloned().collect();
             state.sites=Some(sites);
             return Ok(Some(results));
