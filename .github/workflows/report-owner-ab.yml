@@ -1,0 +1,18 @@
+name: OriginPilot isolated normal report owner metadata A/B
+on:
+  push:
+    branches: [dot/op-report-owner-20261221-r1]
+permissions:
+  contents: read
+jobs:
+  native-report-ab:
+    if: github.ref == 'refs/heads/dot/op-report-owner-20261221-r1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Isolated native Rust normal-owner history A/B
+        shell: bash
+        run: bash tests/report-owner-ab.sh
