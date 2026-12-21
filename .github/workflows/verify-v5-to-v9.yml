@@ -1,0 +1,59 @@
+name: Independent released OriginPilot v5 to v9 migration
+on:
+  push:
+    branches: [dot/verify-op-v5-to-v9-6b40dac]
+permissions:
+  contents: read
+jobs:
+  released-migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      fixture:
+        image: timescale/timescaledb:2.32.3-pg18@sha256:4deb92527e98e7d694a5726f8a667d9ab40f04f8e38c3dc7f8c778f5cad430e9
+        env:
+          POSTGRES_USER: op_fixture
+          POSTGRES_PASSWORD: synthetic-op-migration-fixture-only
+          POSTGRES_DB: postgres
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U op_fixture -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      OP_NATIVE_FIXTURE_DSN: postgresql://op_fixture:synthetic-op-migration-fixture-only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install native fixture dependency
+        run: python -m pip install 'psycopg[binary]==3.2.9'
+      - name: Fetch exact published Linux executables and verify official archive SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/released-originpilot"
+          mkdir -p "$work"
+          for row in \
+            '28 16385e40c7580744eef82b32af276291e3c667bca636e03019ad5da3f7ad8c76' \
+            '52 87daff17b6edd559f786d1af864902cc9ad1ede70bc93ca29a621d945862affe' \
+            '154 cad3860767601b14681796b63449e6b660acde1553d74115d58faf408533e73a'; do
+            read -r version sha <<<"$row"
+            mkdir -p "$work/$version"
+            curl --fail --silent --show-error --location --max-time 120 \
+              "https://github.com/HSOS6Miyabi/OriginPilot/releases/download/v0.5.2-build.$version/originpilot-linux-amd64.tar.gz" \
+              -o "$work/$version/release.tar.gz"
+            printf '%s  %s\n' "$sha" "$work/$version/release.tar.gz" | sha256sum --check -
+            [[ "$(tar -tzf "$work/$version/release.tar.gz")" == 'originpilot' ]]
+            tar -xzf "$work/$version/release.tar.gz" -C "$work/$version" originpilot
+            [[ -x "$work/$version/originpilot" ]]
+          done
+      - name: Real historical empty and populated migration contract
+        run: |
+          python -B tests/v5_to_v9_released_native.py \
+            "$RUNNER_TEMP/released-originpilot/28/originpilot" \
+            "$RUNNER_TEMP/released-originpilot/52/originpilot" \
+            "$RUNNER_TEMP/released-originpilot/154/originpilot"
