@@ -1,12 +1,17 @@
 /* Read-only synthetic API and real browser DOM acceptance. No network fallback. */
 (() => {
-  const clock=Date.UTC(2025,10,2,6,45)/1000; // the second 01:45 in America/New_York
+  let clock=Date.UTC(2025,10,2,6,45)/1000; // the second 01:45 in America/New_York
   const origin={id:'origin-fixture',name:'合成源站',target:'source.fixture.invalid',members:[],upstream_ports:{},failure_conditions:[{kind:'unavailable'}]};
   const base={domain:'ordinary.fixture.invalid',name:'合成普通监视',website:'合成网站',provider:'edgeone',mode:'monitor',enabled:true,origin_mode:'direct',public_url:'https://ordinary.fixture.invalid/',origins:[origin],failure_count:3,recovery_count:3};
   const ordinary={id:'ordinary',config:base,has_credentials:false,runtime:{status:'monitoring',active:origin.id,health:{},last_cycle:clock,last_switch:0,public:null}};
   const ddns={id:'ddns',config:{...base,domain:'ddns.fixture.invalid',name:'合成动态DNS',provider:'cloudflare_dns',mode:'ddns',origins:[],public_url:'',dns_record_type:'A',ddns:{family:'ipv4',source:'interface',interface:'fixture'}},runtime:{status:'ddns_synced',health:{},last_cycle:clock,last_switch:clock,observed_target:'192.0.2.10'}};
   const features=Object.fromEntries('monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split(' ').map(k=>[k,true]));
-  const state={reports:[],histories:[],unexpected:[]};
+  const state={reports:[],histories:[],unexpected:[],exports:[],deferNextReport:false,releaseDeferredReport:null,failNextReport:false};
+  const originalClick=HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click=function(){
+    if(this.href.startsWith('blob:')&&this.download.startsWith('originpilot-')){state.exports.push(this.download);return;}
+    return originalClick.call(this);
+  };
   const event=(site,ts,id,message)=>({id,site_id:site,ts,kind:'origin_down',message,from_origin:'',to_origin:'',request_id:''});
   const response=obj=>new Response(JSON.stringify(obj),{headers:{'content-type':'application/json'}});
   window.fetch=async(input,options={})=>{
@@ -19,6 +24,8 @@
     if(/^\/api\/sites\/(ordinary|ddns)\/report$/.test(path)){
       const site=path.split('/')[3],from=q.from?+q.from:clock-(+q.hours)*3600,until=q.until?+q.until:clock+1;
       const tag='fixture-report-'+site+'-'+(q.hours||'custom');state.reports.push({site,from,until,q,tag});
+      if(state.deferNextReport){state.deferNextReport=false;await new Promise(resolve=>{state.releaseDeferredReport=resolve});state.releaseDeferredReport=null;}
+      if(state.failNextReport){state.failNextReport=false;return new Response(JSON.stringify({error:'fixture report failure'}),{status:500,headers:{'content-type':'application/json'}});}
       return response({since:from,until:until-1,bucket_seconds:Math.max(1,Math.ceil((until-from)/120)),buckets:[],failures:[],events:[event(site,from,'report',tag)]});
     }
     if(path==='/api/history/events'||path==='/api/sites/ordinary/history/checks'){
@@ -42,21 +49,38 @@
     return h.q;
   };
   const close=()=>click('#modal [data-action=close]');
+  const exportShown=async(expected)=>{
+    const before=state.reports.length,downloads=state.exports.length;
+    const button=document.querySelector('[data-action=export]');assert(button&&!button.disabled,'loaded report export disabled');button.click();
+    await wait(()=>state.exports.length===downloads+1&&state.reports.length===before+1,'CSV export did not complete');
+    const r=state.reports.at(-1);
+    assert(r.site===expected.site&&r.from===expected.from&&r.until===expected.until&&!('hours' in r.q),'CSV did not retain displayed server window '+JSON.stringify(r));
+  };
+  const blockedExport=async()=>{
+    const button=document.querySelector('[data-action=export]'),before=state.reports.length,downloads=state.exports.length;
+    assert(button&&button.disabled,'unloaded report export remained enabled');
+    button.click();await new Promise(r=>setTimeout(r,50));
+    assert(state.reports.length===before&&state.exports.length===downloads,'unloaded report exported');
+  };
   window.runHistoryWindowAcceptance=async()=>{
     await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');
     click('[data-action=view][data-id=ordinary]');await waitReport('ordinary','24');
     select('#range','2160');let r=await waitReport('ordinary','2160');openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary',order:'newest'});close();
     assert(r.until-r.from===90*86400+1,'90 day inclusive final second');
     // The second local 01:45 must not round-trip to the first occurrence.
-    select('#range','1');r=await waitReport('ordinary','1');openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary'});close();
-    select('#range','6');r=await waitReport('ordinary','6');openHistory('history-probes');
+    select('#range','1');r=await waitReport('ordinary','1');clock+=120;await exportShown(r);
+    openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary'});close();
+    state.deferNextReport=true;select('#range','6');await wait(()=>!!state.releaseDeferredReport,'delayed report request missing');
+    await blockedExport();state.releaseDeferredReport();r=await waitReport('ordinary','6');openHistory('history-probes');
     select('#modal [name=origin]','origin-fixture');select('#modal [name=result]','eligible_failure');select('#modal [name=order]','oldest');
     await query(r,'/api/sites/ordinary/history/checks',{origin:'origin-fixture',result:'eligible_failure',order:'oldest'});close();
     click('[data-action=report-dates]');const f=document.querySelector('#modal form');assert(+f.elements.from.dataset.epoch===r.from&&+f.elements.until.dataset.epoch===r.until,'custom picker did not inherit selected report');
     f.elements.from.value='2025-10-31T02:00:00';f.elements.until.value='2025-10-31T05:00:00';
     const custom={from:Math.floor(Date.parse(f.elements.from.value)/1000),until:Math.floor(Date.parse(f.elements.until.value)/1000)};
-    click('#modal form button.primary');r=await waitReport('ordinary','custom');assert(r.from===custom.from&&r.until===custom.until,'custom edits ignored');
+    click('#modal form button.primary');r=await waitReport('ordinary','custom');assert(r.from===custom.from&&r.until===custom.until,'custom edits ignored');await exportShown(r);
     openHistory('history-site-events');select('#modal [name=kind]','origin_down');await query(r,'/api/history/events',{site:'ordinary',kind:'origin_down'});close();
+    state.failNextReport=true;select('#range','24');await wait(()=>document.querySelector('#history')?.textContent.includes('fixture report failure'),'report failure not shown');await blockedExport();
+    select('#range','6');await waitReport('ordinary','6');assert(!document.querySelector('[data-action=export]').disabled,'recovered report export disabled');
     click('[data-action=back]');await wait(()=>document.querySelector('[data-action=history-events]'),'overview return missing');openHistory('history-events');
     const globalFrom=Math.floor(Date.now()/1000)-86400;select('#modal [name=site]','ordinary');select('#modal [name=provider]','edgeone');select('#modal [name=kind]','origin_down');
     const before=state.histories.length;click('#modal form button.primary');await wait(()=>state.histories.length===before+1,'global history missing');const g=state.histories.at(-1).q;
@@ -67,6 +91,6 @@
     const bar=document.querySelector('#modal .filterbar').getBoundingClientRect(),button=document.querySelector('#modal form button.primary').getBoundingClientRect();assert(button.top-bar.bottom<=26,'unnecessary empty history filter gap');
     for(const el of document.querySelectorAll('#modal input,#modal select,#modal button')){const b=el.getBoundingClientRect();if(b.width)assert(b.left>=-1&&b.right<=innerWidth+1,'history control overflow')}
     assert(state.unexpected.length===0,'unexpected network/write');
-    return {checks:7,reports:state.reports.length,historyQueries:state.histories.length,unexpected:state.unexpected.length};
+    return {checks:11,reports:state.reports.length,historyQueries:state.histories.length,exports:state.exports.length,unexpected:state.unexpected.length};
   };
 })();

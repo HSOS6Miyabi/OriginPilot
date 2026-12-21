@@ -33,7 +33,7 @@ def main():
                         page.add_script_tag(content=(ROOT/'tests/history_window_fixture.js').read_text(encoding='utf-8'))
                         page.add_script_tag(content=(ROOT/'web/app.js').read_text(encoding='utf-8'))
                         result = page.evaluate('()=>window.runHistoryWindowAcceptance()')
-                        assert result == {'checks': 7, 'reports': 6, 'historyQueries': 6, 'unexpected': 0}, result
+                        assert result == {'checks': 11, 'reports': 10, 'historyQueries': 6, 'exports': 2, 'unexpected': 0}, result
                         assert not external and not errors, (external, errors)
                         assert page.locator('html').get_attribute('data-theme') == theme
                         if screenshots:
@@ -42,7 +42,7 @@ def main():
                         context.close()
         finally:
             browser.close()
-    print('History windows: exact preset/custom/DST seconds, compound filters, global independence, DDNS accessible range, six Chromium layouts passed', flush=True)
+    print('History windows: exact preset/custom/DST seconds, compound filters, exact CSV/failed-load guards, global independence, DDNS accessible range, six Chromium layouts passed', flush=True)
 
 
 if __name__ == '__main__':

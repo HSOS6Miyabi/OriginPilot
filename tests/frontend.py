@@ -76,13 +76,20 @@ def main():
             res={'window':{'from':start,'until':end},'rows':rows,'total':len(rows),'next':None}
         elif '/report?' in path:
             report_requests.append(path)
-            now=int(time.time());hours=int(path.split('hours=')[-1]);interval=hours*30;start=(now-hours*3600)//interval*interval;buckets=[]
+            params=parse_qs(urlsplit(path).query)
+            if set(params)=={'hours'}:
+                now=int(time.time());hours=int(params['hours'][0]);since=now-hours*3600
+            elif set(params)=={'from','until'}:
+                since=int(params['from'][0]);now=int(params['until'][0])-1
+                assert 0<=since<=now and now-since<=90*86400,params
+            else:raise AssertionError('report window must be relative hours or exact from/until')
+            interval=max(30,(now-since)//120);start=since//interval*interval;buckets=[]
             site=next(s for s in sites if s['id']==path.split('/')[2]);
             if site['id'] in ('paused-ui-old','paused-ui-empty'):
                 origin=site['config']['origins'][0]['id'];ts=(now-600)//interval*interval
                 data=[] if site['id']=='paused-ui-empty' or ts<start else [{'origin_id':origin,'ts':ts,'total':2,'passed':1,'eligible':1,'avg_ms':30,'min_ms':10,'max_ms':50}]
                 failures=[] if not data else [{'origin_id':origin,'ts':ts,'latency':50,'status_code':503,'detail':'HTTP 503'}]
-                return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':now-hours*3600,'until':now,'bucket_seconds':interval,'buckets':data,'events':[],'failures':failures}))
+                return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':since,'until':now,'bucket_seconds':interval,'buckets':data,'events':[],'failures':failures}))
             for j,o in enumerate([{'id':'@public'},*site['config']['origins']]):
                 for k in range(120):
                     ts=start+k*interval;n=30;bad=0;supp=0
@@ -91,7 +98,7 @@ def main():
                     if j==0 and 87<=k<=93:bad=19
                     ms=round(43+j*13+7*math.sin(k/7+j)+(65 if bad else 0)+(25 if supp else 0))
                     buckets.append({'origin_id':o['id'],'ts':ts,'total':n,'passed':n-bad-supp,'eligible':bad,'avg_ms':ms,'min_ms':max(1,ms-10),'max_ms':ms+22})
-            res={'since':now-hours*3600,'until':now,'bucket_seconds':interval,'buckets':buckets,'events':[]}
+            res={'since':since,'until':now,'bucket_seconds':interval,'buckets':buckets,'events':[]}
         elif method=='DELETE':sites.clear();res={'ok':True}
         else:res={'ok':True}
         route.fulfill(status=200,content_type='application/json',body=json.dumps(res))
@@ -323,8 +330,11 @@ def main():
         page.evaluate("document.querySelector('#heat-label-fixture').remove()")
         page.set_viewport_size({'width':1440,'height':1000})
         page.get_by_role('button',name='立即检查源站').click();expect(page.get_by_role('heading',name='独立源站检查结果')).to_be_visible();assert page.locator('#modal .origin-editor').count()==3;capture_modal(page,'independent-check.png');page.locator('#modal').get_by_role('button',name='关闭').click()
+        shown=page.evaluate('()=>shownReportWindow.window')
+        before_export=len(report_requests)
         with page.expect_download() as download:
             page.get_by_role('button',name='导出 CSV').click()
+        assert {k:[v] for k,v in shown.items()} in [parse_qs(urlsplit(req).query) for req in report_requests[before_export:]]
         csv=download.value.path().read_text(encoding='utf-8-sig');assert '切换条件未满足' in csv and '公网网站' in csv
         if os.getenv('SCREENSHOT_PATH'):
             page.evaluate("document.querySelector('#toast').classList.remove('visible')");page.screenshot(path=os.environ['SCREENSHOT_PATH'],full_page=True)
