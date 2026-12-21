@@ -86,6 +86,17 @@ async fn alidns_rpc(
             json!({"TotalCount":total,"PageSize":size,"PageNumber":returned_page,
                 "DomainRecords":{"Record":rows},"RequestId":request_id})
         },
+        ADD if field("Type")=="CNAME"=>{
+            assert_eq!(field("DomainName"),ZONE);
+            assert_eq!(field("RR"),"www");
+            assert_eq!(field("Value"),"primary.fixture.example");
+            assert_eq!(field("Line"),"default");
+            assert_eq!(field("TTL"),"600");
+            assert!(!params.contains_key("RecordId"));
+            assert!(state.resources.iter().all(|r|r["RR"]!="www"));
+            state.resources.push(row("www","CNAME","primary.fixture.example",CREATED,600));
+            json!({"RecordId":CREATED,"RequestId":request_id})
+        },
         ADD=>{
             assert_eq!(field("DomainName"),ZONE);
             assert_eq!(field("RR"),"@","apex is an explicit @ RPC field");
@@ -96,6 +107,17 @@ async fn alidns_rpc(
             assert!(!params.contains_key("RecordId"));
             assert!(!state.resources.iter().any(|r|r["RR"]=="@"&&r["Type"]=="AAAA"));
             state.resources.push(row("@","AAAA",IPV6_NEW,CREATED,600));
+            json!({"RecordId":CREATED,"RequestId":request_id})
+        },
+        UPDATE if field("Type")=="CNAME"=>{
+            assert_eq!(field("RecordId"),CREATED);
+            assert_eq!(field("RR"),"www");
+            assert_eq!(field("Value"),"backup.fixture.example");
+            assert_eq!(field("TTL"),"600");
+            assert_eq!(field("Line"),"default");
+            let record=state.resources.iter_mut().find(|r|r["RecordId"]==CREATED).unwrap();
+            assert_eq!(record["Value"],"primary.fixture.example");
+            record["Value"]=json!("backup.fixture.example");
             json!({"RecordId":CREATED,"RequestId":request_id})
         },
         UPDATE=>{
@@ -230,4 +252,32 @@ async fn alidns_special_line_lock_disabled_and_cname_conflict_do_not_create() {
         reject_create(Mode::Permit,vec![unsafe_row]).await;
     }
     reject_create(Mode::Permit,vec![row("@","CNAME","alias.example.net",EXISTING,600)]).await;
+}
+
+#[tokio::test]
+async fn alidns_cname_provision_reread_and_replace_preserves_type_and_identity() {
+    let (state,base,task)=start(Mode::Permit,vec![]).await;
+    with_test_provider_endpoint(base,async {
+        let client=client(); let creds=credentials();
+        let mut cfg=config("www.example.com","CNAME");
+        let old="primary.fixture.example"; let new="backup.fixture.example";
+        cfg.origins[0].target=old.into(); cfg.origins[1].target=new.into();
+        assert!(matches!(lookup_dns(&client,&cfg,&creds).await.unwrap(),DnsLookup::Absent));
+        let created=create_dns(&client,&cfg,&creds,old).await.unwrap();
+        assert_eq!(created.record_id,CREATED);
+        cfg.record_id=created.record_id;
+        let DnsLookup::Found{record_id,observed}=lookup_dns(&client,&cfg,&creds).await.unwrap() else{panic!("CNAME not visible")};
+        assert_eq!(record_id,CREATED);
+        assert_eq!((observed.target.as_str(),observed.record_type.as_str()),(old,"CNAME"));
+        write(&client,&cfg,&creds,new,&observed).await.unwrap();
+        for _ in 0..2 {
+            let DnsLookup::Found{record_id,observed}=lookup_dns(&client,&cfg,&creds).await.unwrap() else{panic!("CNAME lost")};
+            assert_eq!(record_id,CREATED);
+            assert_eq!((observed.target.as_str(),observed.record_type.as_str()),(new,"CNAME"));
+        }
+    }).await;
+    let guard=state.lock().await;
+    assert_eq!(guard.actions,&[LIST,LIST,ADD,LIST,UPDATE,LIST,LIST]);
+    assert_eq!(guard.resources,vec![row("www","CNAME","backup.fixture.example",CREATED,600)]);
+    task.abort();
 }

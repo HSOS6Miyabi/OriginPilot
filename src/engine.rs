@@ -102,7 +102,7 @@ impl Prober {
     }
     async fn check_public<'a>(&self,cfg:&'a Config)->Option<(ProbeTarget<'a>,Sample)>{
             if cfg.public_url.is_empty()||!crate::features::enabled("public_monitor"){return None;}
-            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),upstream_ports:Default::default(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
+            let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),upstream_ports:Default::default(),cloudfront_ip_address_type:None,members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
             let sample=self.check(&public,cfg.timeout).await;
             Some((ProbeTarget{id:"@public",name:"公网网站"},sample))
     }

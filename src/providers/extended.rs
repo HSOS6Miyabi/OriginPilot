@@ -1,6 +1,6 @@
 //! Adapters for additional CDN services. Only the selected ordinary origin is modified.
 use super::*;
-use crate::model::{url_host, valid_target};
+use crate::model::{url_host, valid_target, CloudfrontIpAddressType};
 use reqwest::Response;
 use roxmltree::{Document, Node};
 use std::{net::IpAddr, ops::Range};
@@ -464,6 +464,77 @@ pub(super) fn cloudfront_observed_ports(old:&Observed,ports:&crate::model::Upstr
     let https=if ports.https_port.is_some(){values.next()}else{None};
     Ok((http,https))
 }
+fn cloudfront_custom<'a,'i>(doc:&'a Document<'i>)->Result<Node<'a,'i>>{
+    let origin=xml_child(doc.root_element(),"Origins").and_then(|n|xml_child(n,"Items"))
+        .and_then(|n|xml_child(n,"Origin")).ok_or_else(||anyhow!("CloudFront 缺少源站"))?;
+    let mut customs=origin.children().filter(|n|n.has_tag_name("CustomOriginConfig"));
+    let custom=customs.next().ok_or_else(||anyhow!("CloudFront 缺少自定义源站设置"))?;
+    ensure!(customs.next().is_none(),"CloudFront 自定义源站 XML 重复");
+    Ok(custom)
+}
+fn cloudfront_ip_field(xml:&str)->Result<(CloudfrontIpAddressType,Option<Range<usize>>)>{
+    let doc=Document::parse(xml).map_err(|_|anyhow!("CloudFront 返回无效的 XML 配置"))?;
+    let custom=cloudfront_custom(&doc)?;
+    // Both ports are required by the ordinary custom-origin API. Do not
+    // interpret a partial or malformed response as a confirmed default.
+    for name in ["HTTPPort","HTTPSPort"] {
+        let mut ports=custom.children().filter(|n|n.has_tag_name(name));
+        let port=ports.next().ok_or_else(||anyhow!("CloudFront 缺少 {name}"))?;
+        let text=port.first_child().filter(|n|n.is_text()&&n.next_sibling().is_none())
+            .and_then(|n|n.text()).unwrap_or("");
+        ensure!(ports.next().is_none()&&port.tag_name().namespace()==custom.tag_name().namespace()
+            &&text.parse::<u16>().is_ok_and(|n|n>0),"CloudFront {name} XML 格式无效");
+    }
+    let mut fields=custom.children().filter(|n|n.has_tag_name("IpAddressType"));
+    let Some(field)=fields.next() else{
+        // AWS explicitly documents IPv4-only as the default for custom origins.
+        return Ok((CloudfrontIpAddressType::Ipv4,None));
+    };
+    ensure!(fields.next().is_none()&&field.tag_name().namespace()==custom.tag_name().namespace(),"CloudFront 回源 IP 协议 XML 格式无效");
+    let node=field.first_child().filter(|n|n.is_text()&&n.next_sibling().is_none())
+        .ok_or_else(||anyhow!("CloudFront 回源 IP 协议 XML 格式无效"))?;
+    let raw=node.text().unwrap_or("");
+    let range=node.range();
+    ensure!(xml.get(range.clone())==Some(raw),"CloudFront 回源 IP 协议 XML 格式无效");
+    let current=match raw{
+        "ipv4"=>CloudfrontIpAddressType::Ipv4,
+        "ipv6"=>CloudfrontIpAddressType::Ipv6,
+        "dualstack"=>CloudfrontIpAddressType::Dualstack,
+        _=>bail!("CloudFront 回源 IP 协议未知"),
+    };
+    Ok((current,Some(range)))
+}
+
+fn cloudfront_ip_edit(xml:&str,expected:CloudfrontIpAddressType)->Result<Option<(Range<usize>,String)>>{
+    let (current,range)=cloudfront_ip_field(xml)?;
+    if current==expected{return Ok(None)}
+    if let Some(range)=range{return Ok(Some((range,expected.as_str().into())))}
+    // UpdateDistribution documents IpAddressType immediately after HTTPSPort.
+    // Insert only in an unambiguous ordinary XML configuration; preserve all
+    // unrelated bytes and refuse unknown or namespaced-prefix insertions.
+    let doc=Document::parse(xml).map_err(|_|anyhow!("CloudFront 返回无效的 XML 配置"))?;
+    let custom=cloudfront_custom(&doc)?;
+    let mut ports=custom.children().filter(|n|n.has_tag_name("HTTPSPort"));
+    let anchor=ports.next().ok_or_else(||anyhow!("CloudFront 缺少 HTTPSPort，无法安全添加回源 IP 协议"))?;
+    ensure!(ports.next().is_none()&&anchor.tag_name().namespace()==custom.tag_name().namespace()
+        && anchor.text().and_then(|v|v.parse::<u16>().ok()).is_some_and(|v|v>0),"CloudFront HTTPSPort XML 格式无效");
+    let raw=xml.get(anchor.range()).ok_or_else(||anyhow!("CloudFront HTTPSPort XML 格式无效"))?;
+    let text=anchor.text().unwrap_or("");
+    ensure!(raw==format!("<HTTPSPort>{text}</HTTPSPort>"),"CloudFront HTTPSPort XML 格式无效");
+    let offset=anchor.range().end;
+    Ok(Some((offset..offset,format!("<IpAddressType>{}</IpAddressType>",expected.as_str()))))
+}
+
+pub(super) fn check_cloudfront_origin_ip_type(config:&Config,old:&Observed)->Result<()>{
+    let Some(expected)=config.by_target(&old.target).and_then(|o|o.cloudfront_ip_address_type) else{return Ok(())};
+    let xml=old.metadata["xml"].as_str().ok_or_else(||anyhow!("CloudFront 缺少原始配置"))?;
+    let (actual,_)=xml_origin(config,xml)?;
+    ensure!(actual==old.target,"CloudFront 原始源站与读取结果不符");
+    let (current,_)=cloudfront_ip_field(xml)?;
+    ensure!(current==expected,"CloudFront 回源 IP 协议为 {}，与已配置的 {} 不一致",current.as_str(),expected.as_str());
+    Ok(())
+}
+
 fn cloudfront_payload(config:&Config,target:&str,old:&Observed)->Result<String>{
     ensure!(valid_target(target)&&target.parse::<IpAddr>().is_err(),"CloudFront 自定义源站必须使用域名");
     let xml=old.metadata.get("xml").and_then(Value::as_str).ok_or_else(||anyhow!("CloudFront 缺少原始配置"))?;
@@ -473,6 +544,12 @@ fn cloudfront_payload(config:&Config,target:&str,old:&Observed)->Result<String>{
     if let Some(o)=config.by_target(target){
         if !o.upstream_ports.is_empty(){
             for (range,_,port) in cloudfront_port_fields(xml,&o.upstream_ports)?{edits.push((range,port.to_string()));}
+        }
+        if let Some(expected)=o.cloudfront_ip_address_type {
+            if let Some(edit)=cloudfront_ip_edit(xml,expected)? {
+                ensure!(actual!=target,"CloudFront 回源 IP 协议仅在切换不同源站时应用");
+                edits.push(edit);
+            }
         }
     }
     edits.sort_by_key(|(range,_)|std::cmp::Reverse(range.start));
@@ -786,6 +863,129 @@ mod tests{
         let right=Observed{target:"backup.example.net".into(),metadata:json!({"xml":changed}),..o};
         assert!(super::super::check_observed_ports(&c,&right).is_ok());
     }
+
+    fn cloudfront_family_config()->Config{
+        let mut c=crate::tests::config();
+        c.provider=Provider::Cloudfront;c.zone_id="E123ABC".into();
+        for (o,(target,ip_type)) in c.origins.iter_mut().zip([
+            ("origin-v4.example.net",CloudfrontIpAddressType::Ipv4),
+            ("origin-v6.example.net",CloudfrontIpAddressType::Ipv6),
+            ("origin-dual.example.net",CloudfrontIpAddressType::Dualstack),
+        ]){
+            o.target=target.into();o.cloudfront_ip_address_type=Some(ip_type);
+        }
+        c
+    }
+    fn cloudfront_family_xml(ingress:bool)->String{
+        CF_XML.replace("<DomainName>origin.example.net</DomainName>","<DomainName>origin-v4.example.net</DomainName>")
+            .replace("</CustomOriginConfig>","<OriginProtocolPolicy>match-viewer</OriginProtocolPolicy></CustomOriginConfig>")
+            .replace("</DistributionConfig>",&format!("<IsIPV6Enabled>{ingress}</IsIPV6Enabled></DistributionConfig>"))
+    }
+    #[test]
+    fn cloudfront_family_explicit_only_and_conservative_xml_readback(){
+        let mut c=cloudfront_family_config();
+        let xml=cloudfront_family_xml(true);
+        let old=Observed{target:"origin-v4.example.net".into(),record_type:"custom".into(),request_id:String::new(),metadata:json!({"xml":xml,"etag":"E1"})};
+        assert!(check_cloudfront_origin_ip_type(&c,&old).is_ok()); // documented omitted default
+        let v6=cloudfront_payload(&c,"origin-v6.example.net",&old).unwrap();
+        let expected=xml.replace("<DomainName>origin-v4.example.net</DomainName>","<DomainName>origin-v6.example.net</DomainName>")
+            .replace("</HTTPSPort>","</HTTPSPort><IpAddressType>ipv6</IpAddressType>");
+        assert_eq!(v6,expected);
+        let confirmed=Observed{target:"origin-v6.example.net".into(),metadata:json!({"xml":v6,"etag":"E2"}),..old.clone()};
+        assert!(check_cloudfront_origin_ip_type(&c,&confirmed).is_ok());
+        let mismatched=Observed{metadata:json!({"xml":expected.replace("ipv6</IpAddressType>","ipv4</IpAddressType>"),"etag":"E2"}),..confirmed.clone()};
+        assert!(check_cloudfront_origin_ip_type(&c,&mismatched).is_err());
+        let malformed=Observed{metadata:json!({"xml":xml.replace("</HTTPSPort>","</HTTPSPort><IpAddressType>unknown</IpAddressType>"),"etag":"E1"}),..old.clone()};
+        assert!(check_cloudfront_origin_ip_type(&c,&malformed).is_err());
+        assert!(cloudfront_payload(&c,"origin-v6.example.net",&malformed).is_err());
+        let duplicate=Observed{metadata:json!({"xml":xml.replace("</HTTPSPort>","</HTTPSPort><IpAddressType>ipv4</IpAddressType><IpAddressType>ipv6</IpAddressType>"),"etag":"E1"}),..old.clone()};
+        assert!(cloudfront_payload(&c,"origin-v6.example.net",&duplicate).is_err());
+        let missing_anchor=Observed{metadata:json!({"xml":xml.replace("<HTTPSPort>443</HTTPSPort>",""),"etag":"E1"}),..old.clone()};
+        assert!(cloudfront_payload(&c,"origin-v6.example.net",&missing_anchor).is_err());
+        c.origins[1].cloudfront_ip_address_type=None;
+        let retained=cloudfront_payload(&c,"origin-v6.example.net",&old).unwrap();
+        assert_eq!(retained,xml.replace("<DomainName>origin-v4.example.net</DomainName>","<DomainName>origin-v6.example.net</DomainName>"));
+        let old_with_explicit=Observed{metadata:json!({"xml":xml.replace("</HTTPSPort>","</HTTPSPort><IpAddressType>dualstack</IpAddressType>"),"etag":"E1"}),..old.clone()};
+        let preserved=cloudfront_payload(&c,"origin-v6.example.net",&old_with_explicit).unwrap();
+        assert_eq!(preserved,old_with_explicit.metadata["xml"].as_str().unwrap().replace("<DomainName>origin-v4.example.net</DomainName>","<DomainName>origin-v6.example.net</DomainName>"));
+    }
+
+    #[tokio::test]
+    async fn cloudfront_family_loopback_bidirectional_etag_and_readback(){
+        use axum::{extract::State,http::{HeaderMap,HeaderValue,StatusCode},response::{IntoResponse,Response as AxumResponse},routing::get,Router};
+        use std::sync::{Arc,Mutex};
+        struct Wire {xml:String,etag:String,puts:usize,put_error:Option<StatusCode>,get_error:Option<StatusCode>}
+        type Shared=Arc<Mutex<Wire>>;
+        fn reply(status:StatusCode,etag:&str,body:String)->AxumResponse{
+            let mut r=(status,body).into_response();
+            r.headers_mut().insert("etag",HeaderValue::from_str(etag).unwrap());
+            r.headers_mut().insert("x-amzn-requestid",HeaderValue::from_static("fixture-request"));
+            r
+        }
+        async fn get_config(State(shared):State<Shared>)->AxumResponse{
+            let s=shared.lock().unwrap();
+            if let Some(status)=s.get_error {return reply(status,&s.etag,String::new());}
+            reply(StatusCode::OK,&s.etag,s.xml.clone())
+        }
+        async fn set_config(State(shared):State<Shared>,headers:HeaderMap,body:String)->AxumResponse{
+            let mut s=shared.lock().unwrap();s.puts+=1;
+            if headers.get("if-match").and_then(|v|v.to_str().ok())!=Some(s.etag.as_str()){
+                return reply(StatusCode::PRECONDITION_FAILED,&s.etag,String::new());
+            }
+            if let Some(status)=s.put_error{return reply(status,&s.etag,String::new());}
+            s.xml=body;s.etag=format!("E{}",s.puts+1);
+            reply(StatusCode::OK,&s.etag,String::new())
+        }
+        for ingress in [true,false] {
+            let c=cloudfront_family_config();
+            let initial=cloudfront_family_xml(ingress);
+            let state=Arc::new(Mutex::new(Wire{xml:initial.clone(),etag:"E1".into(),puts:0,put_error:None,get_error:None}));
+            let router=Router::new().route("/2020-05-31/distribution/E123ABC/config",get(get_config).put(set_config)).with_state(state.clone());
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base=format!("http://{}",listener.local_addr().unwrap());
+            let server=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+            let client=crate::engine::client_builder().timeout(std::time::Duration::from_secs(3)).build().unwrap();
+            let creds=Credentials{access_id:"ONLY_LOOPBACK_FIXTURE".into(),secret_key:"not-a-real-secret".into()};
+            super::super::with_test_provider_endpoint(base,async{
+                let mut old=super::super::read(&client,&c,&creds).await.unwrap();
+                assert_eq!(old.target,"origin-v4.example.net");
+                let mut expected=initial.clone();
+                for (from,to,ip) in [("origin-v4.example.net","origin-v6.example.net","ipv6"),
+                    ("origin-v6.example.net","origin-dual.example.net","dualstack"),("origin-dual.example.net","origin-v4.example.net","ipv4")] {
+                    let request=super::super::write(&client,&c,&creds,to,&old).await.unwrap();
+                    assert_eq!(request,"fixture-request");
+                    expected=expected.replace(&format!("<DomainName>{from}</DomainName>"),&format!("<DomainName>{to}</DomainName>"));
+                    if expected.contains("<IpAddressType>ipv6</IpAddressType>"){
+                        expected=expected.replace("<IpAddressType>ipv6</IpAddressType>",&format!("<IpAddressType>{ip}</IpAddressType>"));
+                    }else if expected.contains("<IpAddressType>dualstack</IpAddressType>"){
+                        expected=expected.replace("<IpAddressType>dualstack</IpAddressType>",&format!("<IpAddressType>{ip}</IpAddressType>"));
+                    }else{expected=expected.replace("</HTTPSPort>",&format!("</HTTPSPort><IpAddressType>{ip}</IpAddressType>"));}
+                    assert_eq!(state.lock().unwrap().xml,expected);
+                    old=super::super::read(&client,&c,&creds).await.unwrap();
+                    assert_eq!(old.target,to);
+                }
+                assert_eq!(state.lock().unwrap().puts,3);
+                // Ordinary redirect, stale ETag, throttling and provider error
+                // cannot masquerade as successful writes or change the mock state.
+                for status in [StatusCode::MOVED_PERMANENTLY,StatusCode::PRECONDITION_FAILED,StatusCode::TOO_MANY_REQUESTS,StatusCode::INTERNAL_SERVER_ERROR]{
+                    state.lock().unwrap().put_error=Some(status);
+                    assert!(super::super::write(&client,&c,&creds,"origin-v6.example.net",&old).await.is_err());
+                    assert_eq!(state.lock().unwrap().xml,expected);
+                }
+                state.lock().unwrap().put_error=None;
+                for status in [StatusCode::MOVED_PERMANENTLY,StatusCode::BAD_REQUEST,StatusCode::TOO_MANY_REQUESTS,StatusCode::INTERNAL_SERVER_ERROR]{
+                    state.lock().unwrap().get_error=Some(status);
+                    assert!(super::super::read(&client,&c,&creds).await.is_err());
+                }
+                state.lock().unwrap().get_error=None;
+                state.lock().unwrap().xml=expected.replace("<DomainName>origin-v4.example.net</DomainName>","<DomainName>origin-v6.example.net</DomainName>");
+                assert!(super::super::read(&client,&c,&creds).await.is_err(),"wrong backhaul family must not confirm");
+                assert_eq!(state.lock().unwrap().puts,7);
+            }).await;
+            server.abort();
+        }
+    }
+
     #[test]
     fn cloudfront_reads_rest_request_ids() {
         let mut headers=reqwest::header::HeaderMap::new();

@@ -256,12 +256,19 @@ function portFields(c,o){
     const p=o.upstream_ports||{};
     const field=(label,key)=>input(label+'（可选）','upstream_'+key,p[key]??'','number','min="1" max="65535" step="1" placeholder="沿用云端设置" data-upstream-port="'+key+'"');
     if(['tencent_cdn','alibaba_cdn','bunny'].includes(c.provider))return field('回源端口','port');
-    if(['edgeone','huawei_cdn','cloudfront'].includes(c.provider))return field('HTTP 回源端口','http_port')+field('HTTPS 回源端口','https_port');
+    if(['edgeone','huawei_cdn','cloudfront'].includes(c.provider)){
+        const ports=field('HTTP 回源端口','http_port')+field('HTTPS 回源端口','https_port');
+        if(c.provider!=='cloudfront')return ports;
+        return ports+select('回源 IP 协议（可选）','cloudfront_ip_address_type',{'':'沿用云端设置','ipv4':'IPv4','ipv6':'IPv6','dualstack':'双栈（IPv4 + IPv6）'},o.cloudfront_ip_address_type||'')+
+            '<p class="hint wide">仅在切换到此源站时应用，不修改访客 IPv6 入口或独立健康检查。默认沿用云端设置。</p>';
+    }
     return '';
 }
 function portSummary(o){
     const p=o?.upstream_ports||{};
-    return [p.port?'端口 '+p.port:'',p.http_port?'HTTP '+p.http_port:'',p.https_port?'HTTPS '+p.https_port:''].filter(Boolean).join(' · ');
+    const families={ipv4:'IPv4',ipv6:'IPv6',dualstack:'双栈'},type=o?.cloudfront_ip_address_type;
+    const family=Object.hasOwn(families,type)?families[type]:'';
+    return [p.port?'端口 '+p.port:'',p.http_port?'HTTP '+p.http_port:'',p.https_port?'HTTPS '+p.https_port:'',family?'回源 '+family:''].filter(Boolean).join(' · ');
 }
 function originAddress(c,o){
     const label=dnsProvider(c)?({'A':'IPv4 地址','AAAA':'IPv6 地址','CNAME':'目标域名'}[dnsType(c)]):'实际回源地址（IP 或域名）';
@@ -294,7 +301,7 @@ function refreshDnsRecordIdField(form,c){
     form.querySelector('#dns-record-id-note').textContent=dnsRecordIdNote(c,overwriting);
 }
 function overwriteField(c){return overwriteSupported(c)?'<label class="checkline"><input name="allow_overwrite" type="checkbox" '+(c.allow_overwrite?'checked':'')+'> 允许覆写指定同名记录（保留其他记录）</label>':'';}
-function clearPorts(c){for(const o of c.origins){o.upstream_ports={};for(const m of o.members||[])m.upstream_ports={};}}
+function clearPorts(c){for(const o of c.origins){o.upstream_ports={};delete o.cloudfront_ip_address_type;for(const m of o.members||[]){m.upstream_ports={};delete m.cloudfront_ip_address_type;}}}
 const originModeOptions=c=>{const o=c.provider==='edgeone'?originModes:{direct:dnsProvider(c)?'直接修改 DNS 记录':originModes.direct,local_group:originModes.local_group};return hasFeature('origin_groups')?o:Object.fromEntries(Object.entries(o).filter(([k])=>k==='direct'||k===c.origin_mode))};
 const providers={standalone:'纯监视',edgeone:'腾讯云 EdgeOne',esa:'阿里云 ESA',tencent_cdn:'腾讯云 CDN',alibaba_cdn:'阿里云 CDN',cloudflare:'Cloudflare',cloudfront:'AWS CloudFront',huawei_cdn:'华为云 CDN',bunny:'bunny.net',cloudflare_dns:'Cloudflare DNS',dnspod:'腾讯云 DNSPod',alibaba_dns:'阿里云云解析 DNS',route53:'AWS Route 53'};
 const tokenProviders=new Set(['cloudflare','cloudflare_dns','bunny']);
@@ -962,6 +969,7 @@ function syncEditor(){
         for(const input of el.querySelectorAll('input[name],select[name]')){
             if(!member&&input.closest('[data-member]'))continue;
             if(input.dataset.upstreamPort){o.upstream_ports??={};if(input.value==='')delete o.upstream_ports[input.dataset.upstreamPort];else o.upstream_ports[input.dataset.upstreamPort]=Number(input.value);}
+            else if(input.name==='cloudfront_ip_address_type'){if(input.value) o.cloudfront_ip_address_type=input.value;else delete o.cloudfront_ip_address_type;}
             else o[input.name]=val(input);
         }
         if(o.connect_mode==='independent')o.connect_ip='';

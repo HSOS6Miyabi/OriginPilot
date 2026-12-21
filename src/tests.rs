@@ -2,7 +2,7 @@ use super::*;
 use reqwest::header::{HeaderMap,HeaderValue};
 use std::sync::atomic::{AtomicUsize,Ordering};
 fn condition(kind:ConditionKind)->Condition{Condition{kind,name:"x-maintenance".into(),value:"true".into(),min:500,max:599,milliseconds:1000}}
-pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,ddns:None,allow_overwrite:false,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),dns_record_type:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),representative:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),upstream_ports:UpstreamPorts::default(),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
+pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,ddns:None,allow_overwrite:false,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),dns_record_type:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),representative:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),upstream_ports:UpstreamPorts::default(),cloudfront_ip_address_type:None,health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
 fn sample(ts:i64,ok:bool,eligible:bool)->Sample{Sample{ts,ok,eligible,latency:12,status_code:if ok{200}else{503},detail:String::new(),conditions:vec![]}}
 fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.health.entry(cfg.origins[i].id.clone()).or_default().observe(sample(ts,ok,eligible),cfg);}
 #[test]fn all_conditions_are_required(){let c=config();let o=&c.origins[0];let mut h=HeaderMap::new();h.insert("x-maintenance",HeaderValue::from_static("true"));let result=engine::evaluate(o,503,Some(&h),b"",false,false,false,20,"503".into());assert!(!result.ok&&!result.eligible);assert_eq!(result.conditions,vec![true,false]);let result=engine::evaluate(o,503,Some(&HeaderMap::new()),b"",false,false,false,20,"503".into());assert!(!result.ok&&result.eligible);let result=engine::evaluate(o,0,None,b"",false,false,true,20,"timeout".into());assert!(result.eligible);let result=engine::evaluate(o,200,Some(&HeaderMap::new()),b"",false,false,false,20,"200".into());assert!(result.ok&&!result.eligible);}
@@ -588,6 +588,8 @@ async fn revo_standalone_persisted_homepage_and_incident_lifecycle(){
     cfg.origins[0].target=cfg.domain.clone();cfg.origins[0].health_url=cfg.public_url.clone();
     cfg.failure_count=2;cfg.recovery_count=2;
     cfg.validate(&Credentials::default()).unwrap();
+    let mut wrong=cfg.clone();wrong.origins[0].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Ipv6);
+    assert!(!wrong.standalone_shape());assert!(wrong.validate(&Credentials::default()).is_err());
     let site_id=id();
     let initial=now()-30;
     let mut runtime=Runtime::default();runtime.public=Some(sample(initial,false,true));
@@ -702,4 +704,39 @@ async fn standalone_failure_history_limits_unique_stream_before_limit(){
     let retained:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1")
         .bind(&pure.id).fetch_one(&db.pool).await.unwrap();
     assert_eq!(retained,75,"do not rewrite or delete the original display mirrors or out-of-window history");
+}
+
+#[test]
+fn cloudfront_origin_ip_protocol_is_optional_typed_and_provider_scoped(){
+    let mut c=config();
+    let old=serde_json::to_value(&c.origins[0]).unwrap();
+    assert!(old.get("cloudfront_ip_address_type").is_none());
+    let decoded:Origin=serde_json::from_value(old.clone()).unwrap();
+    assert!(decoded.cloudfront_ip_address_type.is_none());
+    let mut invalid=old;
+    invalid["cloudfront_ip_address_type"]=serde_json::json!("unknown");
+    assert!(serde_json::from_value::<Origin>(invalid).is_err());
+    for (i,o) in c.origins.iter_mut().enumerate(){
+        o.target=format!("origin{i}.example.net");
+        o.health_url=format!("https://origin{i}.example.net/health");
+    }
+    c.validate(&Credentials::default()).unwrap();
+    c.origins[0].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Ipv6);
+    assert!(c.validate(&Credentials::default()).unwrap_err().to_string().contains("CloudFront"));
+    c.provider=Provider::Cloudfront;c.zone_id="E123ABC".into();
+    c.origins[1].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Ipv4);
+    c.origins[2].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Dualstack);
+    c.validate(&Credentials::default()).unwrap();
+    let serialized=serde_json::to_value(&c).unwrap();
+    assert_eq!(serialized["origins"][0]["cloudfront_ip_address_type"],"ipv6");
+    assert_eq!(serialized["origins"][1]["cloudfront_ip_address_type"],"ipv4");
+    assert_eq!(serialized["origins"][2]["cloudfront_ip_address_type"],"dualstack");
+    c.origin_mode=OriginMode::LocalGroup;
+    c.origins=std::mem::take(&mut c.origins).into_iter().map(|m|{
+        let mut g=m.clone();g.id=id();g.target.clear();g.cloudfront_ip_address_type=None;g.members=vec![m];g
+    }).collect();
+    c.validate(&Credentials::default()).unwrap();
+    assert!(c.managed_origins().all(|o|o.cloudfront_ip_address_type.is_some()));
+    c.origins[0].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Ipv6);
+    assert!(c.validate(&Credentials::default()).is_err());
 }
