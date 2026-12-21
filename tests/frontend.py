@@ -260,6 +260,47 @@ def main():
             const row=view.querySelectorAll('.statistics-table tbody tr')[1];
             return Array.from(row.cells).slice(1).map(td=>td.textContent);
         }""")==['60.00%','5','3','1','1','24 ms']
+        # Render the real timeline using local report data with distinct long labels.
+        # Resizing is CSS-only: names, cells and their original gradients must survive.
+        names=['Primary cluster / Production backend north-eastern region 1',
+               'Primary cluster / Production backend north-eastern region 2',
+               '备用源站组 / 东京区域备用节点（长名称完整显示）ABCDEFGHIJKLMN']
+        page.evaluate("""names => {
+            const site=structuredClone(data.sites[0]);
+            site.config.public_url='';
+            site.config.origins.forEach((o,i)=>o.name=names[i]);
+            const report={since:0,until:90,bucket_seconds:30,events:[],
+                buckets:[{origin_id:site.config.origins[0].id,ts:0,total:4,passed:2,eligible:1,avg_ms:20,max_ms:30},
+                         {origin_id:site.config.origins[1].id,ts:30,total:1,passed:1,eligible:0,avg_ms:40,max_ms:40}]};
+            const holder=document.createElement('div');holder.id='heat-label-fixture';
+            holder.innerHTML=historyHtml(report,site);document.querySelector('#history').append(holder);
+        }""",names)
+        panel=page.locator('#heat-label-fixture .panel').first
+        report_requests=[]
+        def capture_timeline_request(req):
+            if '/report?' in req.url:report_requests.append(req.url)
+        page.on('request',capture_timeline_request)
+        cell_styles=panel.locator('.cell').evaluate_all('(cells)=>cells.map(c=>[c.getAttribute("style"),c.title])')
+        for width in [1440,390,320]:
+            page.set_viewport_size({'width':width,'height':1000})
+            assert panel.locator('.heat-label').all_text_contents()==names
+            dimensions=panel.locator('.heat-row').evaluate_all("""rows=>rows.map(row=>{
+                const label=row.querySelector('.heat-label'), bar=row.querySelector('.heat');
+                const l=label.getBoundingClientRect(),b=bar.getBoundingClientRect(),r=row.getBoundingClientRect();
+                return {text:label.textContent,unclipped:label.scrollWidth<=label.clientWidth+1 &&
+                    label.scrollHeight<=label.clientHeight+1,stacked:l.bottom<=b.top+1,
+                    beside:l.right<=b.left+1,labelWidth:l.width,barWidth:b.width,rowWidth:r.width};
+            })""")
+            assert len(dimensions)==3 and all(v['unclipped'] for v in dimensions),dimensions
+            if width<=560:assert all(v['stacked'] and abs(v['labelWidth']-v['rowWidth'])<=1 and abs(v['barWidth']-v['rowWidth'])<=1 for v in dimensions),dimensions
+            else:assert all(v['beside'] and v['barWidth']>200 for v in dimensions),dimensions
+            assert panel.locator('.cell').evaluate_all('(cells)=>cells.map(c=>[c.getAttribute("style"),c.title])')==cell_styles
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+            if screenshot_dir:panel.screenshot(path=str(pathlib.Path(screenshot_dir)/f'heat-labels-{width}.png'))
+        page.remove_listener('request',capture_timeline_request)
+        assert not report_requests,report_requests
+        page.evaluate("document.querySelector('#heat-label-fixture').remove()")
+        page.set_viewport_size({'width':1440,'height':1000})
         page.get_by_role('button',name='立即检查源站').click();expect(page.get_by_role('heading',name='独立源站检查结果')).to_be_visible();assert page.locator('#modal .origin-editor').count()==3;capture_modal(page,'independent-check.png');page.locator('#modal').get_by_role('button',name='关闭').click()
         with page.expect_download() as download:
             page.get_by_role('button',name='导出 CSV').click()
