@@ -37,13 +37,49 @@ def percentile(samples,p):
 def summarize(samples):
     return dict(n=len(samples),p50_ms=round(percentile(samples,.5),3),p95_ms=round(percentile(samples,.95),3),max_ms=round(max(samples),3))
 
+def lsn_bytes(lsn):
+    hi,lo=lsn.split("/")
+    return (int(hi,16)<<32)+int(lo,16)
+
+def expected_pgstat_calls(variant,checks_deleted):
+    # prune stops on a short batch, including a zero-row batch.
+    return {"insert":4*WRITES,"update":4*WRITES,"select":2*READS*3,
+            "delete":checks_deleted//1000+3,"manual_vacuum":1,
+            "manual_analyze":int(variant=="B" and checks_deleted==0)}
+
+def verify_pgstat(variant,maintenance,counts,wal_start,wal_end):
+    expected=expected_pgstat_calls(variant,maintenance["checks_deleted"])
+    observed={k:counts.get(k,{}).get("calls",0) for k in expected}
+    # Report actionable numerical mismatch, not SQL text.
+    if observed!=expected:
+        raise RuntimeError("PGSTAT call reconciliation failed: "+json.dumps({"expected":expected,"observed":observed},sort_keys=True))
+    tracked_wal=sum(int(v["wal_bytes"]) for v in counts.values())
+    instance_wal=wal_end-wal_start
+    if not 0<tracked_wal<=instance_wal:
+        raise RuntimeError("PGSTAT WAL reconciliation failed: "+json.dumps({"pgstat_wal_bytes":tracked_wal,"fixture_instance_wal_bytes":instance_wal}))
+    return {"expected_calls":expected,"observed_calls":observed,"pgstat_wal_bytes":tracked_wal,
+            "fixture_instance_wal_bytes":instance_wal,"unattributed_instance_wal_bytes":instance_wal-tracked_wal}
+
 def self_test():
     assert order()==[(False,"A"),(False,"B"),(False,"B"),(False,"A"),(True,"B"),(True,"A"),(True,"A"),(True,"B")]
     assert vacuum_plan("A",0)==vacuum_plan("B",1)==vacuum_plan("A",1000)
     assert vacuum_plan("B",0)==[("ANALYZE (SKIP_LOCKED)",("op_checks",)),("VACUUM (ANALYZE, SKIP_LOCKED)",("op_events","op_notification_outbox"))]
     assert percentile([4,1,3,2],.95)==4 and percentile([1,2,3,4],.5)==2
     assert len(set(ORIGINS))==3
-    print("SELFTEST_ONLY: ABBA ordering, exact retained-maintenance plan, no-delete split, nearest-rank percentile PASS")
+    assert lsn_bytes("1/0")-lsn_bytes("0/FFFFFFFE")==2
+    expected=expected_pgstat_calls("B",0)
+    assert expected=={"insert":320,"update":320,"select":210,"delete":3,"manual_vacuum":1,"manual_analyze":1}
+    assert expected_pgstat_calls("B",28818)["delete"]==31
+    assert expected_pgstat_calls("B",28818)["manual_analyze"]==0
+    valid={k:{"calls":v,"wal_bytes":10} for k,v in expected.items()}
+    assert verify_pgstat("B",{"checks_deleted":0},valid,100,170)["unattributed_instance_wal_bytes"]==10
+    try:verify_pgstat("B",{"checks_deleted":0},{},100,170)
+    except RuntimeError as exc:assert "call reconciliation failed" in str(exc)
+    else:raise AssertionError("missing calls must fail")
+    try:verify_pgstat("B",{"checks_deleted":0},valid,100,150)
+    except RuntimeError as exc:assert "WAL reconciliation failed" in str(exc)
+    else:raise AssertionError("invalid WAL must fail")
+    print("SELFTEST_ONLY: ABBA ordering, exact retained-maintenance plan, no-delete split, nearest-rank percentile, PGSTAT call and WAL reconciliation PASS")
 
 def native(dsn):
     import psycopg
@@ -64,6 +100,10 @@ def native(dsn):
         ext=dict(execute(c,"SELECT extname,extversion FROM pg_extension WHERE extname IN ('timescaledb','pg_stat_statements')").fetchall())
         if set(ext)!={"timescaledb","pg_stat_statements"}:raise RuntimeError("fixture extensions are required")
         execute(c,"SELECT count(*) FROM pg_stat_statements").fetchone()  # ensures preload is functional
+        if execute(c,"SHOW pg_stat_statements.track_utility").fetchone()[0]!="on":
+            raise RuntimeError("fixture requires PGSTAT utility tracking")
+        if execute(c,"SHOW pg_stat_statements.track").fetchone()[0] not in ("top","all"):
+            raise RuntimeError("fixture requires PGSTAT top-level tracking")
         if execute(c,"SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE starts_with(nspname,'op_abba_'))").fetchone()[0]:
             raise RuntimeError("fixture already contains ABBA schemas; use a fresh disposable database")
         print(json.dumps({"fixture_db":db,"pg_major":major,"extensions":ext,"autovacuum":autovacuum,"block_size":execute(c,"SHOW block_size").fetchone()[0]}))
@@ -105,18 +145,25 @@ def native(dsn):
             execute(c,sql.SQL("INSERT INTO {} SELECT id,o,%s+i*10,1,0,20,200,'hot' FROM {} CROSS JOIN unnest(%s::text[]) o CROSS JOIN generate_series(0,%s::integer-1) i").format(checks,site),(CUTOFF+DAYS*86400,list(ORIGINS),HOT))
             execute(c,sql.SQL("DELETE FROM {} WHERE event_id IN (SELECT event_id FROM {} ORDER BY queued_at LIMIT 30)").format(outbox,outbox))
 
-    def stat_snapshot(s):
+    def stat_snapshot():
         with connect() as c:
-            # Filter to the unique fixture schema; report only classified numeric deltas, never statement text.
-            qy="""SELECT queryid, CASE WHEN upper(ltrim(query)) LIKE 'VACUUM%%' THEN 'manual_vacuum'
-                    WHEN upper(ltrim(query)) LIKE 'ANALYZE%%' THEN 'manual_analyze'
-                    WHEN upper(ltrim(query)) LIKE 'INSERT%%' THEN 'insert'
-                    WHEN upper(ltrim(query)) LIKE 'UPDATE%%' THEN 'update'
-                    WHEN upper(ltrim(query)) LIKE 'DELETE%%' THEN 'delete'
-                    WHEN upper(ltrim(query)) LIKE 'SELECT%%' THEN 'select' ELSE 'other' END,
+            # Arms run sequentially in a single fresh disposable database: do not match schema
+            # text, because normalized statements can retain a previous arm's text.
+            # Exclude the measurement statements themselves, never expose SQL text.
+            wal=lsn_bytes(execute(c,"SELECT pg_current_wal_insert_lsn()::text").fetchone()[0])
+            qy="""SELECT userid,queryid, CASE WHEN upper(ltrim(query)) LIKE 'VACUUM%' THEN 'manual_vacuum'
+                    WHEN upper(ltrim(query)) LIKE 'ANALYZE%' THEN 'manual_analyze'
+                    WHEN upper(ltrim(query)) LIKE 'INSERT%' THEN 'insert'
+                    WHEN upper(ltrim(query)) LIKE 'UPDATE%' THEN 'update'
+                    WHEN upper(ltrim(query)) LIKE 'DELETE%' THEN 'delete'
+                    WHEN upper(ltrim(query)) LIKE 'SELECT%' THEN 'select' ELSE 'other' END,
                  calls,total_exec_time,shared_blks_hit,shared_blks_read,shared_blks_dirtied,shared_blks_written,wal_bytes
-                 FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND position(%s in query)>0"""
-            return {row[0]:(row[1],*[float(v) for v in row[2:]]) for row in execute(c,qy,(s,)).fetchall()}
+                 FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+                 AND toplevel AND query IS NOT NULL
+                 AND position('pg_stat_statements' in lower(query))=0
+                 AND position('pg_current_wal_insert_lsn' in lower(query))=0"""
+            queries={(row[0],row[1]):(row[2],*[float(v) for v in row[3:]]) for row in execute(c,qy).fetchall()}
+            return queries,wal
     def delta(before,after):
         if not set(before).issubset(after):raise RuntimeError("PGSTAT entries evicted/reset during fixture")
         output=defaultdict(lambda:[0.0]*7)
@@ -152,7 +199,7 @@ def native(dsn):
 
     def arm(s,variant,expired):
         seed(s,expired)
-        before=stat_snapshot(s)
+        before,wal_start=stat_snapshot()
         barrier=threading.Barrier(7)
         ready=threading.Event()
         writers_done=[0]
@@ -196,7 +243,9 @@ def native(dsn):
             readers=[pool.submit(reader,k) for k in (5,6)]
             maint=pool.submit(runner)
             w=[v for job in writers for v in job.result()];r=[v for job in readers for v in job.result()];m=maint.result()
-        after=stat_snapshot(s)
+        after,wal_end=stat_snapshot()
+        pgstat=delta(before,after)
+        reconciliation=verify_pgstat(variant,m,pgstat,wal_start,wal_end)
         with connect() as c:
             checks=table(s,"op_checks");events=table(s,"op_events")
             total,old,boundary,future=execute(c,sql.SQL("SELECT COUNT(*),COUNT(*) FILTER(WHERE ts<%s),COUNT(*) FILTER(WHERE ts=%s),COUNT(*) FILTER(WHERE ts=%s) FROM {}").format(checks),(CUTOFF,CUTOFF,NOW+86400)).fetchone()
@@ -215,7 +264,7 @@ def native(dsn):
             plan=execute(c,sql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT c.site_id,COUNT(*),CAST(SUM(c.ok) AS BIGINT),CAST(AVG(c.latency) AS BIGINT) FROM {} o JOIN {} c ON c.site_id=o.site_id WHERE o.username=%s AND c.origin_id='@public' AND c.ts>=%s GROUP BY c.site_id").format(table(s,"op_site_owners"),checks),("alice",CUTOFF)).fetchone()[0][0]
             def heap_fetches(node):return node.get("Heap Fetches",0)+sum(heap_fetches(x) for x in node.get("Plans",[]))
             plan_summary={"root_node":plan["Plan"]["Node Type"],"execution_ms":plan["Execution Time"],"heap_fetches":heap_fetches(plan["Plan"]),"shared_read_blocks":plan["Plan"].get("Shared Read Blocks",0),"shared_hit_blocks":plan["Plan"].get("Shared Hit Blocks",0)}
-            result={"arm":s,"variant":variant,"expired":expired,"retained_digest":digest.hexdigest(),"rows":total,"checks_bytes":size,"chunk_stats":list(stats),"writer":summarize(w),"reader_3sql":summarize(r),"maintenance":m,"pgstat":delta(before,after),"metrics_plan":plan_summary}
+            result={"arm":s,"variant":variant,"expired":expired,"retained_digest":digest.hexdigest(),"rows":total,"checks_bytes":size,"chunk_stats":list(stats),"writer":summarize(w),"reader_3sql":summarize(r),"maintenance":m,"pgstat":pgstat,"pgstat_reconciliation":reconciliation,"metrics_plan":plan_summary}
         print(json.dumps(result,default=float,sort_keys=True),flush=True)
         return result
 
