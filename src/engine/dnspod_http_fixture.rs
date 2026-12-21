@@ -21,7 +21,14 @@ const MODIFY:&str="ModifyRecordFields";
 const GET:&str="DescribeRecord";
 
 #[derive(Clone,Copy,Debug)]
-enum Scenario { Create, Modify, UncertainCreate, DeniedRead, ExpiredReadiness }
+enum Scenario { Create, Modify, UncertainCreate, DeniedRead, ExpiredReadiness, CnameLifecycle }
+impl Scenario {
+    fn is_cname(self)->bool{matches!(self,Self::CnameLifecycle)}
+    fn typ(self)->&'static str{if self.is_cname(){"CNAME"}else{"A"}}
+    fn primary(self)->&'static str{if self.is_cname(){"primary.fixture.example"}else{PRIMARY}}
+    fn backup(self)->&'static str{if self.is_cname(){"backup.fixture.example"}else{BACKUP}}
+    fn create_case(self)->bool{matches!(self,Self::Create|Self::UncertainCreate|Self::CnameLifecycle)}
+}
 
 struct Record { id:u64, value:String, ttl:u64 }
 struct Mock {
@@ -43,6 +50,7 @@ async fn dns_pod(State(f):State<Arc<Fixture>>,headers:HeaderMap,Json(body):Json<
     let action=headers["x-tc-action"].to_str().unwrap().to_owned();
     let mut server=f.provider.lock().await;
     server.actions.push(action.clone());
+    let scenario=server.scenario;
     match action.as_str() {
         LIST=>{
             assert_eq!(body.get("SubDomain").or_else(||body.get("Subdomain")).and_then(Value::as_str),Some(LABEL));
@@ -59,7 +67,7 @@ async fn dns_pod(State(f):State<Arc<Fixture>>,headers:HeaderMap,Json(body):Json<
             }
             let rows:Vec<_>=records.into_iter().map(|r|json!({
                 "RecordId":r.id,"Value":r.value,"Status":"ENABLE","UpdatedOn":"2026-12-19 00:00:00",
-                "Name":LABEL,"Line":DEFAULT_LINE,"LineId":"0","Type":"A","Weight":null,
+                "Name":LABEL,"Line":DEFAULT_LINE,"LineId":"0","Type":scenario.typ(),"Weight":null,
                 "MonitorStatus":"","Remark":"","TTL":r.ttl,"MX":0,"DefaultNS":false,
             })).collect();
             let n=rows.len();
@@ -69,7 +77,7 @@ async fn dns_pod(State(f):State<Arc<Fixture>>,headers:HeaderMap,Json(body):Json<
             let Some(r)=&server.record else{return api_error("InvalidParameter.RecordIdInvalid")};
             assert_eq!(body["RecordId"],r.id);
             Json(json!({"Response":{"RequestId":"loopback-record","RecordInfo":{
-                "Id":r.id,"SubDomain":LABEL,"RecordType":"A","RecordLine":DEFAULT_LINE,"RecordLineId":"0",
+                "Id":r.id,"SubDomain":LABEL,"RecordType":scenario.typ(),"RecordLine":DEFAULT_LINE,"RecordLineId":"0",
                 "Value":r.value,"Weight":null,"MX":0,"TTL":r.ttl,"Enabled":1,"MonitorStatus":"","Remark":"",
                 "UpdatedOn":"2026-12-19 00:00:00","DomainId":1,
             }}}))
@@ -77,14 +85,15 @@ async fn dns_pod(State(f):State<Arc<Fixture>>,headers:HeaderMap,Json(body):Json<
         CREATE|MODIFY=>{
             let (saved,_)=f.db.get(&f.site).await.unwrap().unwrap();
             let intent=saved.runtime.pending.expect("provider mutation must follow durable pending");
-            assert_eq!(saved.config.origin(&intent.to).unwrap().target,BACKUP);
+            let wanted=if scenario.is_cname()&&action==MODIFY{scenario.primary()}else{scenario.backup()};
+            assert_eq!(saved.config.origin(&intent.to).unwrap().target,wanted);
             if action==CREATE {
                 assert_eq!(body["SubDomain"],LABEL);
-                assert_eq!(body["RecordType"],"A");
+                assert_eq!(body["RecordType"],scenario.typ());
                 assert_eq!(body["RecordLine"],DEFAULT_LINE);
                 assert!(body.get("RecordLineId").is_none_or(|id|id=="0"),"selected default line must stay default");
                 assert!(body.get("DnssecConflictMode").is_none(),"must not force deletion of other types");
-                assert_eq!(body["Value"],BACKUP);
+                assert_eq!(body["Value"],wanted);
                 assert!(body.get("RecordId").is_none());
                 assert_eq!(body["TTL"],600);
                 assert!(server.record.is_none(),"create must not replace an existing record");
@@ -94,17 +103,17 @@ async fn dns_pod(State(f):State<Arc<Fixture>>,headers:HeaderMap,Json(body):Json<
                     server.hide_one_read=true;
                     return api_error("FailedOperation.UnknowError");
                 }
-                server.record=Some(Record{id:77,value:BACKUP.into(),ttl:600});
+                server.record=Some(Record{id:77,value:wanted.into(),ttl:600});
                 // Simulate a newly accepted record missing from its index briefly.
                 server.hide_one_read=true;
                 Json(json!({"Response":{"RequestId":"loopback-create","RecordId":77}}))
             }else{
                 let record=server.record.as_mut().expect("modify requires existing record");
                 assert_eq!(body["RecordId"],record.id);
-                assert_eq!(body["FieldList"],json!([{"Key":"value","Value":BACKUP}]),
+                assert_eq!(body["FieldList"],json!([{"Key":"value","Value":wanted}]),
                     "ModifyRecordFields must alter only the address; scope, type, TTL and routing stay put");
-                assert_eq!(record.ttl,900);
-                record.value=BACKUP.into();
+                assert_eq!(record.ttl,if scenario.is_cname(){600}else{900});
+                record.value=wanted.into();
                 Json(json!({"Response":{"RequestId":"loopback-modify","RecordId":record.id}}))
             }
         }
@@ -132,10 +141,17 @@ async fn run_scenario(scenario:Scenario) {
         record:matches!(scenario,Scenario::Modify).then(||Record{id:42,value:PRIMARY.into(),ttl:900}),
         actions:Vec::new(),scenario,hide_one_read:false,
     })});
+    let primary_healthy=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backup_healthy=primary_healthy.clone();
+    let primary_state=primary_healthy.clone();
     let router=Router::new()
         .route("/",post(dns_pod))
-        .route("/primary",get(||async{StatusCode::SERVICE_UNAVAILABLE}))
-        .route("/backup",get(||async{StatusCode::OK}))
+        .route("/primary",get(move || {let state=primary_state.clone();async move{
+            if state.load(std::sync::atomic::Ordering::SeqCst){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
+        }}))
+        .route("/backup",get(move || {let state=backup_healthy.clone();async move{
+            if state.load(std::sync::atomic::Ordering::SeqCst){StatusCode::SERVICE_UNAVAILABLE}else{StatusCode::OK}
+        }}))
         .with_state(fixture.clone());
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base=format!("http://{}",listener.local_addr().unwrap());
@@ -145,12 +161,12 @@ async fn run_scenario(scenario:Scenario) {
     config.mode=Mode::Automatic;
     config.provider=Provider::Dnspod;
     config.zone_id=BASE_DOMAIN.into();
-    config.dns_record_type="A".into();
+    config.dns_record_type=scenario.typ().into();
     config.failure_count=1;
     config.recovery_count=1;
     config.origins.truncate(2);
-    config.origins[0].target=PRIMARY.into();
-    config.origins[1].target=BACKUP.into();
+    config.origins[0].target=scenario.primary().into();
+    config.origins[1].target=scenario.backup().into();
     for (origin,route) in config.origins.iter_mut().zip(["primary","backup"]) {
         origin.connect_mode=ConnectionMode::Independent;
         origin.health_url=format!("{base}/{route}");
@@ -189,7 +205,7 @@ async fn run_scenario(scenario:Scenario) {
         assert!(s.runtime.pending.is_some(),"{scenario:?}: {:?}",fixture.provider.lock().await.actions);
         let expected_id=if matches!(scenario,Scenario::Modify) {42}else{77};
         match scenario {
-            Scenario::Create=>assert_eq!(s.runtime.pending_dns_record_id.as_deref(),Some("77")),
+            Scenario::Create|Scenario::CnameLifecycle=>assert_eq!(s.runtime.pending_dns_record_id.as_deref(),Some("77")),
             Scenario::UncertainCreate=>assert!(s.runtime.pending_dns_record_id.is_none()),
             _=>{},
         }
@@ -203,21 +219,21 @@ async fn run_scenario(scenario:Scenario) {
 
         // Reset the scheduler's observations as on restart, retaining durable intent.
         db.reset_runtime().await.unwrap();
-        if matches!(scenario,Scenario::Create|Scenario::UncertainCreate) {
+        if scenario.create_case() {
             let (mut restarting,_)=db.get(&site_id).await.unwrap().unwrap();
             restarting.runtime.pending.as_mut().unwrap().since=now()-61;
             db.commit(&site_id,&restarting.runtime,&[],&[]).await.unwrap();
         }
         cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Confirmation,None).await.unwrap();
-        if matches!(scenario,Scenario::Create|Scenario::UncertainCreate) {
+        if scenario.create_case() {
             let (after,_)=db.get(&site_id).await.unwrap().unwrap();
             assert!(after.runtime.pending.is_none());
             assert!(after.runtime.dns_creation_target.is_some(),"timeout must not erase the outstanding create intent");
-            if matches!(scenario,Scenario::Create) {
+            if matches!(scenario,Scenario::Create|Scenario::CnameLifecycle) {
                 assert_eq!(after.runtime.pending_dns_record_id.as_deref(),Some("77"));
             }
             db.reset_runtime().await.unwrap();
-            cycle(app,db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
+            cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
         }
         let (final_site,_)=db.get(&site_id).await.unwrap().unwrap();
         assert!(final_site.runtime.pending.is_none());
@@ -229,13 +245,52 @@ async fn run_scenario(scenario:Scenario) {
             assert_eq!(final_site.runtime.status,"cloud_error");
         }else{
             assert_eq!(final_site.runtime.dns_record_id,Some(expected_id.to_string()));
-            assert_eq!(final_site.runtime.observed_target,BACKUP);
+            assert_eq!(final_site.runtime.observed_target,scenario.backup());
             assert!(final_site.runtime.dns_creation_target.is_none());
         }
         let seen=fixture.provider.lock().await.actions.clone();
         assert!(seen[actions.len()..].iter().all(|a|a==LIST||a==GET),"{seen:?}");
         assert!(seen.len()>actions.len(),"{seen:?}");
         eprintln!("{scenario:?}: {}",seen.join(" -> "));
+        if scenario.is_cname() {
+            // Repeated healthy backup probes must not send another mutation.
+            cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
+            let count=|actions:&[String],kind:&str|actions.iter().filter(|a|a.as_str()==kind).count();
+            let actions=fixture.provider.lock().await.actions.clone();
+            assert_eq!((count(&actions,CREATE),count(&actions,MODIFY)),(1,0));
+            // Advance persisted fixture timestamps beyond the configured retry/refresh budgets.
+            // Keep the same normal configuration and actual new loopback health observations.
+            let (mut next,_)=db.get(&site_id).await.unwrap().unwrap();
+            next.runtime.last_attempt=now()-60;
+            next.runtime.last_cloud_attempt=now()-60;
+            next.runtime.last_switch=now()-60;
+            db.commit(&site_id,&next.runtime,&[],&[]).await.unwrap();
+            primary_healthy.store(true,std::sync::atomic::Ordering::SeqCst);
+            cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
+            let (mut pending,_)=db.get(&site_id).await.unwrap().unwrap();
+            assert!(pending.runtime.pending.is_some());
+            assert_eq!(pending.runtime.dns_record_id.as_deref(),Some("77"));
+            pending.runtime.last_cloud_attempt=now()-6;
+            db.commit(&site_id,&pending.runtime,&[],&[]).await.unwrap();
+            cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Confirmation,None).await.unwrap();
+            let (completed,_)=db.get(&site_id).await.unwrap().unwrap();
+            assert!(completed.runtime.pending.is_none());
+            assert_eq!(completed.runtime.observed_target,scenario.primary());
+            assert_eq!(completed.runtime.dns_record_id.as_deref(),Some("77"));
+            // Stable target must remain a no-write even beyond retry and cloud refresh.
+            let (mut stable,_)=db.get(&site_id).await.unwrap().unwrap();
+            stable.runtime.last_attempt=now()-60;
+            stable.runtime.last_cloud_attempt=now()-60;
+            db.commit(&site_id,&stable.runtime,&[],&[]).await.unwrap();
+            cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
+            let (stable,_)=db.get(&site_id).await.unwrap().unwrap();
+            assert!(stable.runtime.pending.is_none());
+            assert_eq!(stable.runtime.observed_target,scenario.primary());
+            let server=fixture.provider.lock().await;
+            assert_eq!((count(&server.actions,CREATE),count(&server.actions,MODIFY)),(1,1));
+            let record=server.record.as_ref().unwrap();
+            assert_eq!((record.id,record.value.as_str(),record.ttl),(77,scenario.primary(),600));
+        }
     }).await;
     server.abort();
 }
@@ -252,3 +307,6 @@ async fn dnspod_lookup_denied_does_not_arm_a_creation() {run_scenario(Scenario::
 
 #[tokio::test]
 async fn dnspod_readiness_can_expire_between_absence_read_and_write() {run_scenario(Scenario::ExpiredReadiness).await;}
+
+#[tokio::test]
+async fn dnspod_cname_create_confirm_update_and_stay_without_replay() {run_scenario(Scenario::CnameLifecycle).await;}
