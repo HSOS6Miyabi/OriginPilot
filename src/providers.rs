@@ -522,6 +522,7 @@ pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Resu
         Provider::Dnspod|Provider::AlibabaDns|Provider::Route53=>dns::read(client,config,creds).await,
     }?;
     check_observed_ports(config,&observed)?;
+    if config.provider==Provider::Cloudfront {extended::check_cloudfront_origin_ip_type(config,&observed)?;}
     Ok(observed)
 }
 
