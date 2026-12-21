@@ -192,7 +192,9 @@ def run(binary,db_url):
                         assert set(member_ids+[primary,backup]).issubset(runtime()["health"])
                         rep=api(f"/sites/{sid}/report?hours=1")
                         assert set(member_ids+[primary,backup]).issubset({b["origin_id"] for b in rep["buckets"]})
-                        assert sum(e["kind"]=="switch_simulated" for e in rep["events"])==2
+                        switches=[e for e in rep["events"] if e["kind"]=="switch_simulated"]
+                        assert len(switches)==2
+                        event_until=max(e["ts"] for e in switches)+1
                         page.get_by_role("button",name="监控报告").click()
                         expect(page.get_by_role("heading",name="可用性时间轴")).to_be_visible()
                         expect(page.locator(".heat-label").filter(has_text="Primary cluster").first).to_be_visible()
@@ -212,8 +214,18 @@ def run(binary,db_url):
                         history.get_by_role("button",name="关闭").click()
                         page.get_by_role("button",name="筛选事件",exact=True).click()
                         history.locator('[name=kind]').select_option("switch_simulated")
-                        history.get_by_role("button",name="查询",exact=True).click()
+                        # The default end is exclusive and may equal the latest event's second.
+                        # Use the observed real events to construct an unambiguous test window.
+                        end_field=page.evaluate("(ts) => {const d=new Date(ts*1000); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,19)}",event_until)
+                        history.locator('[name=until]').fill(end_field)
+                        with page.expect_response(lambda r:"/history/events?" in r.url and "kind=switch_simulated" in r.url and r.ok) as event_response:
+                            history.get_by_role("button",name="查询",exact=True).click()
+                        event_page=event_response.value.json()
+                        assert event_page["window"]["until"]==event_until
+                        assert event_page["total"]==2
+                        assert sorted(e["id"] for e in event_page["rows"])==sorted(e["id"] for e in switches)
                         expect(history.locator(".history-summary")).to_contain_text("符合条件 2 条")
+                        expect(history.locator(".history-table tbody tr")).to_have_count(2)
                         history.get_by_role("button",name="关闭").click()
                         page.get_by_role("button",name="自定义时间").click()
                         with page.expect_response(lambda r:"/report?from=" in r.url and "until=" in r.url and r.ok):
