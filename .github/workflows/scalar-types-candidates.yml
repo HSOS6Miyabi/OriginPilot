@@ -1,0 +1,81 @@
+name: OriginPilot isolated scalar type candidates (no release)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  scalar-types:
+    if: github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/op-scalar-types-fixture-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run isolated native scalar type comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${GITHUB_EVENT_NAME:-}" = pull_request
+          case "${GITHUB_HEAD_REF:-}" in review/op-scalar-types-fixture-*) ;; *) exit 3;; esac
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          fixture="op-scalar-types-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          label="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            if [ "$(docker inspect --format='{{index .Config.Labels "originpilot.scalar-types-fixture"}}' "$fixture" 2>/dev/null || true)" = "$label" ]; then
+              docker rm -fv "$fixture" >/dev/null
+            fi
+          }
+          trap cleanup EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-psycopg
+          /usr/bin/python3 tests/scalar_types_candidates.py --self-test
+          pass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          docker run -d --cpus=4 --memory=8g --pids-limit=512 --name "$fixture" --publish 127.0.0.1::5432 --label "originpilot.scalar-types-fixture=$label" \
+            -e POSTGRES_PASSWORD="$pass" -e TIMESCALEDB_TELEMETRY=off \
+            timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0 >/dev/null
+          ready() {
+            for attempt in $(seq 1 60); do
+              if docker exec "$fixture" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then return; fi
+              sleep 1
+            done
+            return 1
+          }
+          pg() { docker exec -i -u postgres "$fixture" sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 -U postgres "$@"' fixture "$@"; }
+          ready
+          test "$(docker inspect --format='{{index .Config.Labels "originpilot.scalar-types-fixture"}}' "$fixture")" = "$label"
+          preload="$(pg -d postgres -Atc 'SHOW shared_preload_libraries')"
+          [[ "$preload" =~ ^[[:alnum:]_,[:space:]]+$ ]]
+          [[ ",${preload// /}," == *,timescaledb,* ]]
+          test "$(pg -d postgres -Atc "SELECT COUNT(*) FROM pg_available_extensions WHERE name='pg_stat_statements'")" = 1
+          case ",${preload// /}," in *,pg_stat_statements,*) ;; *)
+            IFS=, read -ra libs <<< "${preload// /}"
+            parts=()
+            for lib in "${libs[@]}"; do [[ "$lib" =~ ^[a-zA-Z0-9_]+$ ]]; parts+=("'$lib'"); done
+            parts+=("'pg_stat_statements'")
+            setting="$(IFS=,; echo "${parts[*]}")"
+            pg -d postgres -c "ALTER SYSTEM SET shared_preload_libraries TO $setting"
+            docker restart "$fixture" >/dev/null
+            ready
+          ;; esac
+          active="$(pg -d postgres -Atc 'SHOW shared_preload_libraries')"
+          [[ ",${active// /}," == *,timescaledb,* && ",${active// /}," == *,pg_stat_statements,* ]]
+          pg -d postgres -c 'CREATE DATABASE op_scalar_types_fixture TEMPLATE template0'
+          pg -d op_scalar_types_fixture -c 'CREATE EXTENSION timescaledb; CREATE EXTENSION pg_stat_statements'
+          test "$(pg -d op_scalar_types_fixture -Atc 'SHOW autovacuum')" = on
+          test "$(pg -d op_scalar_types_fixture -Atc 'SHOW pg_stat_statements.track_utility')" = on
+          port="$(docker port "$fixture" 5432/tcp)"; port="${port##*:}"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export OP_SCALAR_TYPES_FIXTURE_DSN="postgresql://postgres:$pass@127.0.0.1:$port/op_scalar_types_fixture"
+          /usr/bin/python3 tests/scalar_types_candidates.py | tee scalar-types.jsonl
+          unset OP_SCALAR_TYPES_FIXTURE_DSN pass
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scalar-types-receipt
+          path: scalar-types.jsonl
+          if-no-files-found: warn
