@@ -509,6 +509,12 @@ function showHistory(s,checks=false){
     rememberDateFields(form);
     const path=checks?'/sites/'+encodeURIComponent(s.id)+'/history/checks':'/history/events';
     let last=null,criteria=null,total=null,request=null;
+    function invalidateHistoryCriteria(message){
+        request?.abort();request=null;criteria=null;last=null;total=null;
+        next.disabled=true;exporter.disabled=true;setError(form,null);summary.textContent=message;
+    }
+    const edited=()=>invalidateHistoryCriteria('筛选条件已调整，旧结果仅供参考，请重新查询');
+    form.addEventListener('input',edited);form.addEventListener('change',edited);
     const close=()=>{request?.abort()};
     modal.addEventListener('close',close,{once:true});
     const resultLabel=r=>r.ok?'可用':r.eligible?'故障且满足条件':'异常但不满足条件';
@@ -519,6 +525,7 @@ function showHistory(s,checks=false){
           rows.map(r=>'<tr><td>'+date(r.ts)+'</td><td>'+esc(sourceNames[r.origin_id]||r.origin_id)+'</td><td>'+esc(resultLabel(r))+'</td><td>'+esc(r.status_code||'—')+'</td><td>'+fmt(r.latency)+'</td><td class="wrap">'+esc(r.detail)+'</td></tr>').join('')+'</tbody></table></div>';
     }
     async function fetchPage(cursor){
+        if(!criteria)return;
         request?.abort();const thisRequest=new AbortController();request=thisRequest;
         next.disabled=true;exporter.disabled=true;setError(form,null);
         summary.textContent='正在查询历史记录…';
@@ -535,12 +542,12 @@ function showHistory(s,checks=false){
             if(error.name!=='AbortError'&&form.isConnected&&request===thisRequest){setError(form,error);summary.textContent='';table.replaceChildren();}
         }
     }
-    form.onsubmit=e=>{e.preventDefault();try{
+    form.onsubmit=e=>{e.preventDefault();invalidateHistoryCriteria('正在查询历史记录…');try{
         criteria=readHistoryWindow(form);const fields=new FormData(form);
         for(const key of ['site','provider','kind','origin','result','order']){const value=fields.get(key);if(value)criteria[key]=value;}
         if(s&&!checks)criteria.site=s.id;
-        total=null;last=null;fetchPage(null);
-    }catch(error){setError(form,error)}};
+        fetchPage(null);
+    }catch(error){invalidateHistoryCriteria('筛选条件无效，旧结果仅供参考，请修正后重新查询');setError(form,error)}};
     next.onclick=()=>{if(last?.next)fetchPage(last.next)};
     exporter.onclick=()=>{if(!last)return;const stamp=t=>new Date(t*1000).toISOString();
         if(checks)historyCsv('originpilot-checks-page.csv',[['时间','源站','结果','HTTP','耗时(ms)','说明'],...last.rows.map(r=>[stamp(r.ts),sourceNames[r.origin_id]||r.origin_id,resultLabel(r),r.status_code||'',r.latency,r.detail])]);

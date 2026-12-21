@@ -38,6 +38,9 @@ def main():
                         assert page.locator('html').get_attribute('data-theme') == theme
                         if screenshots:
                             page.locator('#modal').screenshot(path=str(Path(screenshots)/f'history-window-{width}-{theme}.png'))
+                        edits = page.evaluate('()=>window.runHistoryEditedFiltersAcceptance()')
+                        assert edits == {'checks': 10, 'requests': 5, 'downloads': 1, 'unexpected': 0}, edits
+                        assert not external and not errors, (external, errors)
                     finally:
                         context.close()
         finally:
