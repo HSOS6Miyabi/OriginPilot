@@ -597,12 +597,17 @@ mod tests{
         persisted: Option<Runtime>,
         fail_intent_commit: bool,
         delay_intent_commit: i64,
+        block_intent_commit: bool,
+        block_terminal_commit: bool,
+        fail_terminal_commit: bool,
     }
     struct Fake {
         start: Instant,
         state: std::sync::Mutex<FakeState>,
-        permits: tokio::sync::Semaphore,
+        permits: std::sync::Arc<tokio::sync::Semaphore>,
         found: tokio::sync::Notify,
+        persist_entered: tokio::sync::Notify,
+        persist_resume: tokio::sync::Notify,
     }
     impl Fake {
         fn new(source: &str, remote: &str, record_type: &str) -> Self {
@@ -613,9 +618,12 @@ mod tests{
                     record_id: "b".repeat(32), record_type: record_type.into(), lookup_error: None, ttl:None, create_scope_denied:false,
                     outcome: WriteOutcome::Accepted, discovers: 0, reads: 0, writes: Vec::new(), creates:Vec::new(), events: Vec::new(),
                     persisted: None, fail_intent_commit: false, delay_intent_commit: 0,
+                    block_intent_commit: false, block_terminal_commit: false, fail_terminal_commit: false,
                 }),
-                permits: tokio::sync::Semaphore::new(1),
+                permits: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 found: tokio::sync::Notify::new(),
+                persist_entered: tokio::sync::Notify::new(),
+                persist_resume: tokio::sync::Notify::new(),
             }
         }
         fn advance(&self, seconds: i64) { self.state.lock().unwrap().now+=seconds; }
@@ -671,11 +679,21 @@ mod tests{
             Ok(providers::DnsCreated{record_id:s.record_id.clone(),request_id:"mock-created".into()})
         }
         async fn persist(&self, rt: &Runtime, events: &[Event]) -> Result<()> {
-            let mut s=self.state.lock().unwrap();
-            if events.iter().any(|e| e.kind=="ddns_requested") {
-                ensure!(!s.fail_intent_commit,"synthetic persistence failure");
-                s.now+=s.delay_intent_commit;
+            let intent=events.iter().any(|e| e.kind=="ddns_requested");
+            let blocked={
+                let mut s=self.state.lock().unwrap();
+                if intent {
+                    ensure!(!s.fail_intent_commit,"synthetic persistence failure");
+                    s.now+=s.delay_intent_commit;
+                    s.block_intent_commit
+                } else {s.block_terminal_commit}
+            };
+            if blocked {
+                self.persist_entered.notify_one();
+                self.persist_resume.notified().await;
             }
+            let mut s=self.state.lock().unwrap();
+            if !intent {ensure!(!s.fail_terminal_commit,"synthetic terminal persistence failure");}
             s.persisted=Some(rt.clone());
             s.events.extend(events.iter().map(|e| e.kind.clone()));
             Ok(())
@@ -693,6 +711,107 @@ mod tests{
         c.confirm_seconds=15;
         c.origins.clear();
         c
+    }
+
+    #[tokio::test]
+    async fn slow_terminal_persist_does_not_block_unrelated_ddns_provider_io() {
+        // Equal address, accepted write, uncertain write and failed read are
+        // all ordinary terminal outcomes; their final save must still complete.
+        for (remote,outcome,lookup_error,writes,status,pending) in [
+            ("192.168.1.5",WriteOutcome::Accepted,None,0,"ddns_synced",false),
+            ("192.168.1.4",WriteOutcome::Accepted,None,1,"ddns_pending",true),
+            ("192.168.1.4",WriteOutcome::LostResponse,None,1,"ddns_pending",true),
+            ("192.168.1.4",WriteOutcome::Rejected,None,1,"ddns_pending",true),
+            ("192.168.1.5",WriteOutcome::Accepted,Some("synthetic unavailable"),0,"ddns_error",false),
+        ] {
+            let c=fixture(Family::Ipv4);
+            let io=Fake::new("192.168.1.5",remote,"A");
+            {
+                let mut s=io.state.lock().unwrap();
+                s.outcome=outcome;
+                s.lookup_error=lookup_error.map(str::to_owned);
+                s.block_terminal_commit=true;
+            }
+            let mut other_cfg=fixture(Family::Ipv4);
+            other_cfg.zone_id="d".repeat(32);
+            other_cfg.record_id="e".repeat(32);
+            let mut other=Fake::new("192.168.2.5","192.168.2.5","A");
+            other.state.lock().unwrap().record_id=other_cfg.record_id.clone();
+            other.permits=io.permits.clone();
+            let mut rt=Runtime::default();
+            let mut other_rt=Runtime::default();
+            let (result,())=tokio::join!(reconcile(&io,"site",&c,&mut rt,true),async {
+                tokio::time::timeout(Duration::from_secs(2),io.persist_entered.notified()).await
+                    .expect("terminal save was not reached");
+                assert_eq!(io.state.lock().unwrap().writes.len(),writes);
+                // Drive a different, legitimate DNS record all the way through
+                // its own lookup/save while the first record's save is blocked.
+                let progress=tokio::time::timeout(Duration::from_secs(1),
+                    reconcile(&other,"unrelated-site",&other_cfg,&mut other_rt,true)).await;
+                io.persist_resume.notify_one();
+                progress.expect("unrelated provider progress was blocked by a terminal save").unwrap();
+                assert_eq!(other_rt.status,"ddns_synced");
+                assert_eq!(other.state.lock().unwrap().reads,1);
+            });
+            result.unwrap();
+            assert_eq!(rt.status,status);
+            assert_eq!(rt.pending.is_some(),pending);
+            let s=io.state.lock().unwrap();
+            assert_eq!(s.writes.len(),writes);
+            assert_eq!(s.persisted.as_ref().unwrap().status,rt.status);
+            assert_eq!(s.persisted.as_ref().unwrap().pending.is_some(),pending);
+            if matches!(outcome,WriteOutcome::LostResponse|WriteOutcome::Rejected)||lookup_error.is_some(){
+                assert!(s.events.iter().any(|e|e=="ddns_error"));
+            }
+            assert_eq!(io.permits.available_permits(),1);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_durable_intent_keeps_same_cloud_permit_until_provider_write() {
+        let c=fixture(Family::Ipv4);
+        let io=Fake::new("192.168.1.5","192.168.1.4","A");
+        io.state.lock().unwrap().block_intent_commit=true;
+        let mut rt=Runtime::default();
+        let (result,())=tokio::join!(reconcile(&io,"site",&c,&mut rt,true),async {
+            tokio::time::timeout(Duration::from_secs(2),io.persist_entered.notified()).await
+                .expect("durable intent save was not reached");
+            assert!(io.permits.try_acquire().is_err(),"intent save must retain the cloud permit");
+            assert!(io.state.lock().unwrap().writes.is_empty());
+            assert!(io.state.lock().unwrap().persisted.is_none());
+            io.persist_resume.notify_one();
+        });
+        result.unwrap();
+        let s=io.state.lock().unwrap();
+        assert_eq!(s.writes,["192.168.1.5"]);
+        assert_eq!(s.persisted.as_ref().unwrap().pending.as_ref().unwrap().request_id,"mock-accepted");
+        assert_eq!(io.permits.available_permits(),1);
+    }
+
+    #[tokio::test]
+    async fn failed_terminal_save_preserves_durable_intent_without_replaying_write() {
+        let c=fixture(Family::Ipv4);
+        let io=Fake::new("192.168.1.5","192.168.1.4","A");
+        io.state.lock().unwrap().fail_terminal_commit=true;
+        let mut rt=Runtime::default();
+        assert!(reconcile(&io,"site",&c,&mut rt,true).await.is_err());
+        assert_eq!(io.permits.available_permits(),1);
+        let mut restarted={
+            let mut s=io.state.lock().unwrap();
+            assert_eq!(s.writes,["192.168.1.5"]);
+            let durable=s.persisted.clone().unwrap();
+            assert_eq!(durable.pending.as_ref().unwrap().to,"192.168.1.5");
+            assert!(durable.pending.as_ref().unwrap().request_id.is_empty());
+            s.fail_terminal_commit=false;
+            durable
+        };
+        io.advance(CONFIRM_POLL);
+        reconcile(&io,"site",&c,&mut restarted,true).await.unwrap();
+        assert!(restarted.pending.is_none());
+        assert_eq!(restarted.status,"ddns_synced");
+        let s=io.state.lock().unwrap();
+        assert_eq!(s.writes,["192.168.1.5"]);
+        assert!(s.events.iter().any(|e|e=="ddns_confirmed"));
     }
 
     #[tokio::test]
