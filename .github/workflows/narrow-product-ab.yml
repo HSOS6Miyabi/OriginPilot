@@ -27,10 +27,12 @@ jobs:
           test "$(git -C scalar-baseline rev-parse HEAD)" = 6d41ae18f07e5d2b2cc627446f5575576a7f8ef4
           cp tests/native-ts-ci/narrow_product_ab.rs scalar-baseline/tests/native-ts-ci/narrow_product_ab.rs
           printf '\n#[cfg(test)]\n#[path="../tests/native-ts-ci/narrow_product_ab.rs"]\nmod narrow_product_ab;\n' >> scalar-baseline/src/db.rs
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/scalar-product-target"
           export CARGO_INCREMENTAL=0
+          # Separate target directories prevent identical package/version
+          # fingerprints from reusing the other arm's native test executable.
           for arm in base narrow; do
             work="$PWD"; if [ "$arm" = base ]; then work="$PWD/scalar-baseline"; fi
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/scalar-product-target-$arm"
             (cd "$work" && cargo test --release --locked --no-run --message-format=json) > "$RUNNER_TEMP/scalar-$arm-build.jsonl"
             python3 - "$arm" <<'PY'
           import json,os,pathlib,shutil,sys
@@ -45,6 +47,14 @@ jobs:
           shutil.copy2(artifacts[0],root/f"scalar-{arm}-tests")
           PY
           done
+          "$RUNNER_TEMP/scalar-base-tests" --list > "$RUNNER_TEMP/scalar-base-list.txt"
+          "$RUNNER_TEMP/scalar-narrow-tests" --list > "$RUNNER_TEMP/scalar-narrow-list.txt"
+          for arm in base narrow; do
+            grep -Fx 'db::narrow_product_ab::scalar_product_native_ab: test' "$RUNNER_TEMP/scalar-$arm-list.txt"
+          done
+          if grep -F 'db::scalar_migration_tests::scalar_migration_' "$RUNNER_TEMP/scalar-base-list.txt"; then exit 4; fi
+          grep -Fx 'db::scalar_migration_tests::scalar_migration_rejects_invalid_history_and_preserves_chunks_rows_api_and_atomic_writes: test' "$RUNNER_TEMP/scalar-narrow-list.txt"
+          if cmp -s "$RUNNER_TEMP/scalar-base-tests" "$RUNNER_TEMP/scalar-narrow-tests"; then exit 5; fi
       - name: Run disposable Timescale migration and balanced native Rust workload
         shell: bash
         run: |
