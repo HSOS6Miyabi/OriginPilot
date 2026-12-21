@@ -25,8 +25,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C scalar-baseline rev-parse HEAD)" = 6d41ae18f07e5d2b2cc627446f5575576a7f8ef4
-          cp tests/narrow_product_ab.rs scalar-baseline/tests/narrow_product_ab.rs
-          printf '\n#[cfg(test)]\n#[path="../tests/narrow_product_ab.rs"]\nmod narrow_product_ab;\n' >> scalar-baseline/src/db.rs
+          cp tests/native-ts-ci/narrow_product_ab.rs scalar-baseline/tests/native-ts-ci/narrow_product_ab.rs
+          printf '\n#[cfg(test)]\n#[path="../tests/native-ts-ci/narrow_product_ab.rs"]\nmod narrow_product_ab;\n' >> scalar-baseline/src/db.rs
           export CARGO_TARGET_DIR="$RUNNER_TEMP/scalar-product-target"
           export CARGO_INCREMENTAL=0
           for arm in base narrow; do

@@ -749,5 +749,5 @@ pub(crate) async fn test_db()->Db {
 #[path="db_scalar_migration_tests.rs"]
 mod scalar_migration_tests;
 #[cfg(test)]
-#[path="../tests/narrow_product_ab.rs"]
+#[path="../tests/native-ts-ci/narrow_product_ab.rs"]
 mod narrow_product_ab;
