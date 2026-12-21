@@ -1,0 +1,39 @@
+name: OriginPilot retention whole-chunk synthetic cost (no release)
+on:
+  push:
+    branches: [dot/verify-op-retention-chunks-6b40dac]
+permissions:
+  contents: read
+jobs:
+  isolated-cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned native fixture dependency
+        run: python -m pip install 'psycopg[binary]==3.2.9'
+      - name: Compare released retention on isolated synthetic TimescaleDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="op-retention-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          pass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          docker run -d --name "$name" --publish 127.0.0.1::5432 --cpus 4 --memory 8g --shm-size 256m \
+            -e POSTGRES_PASSWORD="$pass" -e TIMESCALEDB_TELEMETRY=off \
+            timescale/timescaledb:2.32.3-pg18@sha256:4deb92527e98e7d694a5726f8a667d9ab40f04f8e38c3dc7f8c778f5cad430e9 \
+            -c shared_preload_libraries=timescaledb,pg_stat_statements -c track_io_timing=on >/dev/null
+          trap 'docker rm -f -v "$name" >/dev/null' EXIT
+          for i in $(seq 1 60); do
+            docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d postgres && break
+            sleep 1
+          done
+          docker exec "$name" pg_isready -h 127.0.0.1 -U postgres -d postgres
+          port="$(docker port "$name" 5432/tcp)"; port="${port##*:}"
+          OP_RETENTION_FIXTURE=isolated-ci OP_RETENTION_FIXTURE_DSN="postgresql://postgres:$pass@127.0.0.1:$port/postgres" \
+            python -u tests/retention_chunk_ab.py
