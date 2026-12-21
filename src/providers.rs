@@ -487,6 +487,7 @@ fn check_observed_ports(config:&Config,obs:&Observed)->Result<()>{
 pub async fn read(client: &Client, config: &Config, creds: &Credentials) -> Result<Observed> {
     creds.validate_for(config.provider)?;
     let observed=match config.provider {
+        Provider::Standalone => anyhow::bail!("纯监视实例不访问云平台"),
         Provider::Edgeone => {
             let v = tencent(client,creds,"DescribeAccelerationDomains",json!({"ZoneId":config.zone_id,"Filters":[{"Name":"domain-name","Values":[config.domain],"Fuzzy":false}],"Limit":20})).await?;
             let origin = edgeone_origin(config,&v)?;
@@ -531,6 +532,7 @@ pub async fn write(client: &Client, config: &Config, creds: &Credentials, target
         ensure!(config.provider.dns_only()&&config.ddns.as_ref().is_some_and(|d|target.parse().is_ok_and(|ip|d.accepts(ip)))&&config.dns_type()==Some(observed.record_type.as_str()),"DDNS 目标地址与记录类型不符");
     }else{ensure!(config.by_target(target).is_some(),"目标源站不在配置列表中");}
     match config.provider {
+        Provider::Standalone => anyhow::bail!("纯监视实例不访问云平台"),
         Provider::Edgeone => {
             if config.origin_mode.native() {return eo_groups::write(client,config,creds,target,observed).await;}
             let body=edgeone_payload(config,target,observed)?;

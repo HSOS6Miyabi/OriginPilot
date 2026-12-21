@@ -260,8 +260,8 @@ def main():
             if screenshot_dir:isolated.screenshot(path=str(pathlib.Path(screenshot_dir)/f'legacy-isolated-{width}.png'))
         page.set_viewport_size({'width':1440,'height':1000})
         unavailable.clear();page.get_by_role('button',name='刷新统计').click();expect(isolated).to_have_count(0)
-        page.get_by_role('button',name='暂停',exact=True).click();expect(page.get_by_role('button',name='启用',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
-        page.get_by_role('button',name='启用',exact=True).click();expect(page.get_by_role('button',name='暂停',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
+        page.get_by_role('button',name='暂停监视',exact=True).click();expect(page.get_by_role('button',name='恢复监视',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
+        page.get_by_role('button',name='恢复监视',exact=True).click();expect(page.get_by_role('button',name='暂停监视',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
         page.get_by_role('button',name='监控报告').click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();expect(page.get_by_role('heading',name='响应时间趋势 (ms)')).to_be_visible();expect(page.get_by_text('● 不可用，切换条件未满足',exact=True)).to_be_visible();assert page.locator('.cell').count()>0
         expect(page.locator('.detail-table')).to_contain_text('X-Maintenance ≠ true')
         assert page.evaluate("""() => {
@@ -422,9 +422,17 @@ def main():
         expect(form.locator('[data-origin="0"] > .fields [name=target]')).to_have_count(0)
         first=form.locator('[data-group-drag]').first.get_attribute('data-group-drag')
         second=form.locator('[data-group-drag]').nth(1).get_attribute('data-group-drag')
-        form.locator(f'[data-group-drag="{second}"]').drag_to(form.locator('[data-drop-before="1"]'))
+        def drag_visible(source,target):
+            # The real editor now scrolls independently with a sticky header
+            # and save bar. Scroll the target into view before pointer-down so
+            # native dragging is not cancelled by Playwright scrolling mid-drag.
+            target.scroll_into_view_if_needed()
+            hits=page.evaluate("""([a,b])=>[a,b].map(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})""",[source.element_handle(),target.element_handle()])
+            assert hits==[True,True],hits
+            source.drag_to(target)
+        drag_visible(form.locator(f'[data-group-drag="{second}"]'),form.locator('[data-drop-before="1"]'))
         expect(form.locator('[data-group-drag]').first).to_have_attribute('data-group-drag',second)
-        form.locator(f'[data-group-drag="{first}"]').drag_to(form.locator('[data-drop-same="1"]'))
+        drag_visible(form.locator(f'[data-group-drag="{first}"]'),form.locator('[data-drop-same="1"]'))
         expect(form.locator('[data-priority-value]').first).to_have_value('1')
         expect(form.locator('[data-priority-value]').nth(1)).to_have_value('1')
         capture_modal(page,'local-group-priority.png')

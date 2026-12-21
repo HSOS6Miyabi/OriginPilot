@@ -60,7 +60,7 @@ def start(binary,root,url,session,passwords,site,legacy_id):
                     assert [s["id"] for s in data["sites"]]==[site]
                     assert len(data["unavailable_sites"])==1
                     diag=data["unavailable_sites"][0]
-                    assert (diag["id"],diag["provider"],diag["reason"])==(legacy_id,"standalone","unknown_provider")
+                    assert (diag["id"],diag["provider"],diag["reason"])==(legacy_id,"future-legacy","unknown_provider")
                     assert "legacy-envelope-not-real" not in json.dumps(diag) and "fixture_unknown_extra" not in json.dumps(diag)
                     endpoint=f"http://127.0.0.1:{port}/api/login"
                     for username,password,wanted in passwords:
@@ -129,7 +129,7 @@ def exercise(binary, url, root, copied_business):
     # provider mapping. Prove an already-invalid value remains unchanged and
     # cannot hide the adjacent legal site after actual app startup/restart.
     legacy_id="fixture-legacy"
-    legacy=json.loads(config);legacy["provider"]="standalone";legacy["name"]="旧配置保留";legacy["fixture_unknown_extra"]="keep original"
+    legacy=json.loads(config);legacy["provider"]="future-legacy";legacy["name"]="旧配置保留";legacy["fixture_unknown_extra"]="keep original"
     legacy_values=(legacy_id,"standalone:fixture",json.dumps(legacy,ensure_ascii=False,indent=2),
                    "legacy-envelope-not-real",'{"status":"legacy_raw","last_cycle":123}',instant-1)
     legacy_check=(legacy_id,"@public",instant-7,1,0,13,200,"legacy history")

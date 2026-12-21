@@ -2,7 +2,7 @@ use super::*;
 use reqwest::header::{HeaderMap,HeaderValue};
 use std::sync::atomic::{AtomicUsize,Ordering};
 fn condition(kind:ConditionKind)->Condition{Condition{kind,name:"x-maintenance".into(),value:"true".into(),min:500,max:599,milliseconds:1000}}
-pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,ddns:None,allow_overwrite:false,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),dns_record_type:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),upstream_ports:UpstreamPorts::default(),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
+pub(crate) fn config()->Config {Config {name:"test".into(),website:String::new(),domain:"www.example.com".into(),provider:Provider::Edgeone,mode:Mode::Simulation,ddns:None,allow_overwrite:false,origin_mode:OriginMode::Direct,origin_group_id:String::new(),enabled:true,zone_id:"zone-test".into(),record_id:String::new(),dns_record_type:String::new(),region:"cn-hangzhou".into(),origin_host:String::new(),representative:String::new(),public_url:String::new(),public_target:String::new(),interval:5,timeout:2,failure_count:2,recovery_count:2,recovery_seconds:10,dwell_seconds:10,retry_seconds:10,confirm_seconds:30,origins:(0..3).map(|i|Origin{id:id(),name:format!("P{}",i+1),target:format!("192.0.2.{}",i+1),upstream_ports:UpstreamPorts::default(),health_url:"http://127.0.0.1:1/health".into(),members:vec![],min_healthy:1,priority:None,connect_mode:ConnectionMode::Direct,connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:299,body_contains:String::new(),failure_conditions:vec![condition(ConditionKind::HttpStatusOrTransport),condition(ConditionKind::HeaderNotEqualsOrNoResponse)]}).collect()}}
 fn sample(ts:i64,ok:bool,eligible:bool)->Sample{Sample{ts,ok,eligible,latency:12,status_code:if ok{200}else{503},detail:String::new(),conditions:vec![]}}
 fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.health.entry(cfg.origins[i].id.clone()).or_default().observe(sample(ts,ok,eligible),cfg);}
 #[test]fn all_conditions_are_required(){let c=config();let o=&c.origins[0];let mut h=HeaderMap::new();h.insert("x-maintenance",HeaderValue::from_static("true"));let result=engine::evaluate(o,503,Some(&h),b"",false,false,false,20,"503".into());assert!(!result.ok&&!result.eligible);assert_eq!(result.conditions,vec![true,false]);let result=engine::evaluate(o,503,Some(&HeaderMap::new()),b"",false,false,false,20,"503".into());assert!(!result.ok&&result.eligible);let result=engine::evaluate(o,0,None,b"",false,false,true,20,"timeout".into());assert!(result.eligible);let result=engine::evaluate(o,200,Some(&HeaderMap::new()),b"",false,false,false,20,"200".into());assert!(result.ok&&!result.eligible);}
@@ -518,7 +518,7 @@ async fn legacy_unknown_provider_isolated_without_rebinding_or_losing_history(){
     for (i,mode) in ["monitor","automatic"].into_iter().enumerate(){
         let id=id();
         let mut old=serde_json::to_value(config()).unwrap();
-        old["provider"]=serde_json::json!("standalone");
+        old["provider"]=serde_json::json!(if i==0{"future-legacy"}else{"standalone"});
         old["mode"]=serde_json::json!(mode);
         old["name"]=serde_json::json!(format!("Legacy fixture {i}"));
         old["historical_unknown_field"]=serde_json::json!("keep exactly");
@@ -536,7 +536,7 @@ async fn legacy_unknown_provider_isolated_without_rebinding_or_losing_history(){
     let a_inventory=db.inventory_owned("alice").await.unwrap();
     assert_eq!(a_inventory.sites.len(),2);
     assert_eq!(a_inventory.unavailable.len(),2);
-    assert!(a_inventory.unavailable.iter().all(|s|unknown_ids.contains(&s.id)&&s.reason=="unknown_provider"&&s.provider.as_deref()==Some("standalone")));
+    assert!(a_inventory.unavailable.iter().all(|s|unknown_ids.contains(&s.id)&&matches!((s.provider.as_deref(),s.reason),(Some("future-legacy"),"unknown_provider")|(Some("standalone"),"invalid_config"))));
     let json=serde_json::to_string(&a_inventory.unavailable).unwrap();
     assert!(!json.contains("synthetic-envelope")&&!json.contains("historical_unknown_field")&&!json.contains("legacy_unknown"));
     let other=db.inventory_owned("bob").await.unwrap();
@@ -577,4 +577,129 @@ async fn legacy_unknown_provider_isolated_without_rebinding_or_losing_history(){
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM op_checks c JOIN op_sites s ON s.id=c.site_id WHERE s.resource_key LIKE 'standalone:fixture-%'").fetch_one(&db.pool).await.unwrap(),2);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM op_events e JOIN op_sites s ON s.id=e.site_id WHERE s.resource_key LIKE 'standalone:fixture-%'").fetch_one(&db.pool).await.unwrap(),2);
     listener.abort();
+}
+
+
+#[tokio::test]
+async fn revo_standalone_persisted_homepage_and_incident_lifecycle(){
+    let db=crate::db::test_db().await;
+    let mut cfg=config();cfg.provider=Provider::Standalone;cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+    cfg.public_url=format!("https://{}/",cfg.domain);cfg.origins.truncate(1);
+    cfg.origins[0].target=cfg.domain.clone();cfg.origins[0].health_url=cfg.public_url.clone();
+    cfg.failure_count=2;cfg.recovery_count=2;
+    cfg.validate(&Credentials::default()).unwrap();
+    let site_id=id();
+    let initial=now()-30;
+    let mut runtime=Runtime::default();runtime.public=Some(sample(initial,false,true));
+    let seed=Site{id:site_id.clone(),config:cfg.clone(),runtime:runtime.clone(),has_credentials:false};
+    db.create(&seed,"").await.unwrap();
+    // Only a disposable synthetic legacy row. No live endpoint or secret.
+    let mut legacy=serde_json::to_value(&runtime).unwrap();
+    for field in ["public_health","public_incident","last_public_failure"]{legacy.as_object_mut().unwrap().remove(field);}
+    let mut original=serde_json::to_value(&cfg).unwrap();
+    original["legacy_extension"]=serde_json::json!({"keep":true});
+    let raw_config=serde_json::to_string_pretty(&original).unwrap();
+    let opaque="synthetic-not-a-real-envelope";
+    sqlx::query("UPDATE op_sites SET config=$1,secret=$2,runtime=$3 WHERE id=$4").bind(&raw_config).bind(opaque).bind(serde_json::to_string(&legacy).unwrap()).bind(&site_id).execute(&db.pool).await.unwrap();
+    let db_before:(String,String,String)=sqlx::query_as("SELECT config,secret,resource_key FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    let (s,projected)=db.get_owned(&site_id,"admin").await.unwrap().unwrap();
+    assert!(projected.is_empty()&&!s.has_credentials&&s.runtime.public_incident);
+    assert!(s.runtime.public_health.last.is_none(),"legacy incident latch must not invent prior consecutive samples");
+    assert_eq!(s.runtime.last_public_failure.as_ref().unwrap().ts,initial);
+    assert!(db.inventory_owned("admin").await.unwrap().sites.iter().any(|s|s.id==site_id));
+    db.reset_runtime().await.unwrap();
+    let (mut s,empty)=db.get(&site_id).await.unwrap().unwrap();
+    assert!(empty.is_empty()&&s.runtime.public_incident&&s.runtime.health.is_empty());
+    assert_eq!(s.runtime.last_public_failure.as_ref().unwrap().ts,initial);
+    assert!(s.runtime.observe_public(&sample(initial+1,true,false),&cfg).is_none());
+    assert!(s.runtime.observe_public(&sample(initial+1,true,false),&cfg).is_none());
+    let kind=s.runtime.observe_public(&sample(initial+2,true,false),&cfg).unwrap();assert_eq!(kind,"public_up");
+    let event=Event::new(&site_id,kind,"synthetic recovery");
+    db.commit(&site_id,&s.runtime,&[("@public".into(),sample(initial+2,true,false))],&[event]).await.unwrap();
+    db.reset_runtime().await.unwrap();
+    let (mut after,_)=db.get(&site_id).await.unwrap().unwrap();
+    assert!(!after.runtime.public_incident);
+    assert_eq!(after.runtime.last_public_failure.as_ref().unwrap().ts,initial);
+    assert!(after.runtime.observe_public(&sample(initial+3,true,false),&cfg).is_none());
+    assert_eq!(db.report_between(&site_id,initial-1,now()+1).await.unwrap().events.iter().filter(|e|e.kind=="public_up").count(),1);
+    let db_after:(String,String,String)=sqlx::query_as("SELECT config,secret,resource_key FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(db_before,db_after);
+    assert!(db.update_standalone(&after).await.is_err(),"typed edit must not erase unknown extensions");
+    after.config.enabled=false;after.runtime.status="paused".into();
+    db.toggle_standalone(&after).await.unwrap();
+    let (mut reenabled,_)=db.get(&site_id).await.unwrap().unwrap();
+    reenabled.config.enabled=true;reenabled.runtime.reset_observations();
+    db.toggle_standalone(&reenabled).await.unwrap();
+    let (changed,secret,key):(String,String,String)=sqlx::query_as("SELECT config,secret,resource_key FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&changed).unwrap(),original);
+    assert_eq!(secret,opaque);assert_eq!(key,db_before.2);
+    let (final_site,_)=db.get(&site_id).await.unwrap().unwrap();
+    assert!(!final_site.runtime.public_incident&&final_site.runtime.last_public_failure.is_none());
+}
+
+#[tokio::test]
+async fn revo_standalone_probe_one_physical_loopback_sample(){
+    // The persisted strict HTTPS-homepage shape has its own model/DB tests.
+    // This fixture tests only one physical prober invocation, on a local HTTP
+    // listener with synthetic values, not a real domain or external TLS route.
+    let calls=Arc::new(AtomicUsize::new(0));
+    let route=axum::Router::new().route("/",axum::routing::get({let calls=calls.clone();move||{
+        calls.fetch_add(1,Ordering::SeqCst);async{StatusCode::OK}
+    }}));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr=listener.local_addr().unwrap();
+    let task=tokio::spawn(async move{axum::serve(listener,route).await.unwrap()});
+    let mut c=config();c.provider=Provider::Standalone;c.mode=Mode::Monitor;c.zone_id.clear();
+    c.origins.truncate(1);c.origins[0].target=c.domain.clone();
+    c.public_url=format!("https://{}/",c.domain);c.origins[0].health_url=c.public_url.clone();
+    c.validate(&Credentials::default()).unwrap();
+    let mut synthetic=c.clone();
+    synthetic.origins[0].target=addr.ip().to_string();
+    synthetic.origins[0].health_url=format!("http://{addr}/");
+    synthetic.public_url=synthetic.origins[0].health_url.clone();
+    let prober=engine::Prober::new().unwrap();
+    let rows=prober.check_site(&synthetic).await;
+    assert_eq!(calls.load(Ordering::SeqCst),1);
+    assert!(rows[0].1.ok);
+    if crate::features::enabled("public_monitor"){
+        assert_eq!(rows.len(),2);assert_eq!(rows[1].0.id,"@public");
+        assert_eq!(serde_json::to_value(&rows[0].1).unwrap(),serde_json::to_value(&rows[1].1).unwrap());
+    }else{assert_eq!(rows.len(),1);}
+    task.abort();
+}
+
+
+#[tokio::test]
+async fn standalone_failure_history_limits_unique_stream_before_limit(){
+    let db=crate::db::test_db().await;
+    let mut cfg=config();cfg.provider=Provider::Standalone;cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+    cfg.public_url=format!("https://{}/",cfg.domain);cfg.origins.truncate(1);
+    cfg.origins[0].target=cfg.domain.clone();cfg.origins[0].health_url=cfg.public_url.clone();
+    cfg.validate(&Credentials::default()).unwrap();
+    let origin=cfg.origins[0].id.clone();
+    let pure=Site{id:id(),config:cfg,runtime:Runtime::default(),has_credentials:false};
+    let regular=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&pure,"").await.unwrap();db.create(&regular,"").await.unwrap();
+    let since=1_700_000_000i64;
+    // Deliberately represent 35 physical observations with both display
+    // streams, plus two out-of-window failures and one additional out-of-window success.
+    for stream in [&origin[..],"@public"]{
+        sqlx::query("INSERT INTO op_checks SELECT $1,$2,$3::bigint+j,0,1,10,502,'synthetic failure' FROM generate_series(-1,35) j")
+            .bind(&pure.id).bind(stream).bind(since).execute(&db.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO op_checks VALUES($1,$2,$3,1,0,5,200,'synthetic good')")
+        .bind(&pure.id).bind(&origin).bind(since+40).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO op_checks SELECT $1,'ordinary-origin',$2::bigint+j,0,1,10,502,'synthetic failure' FROM generate_series(-1,35) j")
+        .bind(&regular.id).bind(since).execute(&db.pool).await.unwrap();
+    let selected=if crate::features::enabled("public_monitor"){"@public"}else{&origin};
+    for (id,stream) in [(&pure.id,selected),(&regular.id,"ordinary-origin")]{
+        let result=db.report_between(id,since,since+35).await.unwrap();
+        assert_eq!(result.failures.len(),30);
+        assert!(result.failures.iter().all(|s|s.origin_id==stream));
+        assert_eq!(result.failures.first().unwrap().ts,since+34);
+        assert_eq!(result.failures.last().unwrap().ts,since+5);
+    }
+    let retained:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1")
+        .bind(&pure.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(retained,75,"do not rewrite or delete the original display mirrors or out-of-window history");
 }

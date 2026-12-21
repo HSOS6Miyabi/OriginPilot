@@ -10,7 +10,7 @@ pub fn id() -> String { Uuid::new_v4().to_string() }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny, CloudflareDns, Dnspod, AlibabaDns, Route53 }
+pub enum Provider { Standalone, Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny, CloudflareDns, Dnspod, AlibabaDns, Route53 }
 impl Provider {
     pub fn token_auth(self)->bool { matches!(self,Self::Cloudflare|Self::CloudflareDns|Self::Bunny) }
     pub fn dns_only(self)->bool { matches!(self,Self::CloudflareDns|Self::Dnspod|Self::AlibabaDns|Self::Route53) }
@@ -114,6 +114,7 @@ pub struct Config {
     #[serde(default,skip_serializing_if="String::is_empty")] pub dns_record_type: String,
     #[serde(default = "default_region")] pub region: String,
     #[serde(default)] pub origin_host: String,
+    #[serde(default,skip_serializing_if="String::is_empty")] pub representative: String,
     #[serde(default)] pub public_url: String,
     #[serde(default)] pub public_target: String,
     pub interval: u64,
@@ -131,7 +132,8 @@ fn default_region() -> String { "cn-hangzhou".into() }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Credentials { pub access_id: String, pub secret_key: String }
 impl Credentials {
-    pub fn validate_for(&self,provider:Provider)->Result<()> {
+    pub fn validate_for(&self,provider:Provider)->Result<()>{
+        ensure!(provider!=Provider::Standalone,"纯监视没有云端凭据");
         ensure!(!self.secret_key.is_empty()&&self.secret_key.len()<=512,"请输入有效的云平台密钥或 API Token");
         if provider.token_auth() {
             ensure!(self.access_id.is_empty(),"此平台仅需要 API Token");
@@ -253,6 +255,7 @@ impl Config {
     }
     pub fn resource_key(&self) -> String {
         match self.provider {
+            Provider::Standalone => format!("standalone:{}",self.domain),
             Provider::Edgeone => format!("eo:{}:{}", self.zone_id, self.domain.to_ascii_lowercase()),
             Provider::Esa => format!("esa:{}:{}", self.region, self.record_id),
             Provider::TencentCdn => format!("tencent-cdn:{}", self.domain.to_ascii_lowercase()),
@@ -270,6 +273,17 @@ impl Config {
             Provider::HuaweiCdn => format!("huawei-cdn:{}",self.domain),
             Provider::Bunny => format!("bunny:{}",self.record_id),
         }
+    }
+    pub fn standalone_shape(&self)->bool{
+        self.provider==Provider::Standalone&&self.mode==Mode::Monitor&&self.origin_mode==OriginMode::Direct
+            &&self.origins.len()==1&&self.ddns.is_none()&&!self.allow_overwrite
+            &&self.zone_id.is_empty()&&self.record_id.is_empty()&&self.dns_record_type.is_empty()
+            &&self.origin_group_id.is_empty()&&self.origin_host.is_empty()&&self.public_target.is_empty()
+            &&self.representative.is_empty()
+            &&self.public_url==format!("https://{}/",self.domain)
+            &&self.origins.iter().all(|o|o.target==self.domain&&o.health_url==self.public_url
+                &&o.connect_mode==ConnectionMode::Direct&&o.connect_ip.is_empty()&&o.host_header.is_empty()
+                &&o.members.is_empty()&&o.upstream_ports.is_empty()&&o.priority.is_none())
     }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
         self.name = self.name.trim().to_owned();
@@ -305,9 +319,15 @@ impl Config {
         ensure!(self.recovery_seconds <= 86400 && self.dwell_seconds <= 86400, "恢复确认和回切等待不得超过 86400 秒");
         ensure!((10..=3600).contains(&self.retry_seconds), "API 重试间隔应为 10–3600 秒");
         ensure!((15..=3600).contains(&self.confirm_seconds), "配置确认等待应为 15–3600 秒");
-        if self.mode!=Mode::Ddns{ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");}
+        if self.provider==Provider::Standalone {
+            ensure!(self.standalone_shape(),"纯监视只支持一个 HTTPS 首页检查地址且无云端绑定");
+            let o=&self.origins[0];
+            ensure!(credentials.access_id.is_empty() && credentials.secret_key.is_empty() && self.public_target.is_empty() && self.origin_host.is_empty(),"纯监视无需云凭据或回源设置");
+            ensure!(self.public_url==format!("https://{}/",self.domain) && o.target==self.domain && o.health_url==self.public_url && o.connect_mode==ConnectionMode::Direct && o.connect_ip.is_empty() && o.host_header.is_empty(),"请直接检查 HTTPS 首页");
+        } else if self.mode!=Mode::Ddns{ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");}
         ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "回源 Host 必须为域名或 IP");
         match self.provider {
+            Provider::Standalone => {},
             Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
             Provider::Esa => {
                 let record=self.record_id.parse::<i64>().ok().filter(|n|*n>0).ok_or_else(||anyhow::anyhow!("请输入 ESA RecordId（正整数）"))?;
@@ -406,7 +426,7 @@ impl Config {
                 group.health_url.clear();group.connect_ip.clear();group.host_header.clear();group.body_contains.clear();group.failure_conditions.clear();
             }
             self.origins.sort_by_key(|g|g.priority.unwrap_or(1));
-        }else{for o in &mut self.origins {validate_origin(o,&self.domain,&mut ids,&mut targets,&mut checks)?;}}
+        }else{for o in &mut self.origins {validate_origin(o,if self.provider==Provider::Standalone {""} else {&self.domain},&mut ids,&mut targets,&mut checks)?;}}
         if !self.public_target.is_empty() {ensure!(!targets.contains(&self.public_target),"CDN 检查地址不得与源站地址相同");}
         if self.provider==Provider::Cloudfront {
             ensure!(self.managed_origins().all(|o|is_domain(&o.target)),"CloudFront 自定义源站必须使用域名");
@@ -613,6 +633,9 @@ pub struct Runtime {
     pub observed_target: String,
     pub health: HashMap<String, Health>,
     pub public: Option<Sample>,
+    pub last_public_failure: Option<Sample>,
+    pub public_health: Health,
+    pub public_incident: bool,
     pub last_cycle: i64,
     pub last_switch: i64,
     pub last_attempt: i64,
@@ -632,14 +655,56 @@ pub struct Runtime {
     pub dns_missing: bool,
 }
 impl Runtime {
+    pub fn standalone_unbound(&self)->bool{
+        self.pending.is_none()&&self.dns_record_id.is_none()&&self.pending_dns_record_id.is_none()
+            &&self.pending_dns_ttl.is_none()&&self.dns_creation_target.is_none()&&!self.dns_missing
+    }
+    pub fn observe_public(&mut self,sample:&Sample,cfg:&Config)->Option<&'static str>{
+        if self.public.as_ref().is_some_and(|s|s.ts>=sample.ts){return None;}
+        if !sample.ok {self.last_public_failure=Some(sample.clone());}
+        self.public=Some(sample.clone());
+        let mut observation=sample.clone();
+        observation.eligible=!sample.ok;
+        self.public_health.observe(observation,cfg);
+        if !self.public_incident && self.public_health.failed(cfg,sample.ts){
+            self.public_incident=true;
+            return Some("public_down");
+        }
+        if self.public_incident && self.public_health.ready(cfg,sample.ts,false){
+            self.public_incident=false;
+            return Some("public_up");
+        }
+        None
+    }
     pub fn reset_observations(&mut self) {
-        self.health.clear(); self.public=None; self.last_cycle=0;
+        self.public_health=Health::default(); self.public_incident=false;
+        self.health.clear(); self.public=None; self.last_public_failure=None; self.last_cycle=0;
         self.last_cloud=0; self.last_cloud_attempt=0; self.cloud_error.clear(); self.dns_missing=false;
         self.status=if self.pending.is_some(){"switching"}else{"waiting"}.into();
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision { Stay, NoHealthy, Wait, Switch(String) }
+
+#[test]
+fn public_alerts_require_consecutive_observations(){
+    let mut cfg=crate::tests::config();
+    cfg.failure_count=3;cfg.recovery_count=3;cfg.interval=60;
+    let mut rt=Runtime::default();
+    let mut check=|ts,ok|rt.observe_public(&Sample{ts,ok,..Default::default()},&cfg);
+    for (ts,ok) in [(1,false),(61,true),(121,false),(121,false),(181,false)]{
+        assert_eq!(check(ts,ok),None);
+    }
+    assert_eq!(check(241,false),Some("public_down"));
+    for (ts,ok) in [(301,false),(361,true),(421,false),(481,true),(541,true)]{
+        assert_eq!(check(ts,ok),None);
+    }
+    assert_eq!(check(601,true),Some("public_up"));
+    assert_eq!(check(661,true),None);
+    assert_eq!(check(721,false),None);
+    assert_eq!(check(1201,false),None);
+    assert_eq!(check(1261,false),None);
+}
 
 fn ready_member<'a>(group:&'a Origin,config:&Config,runtime:&Runtime,t:i64,stable:bool)->Option<&'a Origin>{
     group.members.iter().find(|o|runtime.health.get(&o.id).is_some_and(|h|h.ready(config,t,stable)))
@@ -732,6 +797,21 @@ mod group_selection_tests {
     use super::*;
     use rand::{SeedableRng,rngs::StdRng};
 
+    #[test]
+    fn standalone_only_monitors_one_https_endpoint(){
+        let mut cfg=crate::tests::config();
+        cfg.provider=Provider::Standalone;
+        cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+        cfg.public_url=format!("https://{}/",cfg.domain);
+        cfg.origins.truncate(1);
+        cfg.origins[0].health_url=cfg.public_url.clone();
+        cfg.origins[0].target=cfg.domain.clone();
+        cfg.origins[0].failure_conditions=default_conditions();
+        cfg.validate(&Credentials::default()).unwrap();
+        let mut invalid=cfg.clone();invalid.origins[0].health_url.push_str("extra");assert!(invalid.validate(&Credentials::default()).is_err());
+        cfg.mode=Mode::Automatic;
+        assert!(cfg.validate(&Credentials::default()).is_err());
+    }
     fn local_config()->Config {
         let mut cfg=crate::tests::config();
         cfg.origin_mode=OriginMode::LocalGroup;

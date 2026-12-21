@@ -102,6 +102,7 @@ pub async fn discover(client:&Client,i:&DiscoverInput,c:&Credentials)->Result<Va
     let (pnum,size)=page_number_and_size(i.provider,&i.scope,offset)?;
     let mut groups=Vec::new();let mut group_next=None;
     match i.provider{
+        Provider::Standalone => anyhow::bail!("纯监视实例不访问云平台"),
         Provider::Dnspod|Provider::AlibabaDns|Provider::Route53=>unreachable!("DNS discovery dispatched above"),
         Provider::Edgeone=>{
             if i.scope.is_empty(){
