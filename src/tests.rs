@@ -667,3 +667,39 @@ async fn revo_standalone_probe_one_physical_loopback_sample(){
     }else{assert_eq!(rows.len(),1);}
     task.abort();
 }
+
+
+#[tokio::test]
+async fn standalone_failure_history_limits_unique_stream_before_limit(){
+    let db=crate::db::test_db().await;
+    let mut cfg=config();cfg.provider=Provider::Standalone;cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+    cfg.public_url=format!("https://{}/",cfg.domain);cfg.origins.truncate(1);
+    cfg.origins[0].target=cfg.domain.clone();cfg.origins[0].health_url=cfg.public_url.clone();
+    cfg.validate(&Credentials::default()).unwrap();
+    let origin=cfg.origins[0].id.clone();
+    let pure=Site{id:id(),config:cfg,runtime:Runtime::default(),has_credentials:false};
+    let regular=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&pure,"").await.unwrap();db.create(&regular,"").await.unwrap();
+    let since=1_700_000_000i64;
+    // Deliberately represent 35 physical observations with both display
+    // streams, plus two out-of-window failures and one additional out-of-window success.
+    for stream in [&origin[..],"@public"]{
+        sqlx::query("INSERT INTO op_checks SELECT $1,$2,$3::bigint+j,0,1,10,502,'synthetic failure' FROM generate_series(-1,35) j")
+            .bind(&pure.id).bind(stream).bind(since).execute(&db.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO op_checks VALUES($1,$2,$3,1,0,5,200,'synthetic good')")
+        .bind(&pure.id).bind(&origin).bind(since+40).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO op_checks SELECT $1,'ordinary-origin',$2::bigint+j,0,1,10,502,'synthetic failure' FROM generate_series(-1,35) j")
+        .bind(&regular.id).bind(since).execute(&db.pool).await.unwrap();
+    let selected=if crate::features::enabled("public_monitor"){"@public"}else{&origin};
+    for (id,stream) in [(&pure.id,selected),(&regular.id,"ordinary-origin")]{
+        let result=db.report_between(id,since,since+35).await.unwrap();
+        assert_eq!(result.failures.len(),30);
+        assert!(result.failures.iter().all(|s|s.origin_id==stream));
+        assert_eq!(result.failures.first().unwrap().ts,since+34);
+        assert_eq!(result.failures.last().unwrap().ts,since+5);
+    }
+    let retained:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1")
+        .bind(&pure.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(retained,75,"do not rewrite or delete the original display mirrors or out-of-window history");
+}

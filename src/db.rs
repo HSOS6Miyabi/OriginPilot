@@ -647,9 +647,25 @@ impl Db {
         let events: Result<Vec<_>> = sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts DESC,id LIMIT 200")
             .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
             .iter().map(event_row).collect();
-        let failures=sqlx::query("SELECT origin_id,ts,latency,status_code,detail FROM op_checks WHERE site_id=$1 AND ts >= $2 AND ts <= $3 AND ok=0 ORDER BY ts DESC,origin_id LIMIT 30")
-            .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
-            .iter().map(|r|Ok(FailedCheck{origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,latency:r.try_get("latency")?,status_code:r.try_get("status_code")?,detail:r.try_get("detail")?})).collect::<Result<Vec<_>>>()?;
+        // A valid single-homepage monitor has two display mirrors of one
+        // physical observation when public monitoring is enabled. Filter the
+        // selected history stream before LIMIT, without touching stored rows.
+        // Unknown/malformed legacy rows retain the original report semantics.
+        let persisted=sqlx::query("SELECT config,runtime FROM op_sites WHERE id=$1")
+            .bind(site).fetch_optional(&self.pool).await?;
+        let selected=persisted.as_ref().and_then(|r|{
+            let (cfg,_)=decode_persisted(r.try_get::<String,_>("config").ok()?.as_str(),r.try_get::<String,_>("runtime").ok()?.as_str()).ok()?;
+            if cfg.provider!=Provider::Standalone{return None}
+            Some(if crate::features::enabled("public_monitor"){"@public".to_owned()}else{cfg.origins.first()?.id.clone()})
+        });
+        let failure_rows=if let Some(origin)=selected{
+            sqlx::query("SELECT origin_id,ts,latency,status_code,detail FROM op_checks WHERE site_id=$1 AND ts >= $2 AND ts <= $3 AND ok=0 AND origin_id=$4 ORDER BY ts DESC,origin_id LIMIT 30")
+                .bind(site).bind(since).bind(until).bind(origin).fetch_all(&self.pool).await?
+        }else{
+            sqlx::query("SELECT origin_id,ts,latency,status_code,detail FROM op_checks WHERE site_id=$1 AND ts >= $2 AND ts <= $3 AND ok=0 ORDER BY ts DESC,origin_id LIMIT 30")
+                .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
+        };
+        let failures=failure_rows.iter().map(|r|Ok(FailedCheck{origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,latency:r.try_get("latency")?,status_code:r.try_get("status_code")?,detail:r.try_get("detail")?})).collect::<Result<Vec<_>>>()?;
         Ok(Report { failures,since,until,bucket_seconds,buckets:buckets?,events:events? })
     }
     pub async fn retention(&self) -> Result<i64> { Ok(sqlx::query_scalar("SELECT retention_days FROM op_settings WHERE id=1").fetch_one(&self.pool).await?) }

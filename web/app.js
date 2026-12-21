@@ -363,11 +363,23 @@ function representativeField(c){
  if(c.representative&&!choices[c.representative])choices[c.representative]='代表网站不可用，请重新选择';
  return select('共享源站检查 · 代表网站','representative',choices,c.representative||'')+'<small>选择后沿用代表网站的源站检查结果，暂停本网站的公网检查。代表网站暂停或结果过期时，本站独立检查源站。各网站分别决定是否切换。</small>';
 }
+function representativeAvailable(c,rep,now=Math.floor(Date.now()/1000)){
+ const x=rep?.config;
+ if(!x?.enabled||x.representative||x.mode==='ddns'||c.mode==='ddns'||c.provider==='standalone'||x.provider!==c.provider||x.zone_id!==c.zone_id||x.origin_mode!==c.origin_mode||x.interval!==c.interval||!c.origins?.length||c.origins.length!==x.origins?.length)return false;
+ const fresh=o=>{
+  const ts=rep.runtime?.health?.[o.id]?.last?.ts;
+  return Number.isFinite(ts)&&now-ts>=0&&now-ts<=c.interval+x.timeout+3;
+ };
+ return c.origins.every(o=>{
+  const r=x.origins.find(r=>r.target===o.target),members=o.members||[],sources=r?.members||[];
+  return !!r&&(o.min_healthy??1)===(r.min_healthy??1)&&members.length===sources.length&&fresh(r)&&members.every(m=>{const source=sources.find(s=>s.target===m.target);return !!source&&fresh(source)});
+ });
+}
 function publicTag(c,r){
  if(c.representative){
   const rep=data.sites.find(s=>s.id===c.representative);
   if(!c.enabled)return statusTag('共享检查已暂停');
-  if(!rep?.config.enabled||rep.config.representative||!rep.runtime.last_cycle||Date.now()/1000-rep.runtime.last_cycle>c.interval+rep.config.timeout+3)return statusTag('代表网站不可用 · 独立检查源站','warn');
+  if(!representativeAvailable(c,rep))return statusTag('代表网站不可用 · 独立检查源站','warn');
   return statusTag('共享源站 · '+rep.config.domain);
  }
  if(!hasFeature('public_monitor'))return statusTag('公网监测已禁用');
@@ -503,7 +515,7 @@ function eventDigest(events){
  return '<div class="feed-head row between"><div class="row"><h2>最近事件 · 24 小时</h2><small>最近 '+events.length+' 条记录 · '+buckets.size+' 组</small></div><div class="row"><button data-action="history-events" '+(hasFeature('reports')?'':'hidden')+'>筛选事件历史</button><select id="feed-kind" aria-label="事件类型"><option value="">全部事件</option>'+[...kinds].map(([k,n])=>'<option value="'+esc(k)+'" '+(k===feedKind?'selected':'')+'>'+esc(eventNames[k]||k)+' · '+n+'</option>').join('')+'</select><button data-action="feed-prev" '+(feedPage?'':'disabled')+'>上一页</button><small>'+(feedPage+1)+' / '+pages+'</small><button data-action="feed-next" '+(feedPage+1<pages?'':'disabled')+'>下一页</button></div></div><div class="feed-grid">'+list.slice(feedPage*12,feedPage*12+12).map(([key,g])=>{
   const e=g[0],s=data.sites.find(x=>x.id===e.site_id);
   const tone=/down|error|timeout/.test(e.kind)?'red':/_up$|confirmed/.test(e.kind)?'green':'blue';
-  return `<details class="feed-item" data-feed="${esc(key)}" ${feedOpen.has(key)?'open':''}><summary><time title="${esc(date(e.ts))}">${new Date(e.ts*1000).toLocaleTimeString('zh-CN',{hour12:false})}</time><b style="color:var(--${tone})">${esc(eventNames[e.kind]||e.kind)}</b><span>${esc(s?.config.name||e.site_id)}</span><small>${g.length} 条 ▾</small></summary><div>${g.map(x=>'<div>'+esc(x.message)+(x.to_origin?' · '+esc(originName(s,x.from_origin))+' → '+esc(originName(s,x.to_origin)):'')+(x.request_id?'<small> '+esc(x.request_id)+'</small>':'')+'</div>').join('')}${s?'<button data-action="view" data-id="'+esc(s.id)+'">监控报告 ↗</button>':''}</div></details>`;
+  return `<details class="feed-item" data-feed="${esc(key)}" ${feedOpen.has(key)?'open':''}><summary><time title="${esc(date(e.ts))}">${new Date(e.ts*1000).toLocaleTimeString('zh-CN',{hour12:false})}</time><b style="color:var(--${tone})">${esc(eventName(e.kind))}</b><span>${esc(s?.config.name||e.site_id)}</span><small>${g.length} 条 ▾</small></summary><div>${g.map(x=>'<div>'+esc(x.message)+(x.to_origin?' · '+esc(originName(s,x.from_origin))+' → '+esc(originName(s,x.to_origin)):'')+(x.request_id?'<small> '+esc(x.request_id)+'</small>':'')+'</div>').join('')}${s?'<button data-action="view" data-id="'+esc(s.id)+'">监控报告 ↗</button>':''}</div></details>`;
  }).join('')+(events.length?'':'暂无事件')+'</div>';
 }
 function updateFeed(){
@@ -641,7 +653,7 @@ function renderWall(){
  ${bars.map(e=>siteButton(e,'<span>'+esc(e.s.config.domain)+' · P'+e.rank+'</span><i style="width:'+Math.max(2,e.ms/Math.max(1,bars[0].ms)*100)+'%"></i><b>'+e.ms+'</b>','wall-bar')).join('')||'暂无数据'}</article>
  <article><h2>当前异常 · ${failures.length}</h2>
  ${failures.map(e=>siteButton(e,'<b>'+esc(e.s.config.domain)+'</b><span>'+esc(e.label)+' · '+(e.code?'HTTP '+e.code:'连接失败')+'</span>','wall-alert')).join('')||'<p class="muted">暂无异常</p>'}
- <h2>最近事件</h2>${events.map(e=>wallButton('pick',e.site_id,wallTime(e.ts)+'　'+esc(data.sites.find(s=>s.id===e.site_id)?.config.domain)+'　'+esc(eventNames[e.kind]||e.kind),'wall-event')).join('')||'<small>所选时段暂无事件</small>'}</article></div>
+ <h2>最近事件</h2>${events.map(e=>wallButton('pick',e.site_id,wallTime(e.ts)+'　'+esc(data.sites.find(s=>s.id===e.site_id)?.config.domain)+'　'+esc(eventName(e.kind)),'wall-event')).join('')||'<small>所选时段暂无事件</small>'}</article></div>
  <div class="row between"><h2>网站健康历史 · ${unique(subset).length} ${wallFilter!==''?wallButton('filter','','清除筛选 · '+wallLabels[+wallFilter]):''}</h2><small>从左到右为最近 ${wallHours} 小时　绿色全部通过　黄色部分通过　红色全部失败　灰色无数据</small></div>
  <div class="wall-cards">${unique(subset).sort((a,b)=>Number(failures.some(e=>e.s===b))-Number(failures.some(e=>e.s===a))).map(s=>{
  const entries=rows.filter(e=>e.s===s);
