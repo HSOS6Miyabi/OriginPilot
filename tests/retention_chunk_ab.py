@@ -171,7 +171,7 @@ def late_and_repeat(c,cutoff,lane,days,full):
     assert value(c,'SELECT count(*) FROM op_events')==expected_events
     assert value(c,"SELECT count(*) FROM op_checks WHERE origin_id IN ('edge-boundary','edge-after','edge-future','late-edge','late-future')")==5
     assert value(c,"SELECT count(*) FROM op_events WHERE id IN ('edge-boundary','edge-after','edge-future','late-edge','late-future')")==5
-    assert value(c,"SELECT count(*) FROM op_checks WHERE origin_id LIKE 'writer-%'")==15999
+    assert value(c,"SELECT count(*) FROM op_checks WHERE origin_id LIKE %s",('writer-%',))==15999
     assert value(c,'SELECT count(*) FROM op_sites')==4 and value(c,'SELECT count(*) FROM op_site_owners')==4
     assert value(c,'SELECT count(*) FROM op_notification_outbox')==1
     kept=snapshot(c)
