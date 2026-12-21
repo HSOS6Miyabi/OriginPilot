@@ -260,8 +260,8 @@ def main():
             if screenshot_dir:isolated.screenshot(path=str(pathlib.Path(screenshot_dir)/f'legacy-isolated-{width}.png'))
         page.set_viewport_size({'width':1440,'height':1000})
         unavailable.clear();page.get_by_role('button',name='刷新统计').click();expect(isolated).to_have_count(0)
-        page.get_by_role('button',name='暂停',exact=True).click();expect(page.get_by_role('button',name='启用',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
-        page.get_by_role('button',name='启用',exact=True).click();expect(page.get_by_role('button',name='暂停',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
+        page.get_by_role('button',name='暂停监视',exact=True).click();expect(page.get_by_role('button',name='恢复监视',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
+        page.get_by_role('button',name='恢复监视',exact=True).click();expect(page.get_by_role('button',name='暂停监视',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
         page.get_by_role('button',name='监控报告').click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();expect(page.get_by_role('heading',name='响应时间趋势 (ms)')).to_be_visible();expect(page.get_by_text('● 不可用，切换条件未满足',exact=True)).to_be_visible();assert page.locator('.cell').count()>0
         expect(page.locator('.detail-table')).to_contain_text('X-Maintenance ≠ true')
         assert page.evaluate("""() => {

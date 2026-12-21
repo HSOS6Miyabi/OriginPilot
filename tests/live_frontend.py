@@ -394,6 +394,7 @@ def run(binary,db_url):
                         if screenshots:page.locator("#modal").screenshot(path=str(pathlib.Path(screenshots)/"live-reset-password-mobile.png"))
                         reset.get_by_role("button",name="确认重置").click()
                         expect(reset).not_to_be_visible()
+                        user_page.locator("[name=username]").fill(username)
                         user_page.locator("[name=password]").fill("live-user-reset-password")
                         user_page.get_by_role("button",name="登录",exact=True).click()
                         expect(user_page.get_by_role("heading",name="源站运行总览")).to_be_visible()

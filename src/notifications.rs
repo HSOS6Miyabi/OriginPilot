@@ -2,7 +2,7 @@
 use crate::{require_admin,csrf,Api,App,db::{Db,placeholders},model::{self,Config,Event}};
 use anyhow::{anyhow,ensure,Result};
 use axum::{extract::State,http::HeaderMap,Json};
-use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,header::ContentType},transport::smtp::authentication::Credentials};
+use lettre::{AsyncSmtpTransport,AsyncTransport,Message,Tokio1Executor,message::{Mailbox,MultiPart},transport::smtp::authentication::Credentials};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use sqlx::{postgres::{PgListener,PgPoolOptions},Postgres,Row,Transaction};
@@ -13,7 +13,7 @@ const MAX_BATCH:usize=100;
 const MAX_PENDING:i64=10000;
 const TYPES:&[(&str,&str)]=&[
     ("origin_down","源站故障"),("origin_up","源站恢复"),("origin_suppressed","切换条件未满足"),
-    ("public_down","公网不可用"),("public_up","公网恢复"),("all_down","无健康备用源站"),
+    ("public_down","公网异常"),("public_up","公网恢复"),("all_down","无健康备用源站"),
     ("switch_confirmed","云端切换确认"),("switch_requested","切换请求"),("switch_error","切换失败"),
     ("switch_timeout","切换确认超时"),("switch_simulated","模拟切换"),("cloud_error","云 API 异常"),
     ("cloud_observed","云端源站变化"),("ddns_requested","DDNS 更新请求"),("ddns_confirmed","DDNS 更新确认"),("ddns_error","DDNS 更新异常"),("ddns_timeout","DDNS 确认超时")
@@ -134,13 +134,32 @@ pub async fn save_settings(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json
     tx.commit().await?;
     Ok(Json(response(&load(&db).await?,pending(&db).await?)))
 }
-async fn send(c:&Settings,password:&str,subject:String,body:String)->Result<()>{
+fn portable_html(html:&str)->String {
+    use std::fmt::Write;
+    let mut output=String::with_capacity(html.len());
+    for ch in html.chars(){
+        if ch.is_ascii(){output.push(ch);}
+        else{write!(output,"&#{};",ch as u32).unwrap();}
+    }
+    output
+}
+
+fn build_email(cfg:&Settings,subject:String,body:String,html:String)->Result<Message>{
+    let mut sender=cfg.sender.parse::<Mailbox>().map_err(|_|anyhow!("发件人无效"))?;
+    sender.name=Some("OriginPilot".into());
+    let mut message=Message::builder().from(sender).subject(subject);
+    for to in &cfg.recipients{message=message.bcc(to.parse::<Mailbox>().map_err(|_|anyhow!("收件人无效"))?);}
+    use lettre::message::{SinglePart,header::{ContentType,ContentTransferEncoding}};
+    let parts=MultiPart::alternative()
+        .singlepart(SinglePart::builder().header(ContentType::TEXT_PLAIN).header(ContentTransferEncoding::Base64).body(body))
+        .singlepart(SinglePart::builder().header(ContentType::TEXT_HTML).header(ContentTransferEncoding::Base64).body(portable_html(&html)));
+    message.multipart(parts).map_err(|_|anyhow!("无法构建通知邮件"))
+}
+async fn send(c:&Settings,password:&str,subject:String,body:String,html:String)->Result<()>{
     let mut cfg=c.clone();cfg.validate(password,true)?;
     let addresses=tokio::time::timeout(Duration::from_secs(5),tokio::net::lookup_host((cfg.host.as_str(),cfg.port))).await.map_err(|_|anyhow!("SMTP DNS 解析超时"))?.map_err(|_|anyhow!("SMTP 主机解析失败"))?.collect::<Vec<_>>();
     ensure!(!addresses.is_empty()&&addresses.iter().all(|a|model::allowed_probe_ip(a.ip())),"SMTP 主机解析结果无效");
-    let mut message=Message::builder().from(cfg.sender.parse::<Mailbox>().map_err(|_|anyhow!("发件人无效"))?).subject(subject).header(ContentType::TEXT_PLAIN);
-    for to in &cfg.recipients{message=message.bcc(to.parse::<Mailbox>().map_err(|_|anyhow!("收件人无效"))?);}
-    let email=message.body(body).map_err(|_|anyhow!("无法构建通知邮件"))?;
+    let email=build_email(&cfg,subject,body,html)?;
     let builder=match cfg.security{
         Security::Tls=>AsyncSmtpTransport::<Tokio1Executor>::relay(&cfg.host).map_err(|_|anyhow!("SMTP TLS 初始化失败"))?,
         Security::Starttls=>AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host).map_err(|_|anyhow!("SMTP STARTTLS 初始化失败"))?,
@@ -160,25 +179,99 @@ async fn send(c:&Settings,password:&str,subject:String,body:String)->Result<()>{
 pub async fn test_mail(State(a):State<Arc<App>>,h:HeaderMap)->Api{
     require_admin(&a,&h).await?;csrf(&h)?;let _g=a.notification_lock.lock().await;let db=a.database().await?;
     let s=load(&db).await?;let plain=password(&a,&s)?;
-    send(&s.config,&plain,"OriginPilot · SMTP 测试".into(),"这是一封 OriginPilot 测试邮件，表示 SMTP 服务已受理发送请求。".into()).await?;
+    send(&s.config,&plain,"SMTP 发信测试".into(),"这是一封 OriginPilot 测试邮件，表示 SMTP 服务已受理发送请求。".into(),"<div style='padding:24px;background:#103549;color:white'><h2>OriginPilot</h2><p>SMTP 服务已受理测试邮件。</p></div>".into()).await?;
     Ok(Json(json!({"ok":true})))
 }
-fn format_batch(rows:&[Notice])->(String,String){
-    let distinct:BTreeSet<_>=rows.iter().map(|n|n.site_id.as_str()).collect();
-    let mut groups:BTreeMap<(&str,&str,&str),Vec<&Notice>>=BTreeMap::new();
-    for n in rows{groups.entry((&n.website,&n.name,&n.domain)).or_default().push(n);}
-    let subject=format!("OriginPilot · {} 个加速实例 / {} 条事件",distinct.len(),rows.len());
-    let mut body=format!("监控事件汇总（{} 个加速实例，{} 条事件）\n时间为 UTC。\n\n",distinct.len(),rows.len());
-    for ((website,name,domain),events) in groups{
-        body.push_str(&format!("{website} / {name} ({domain})\n"));
-        for e in events{
-            let date=chrono::DateTime::from_timestamp(e.ts,0).map(|t|t.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(||e.ts.to_string());
-            body.push_str(&format!("- {date} [{}] {}：{}\n",e.provider,label(&e.kind),e.message));
-            if !e.to.is_empty(){body.push_str(&format!("  {} → {}\n",e.from,e.to));}
-        }
-        body.push('\n');
+fn html_text(s:&str)->String {
+    s.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&#39;")
+}
+fn category(kind:&str)->usize{
+    match kind{
+        "origin_down"|"public_down"|"all_down"|"switch_error"|"switch_timeout"|"cloud_error"|"ddns_error"|"ddns_timeout"=>0,
+        "origin_up"|"public_up"=>1,
+        "switch_confirmed"|"switch_requested"|"switch_simulated"|"ddns_confirmed"|"ddns_requested"=>2,
+        _=>3
     }
-    (subject,body)
+}
+fn local_time(ts:i64)->String{
+    chrono::DateTime::from_timestamp(ts.saturating_add(28800),0).map(|d|d.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
+}
+fn batch_subject(rows:&[Notice])->String{
+    let priority=rows.iter().map(|n|category(&n.kind)).min().unwrap_or(3);
+    let selected=rows.iter().filter(|n|category(&n.kind)==priority);
+    let domains:BTreeSet<_>=selected.clone().map(|n|n.domain.as_str()).collect();
+    let kinds:BTreeSet<_>=selected.map(|n|n.kind.as_str()).collect();
+    let mut names=domains.iter().take(3).copied().collect::<Vec<_>>().join("、");
+    if domains.len()>3{names.push_str(&format!(" 等{}个网站",domains.len()));}
+    let status=if kinds.len()==1{label(kinds.first().unwrap())}else{["监控异常","监控恢复","状态更新","监控通知"][priority]};
+    format!("{names} {status}")
+}
+fn format_batch(rows:&[Notice])->(String,String,String){
+    use std::fmt::Write;
+    let names=["异常","恢复","切换与更新","其他"];
+    let colors=["#c3394b","#098269","#3366bd","#677a95"];
+    let mut counts=[0usize;4];
+    let mut sites=BTreeMap::<&str,Vec<&Notice>>::new();
+    for n in rows {counts[category(&n.kind)]+=1;sites.entry(&n.site_id).or_default().push(n);}
+    let mut groups:Vec<_>=sites.into_values().collect();
+    groups.sort_by_key(|g|g.iter().map(|e|category(&e.kind)).min());
+    let affected=groups.iter().filter(|g|g.iter().any(|n|category(&n.kind)==0)).count();
+    let (title,tone)=if affected>0{(format!("{affected} 个实例出现异常"),colors[0])}
+        else if counts[1]>0{(format!("{} 个实例有恢复记录",groups.iter().filter(|g|g.iter().any(|n|category(&n.kind)==1)).count()),colors[1])}
+        else{("监控状态更新".to_owned(),colors[2])};
+    let subject=batch_subject(rows);
+    let period=format!("{} 至 {}（北京时间）",local_time(rows.iter().map(|n|n.ts).min().unwrap_or_default()),local_time(rows.iter().map(|n|n.ts).max().unwrap_or_default()));
+    let mut plain=format!("{title}\n{period}\n异常 {} · 恢复 {} · 切换与更新 {} · 其他 {}\n",counts[0],counts[1],counts[2],counts[3]);
+    let mut html=format!(r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body style="margin:0;background:#eef3f7;color:#172f43;font:14px/1.55 Arial,'Microsoft YaHei',sans-serif"><table role="presentation" width="680" align="center" cellpadding="0" cellspacing="0" bgcolor="#ffffff" style="max-width:100%;margin:20px auto;background:#fff;border-radius:16px;overflow:hidden"><tr><td style="font-family:Arial,Microsoft YaHei,sans-serif;color:#172f43;font-size:14px;line-height:1.55"><div style="background:#103549;padding:22px 26px;color:white"><b style="color:#78e4cb;letter-spacing:2px">ORIGINPILOT</b><div style="font-size:25px;font-weight:bold;margin:8px 0">{title}</div><div style="color:#cbdde6">{period}</div></div><div style="padding:20px 24px;border-top:5px solid {tone}"><b style="font-size:17px">事件分布</b>　{} 个实例 · {} 条事件<table width="100%" cellpadding="0" cellspacing="0" style="margin:12px 0 20px;font-size:13px">"##,groups.len(),rows.len());
+    for i in 0..4 {
+        let width=100*counts[i]/rows.len().max(1);
+        let _=write!(html,r##"<tr><td width="94" style="padding:5px 0">{}</td><td><table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#edf2f6"><tr>"##,names[i]);
+        if counts[i]>0 {let _=write!(html,r#"<td bgcolor="{}" width="{}%" height="12" style="font-size:1px">&nbsp;</td>"#,colors[i],width.max(1));}
+        if width<100{html.push_str("<td height=\"12\"></td>");}
+        let _=write!(html,"</tr></table></td><td width=\"70\" align=\"right\"><b>{}</b> · {}%</td></tr>",counts[i],width);
+    }
+    html.push_str(r##"</table><b style="font-size:17px">网站状态变化</b><div style="color:#60768a;font-size:12px;margin:4px 0 10px">每格代表一条事件，按时间从左到右排列。红色表示异常，绿色表示恢复，蓝色表示切换与更新。</div>"##);
+    for mut group in groups{
+        group.sort_by_key(|e|e.ts);
+        let n=group[0];
+        let mut labels=Vec::new();
+        let mut details=BTreeSet::new();
+        for e in &group{
+            let kind=label(&e.kind);
+            if !labels.contains(&kind){labels.push(kind)}
+            if category(&e.kind)!=1{
+                details.insert(if !e.to.is_empty(){format!("{} → {}",e.from,e.to)}else{e.message.chars().take(145).collect()});
+            }
+        }
+        let summary=labels.join(" · ");
+        let detail=details.into_iter().take(3).collect::<Vec<_>>().join("；");
+        let _=writeln!(plain,"\n{} / {} ({})  {}\n{}",n.website,n.name,n.domain,summary,detail);
+        for e in &group{
+            let utc=chrono::DateTime::from_timestamp(e.ts,0).map(|t|t.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(||e.ts.to_string());
+            let _=writeln!(plain,"- {utc} UTC [{}] {}：{}",e.provider,label(&e.kind),e.message);
+            if !e.to.is_empty(){let _=writeln!(plain,"  {} → {}",e.from,e.to);}
+        }
+        let _=write!(html,r##"<div style="border-top:1px solid #dbe5ec;padding:12px 0;overflow-wrap:anywhere"><b>{}</b>　<span style="color:#60768a">{}</span><table width="100%" cellpadding="0" cellspacing="0" style="margin-top:4px"><tr><td style="color:{};font-size:13px">{}</td><td align="right"><table role="presentation" cellspacing="2" cellpadding="0"><tr>"##,html_text(&n.name),html_text(&n.domain),colors[group.iter().map(|e|category(&e.kind)).min().unwrap_or(3)],html_text(&summary));
+        for e in group.iter().take(16){let _=write!(html,r#"<td width="8" height="14" bgcolor="{}" style="font-size:1px">&nbsp;</td>"#,colors[category(&e.kind)]);}
+        let _=write!(html,"</tr></table></td><td width=\"52\" align=\"right\">{} 条</td></tr></table>",group.len());
+        if group.len()>16{let _=write!(html,"<small>时间条前16/共{}条</small>",group.len());}
+        if !detail.is_empty(){let _=write!(html,"<div style=\"font-size:13px;color:#475d70\">{}</div>",html_text(&detail));}
+        for e in &group{
+            let _=write!(html,"<div style=\"font-size:12px;color:#475d70\">{} · {} · {} · {}</div>",html_text(&local_time(e.ts)),html_text(&e.provider),html_text(label(&e.kind)),html_text(&e.message));
+            if !e.to.is_empty(){let _=write!(html,"<div>{} → {}</div>",html_text(&e.from),html_text(&e.to));}
+        }
+        html.push_str("</div>");
+    }
+    if let Ok(link)=std::env::var("ORIGINPILOT_PUBLIC_URL"){
+        if let Ok(mut url)=url::Url::parse(&link){
+            if url.scheme()=="https"&&url.has_host()&&url.username().is_empty()&&url.password().is_none(){
+                url.set_fragment(Some("wall"));
+                let _=write!(html,r##"<p><a href="{}" style="display:inline-block;padding:11px 18px;background:#087566;color:white;border-radius:7px;text-decoration:none">查看实时大屏 ↗</a></p>"##,html_text(url.as_str()));
+            }
+        }
+    }
+    html.push_str("</div></td></tr></table></body></html>");
+    (subject,plain,html)
 }
 enum Work { Idle, At(i64), More }
 async fn process(a:&App,db:&Db)->Result<Work>{
@@ -203,8 +296,8 @@ async fn process(a:&App,db:&Db)->Result<Work>{
     let rows=sqlx::query("SELECT payload FROM op_notification_outbox WHERE queued_at <= $1 ORDER BY queued_at,event_id LIMIT $2").bind(cutoff).bind(MAX_BATCH as i64).fetch_all(&db.pool).await?;
     let notices:Vec<Notice>=rows.iter().map(|r|Ok(serde_json::from_str(&r.try_get::<String,_>("payload")?)?)).collect::<Result<_>>()?;
     if notices.is_empty(){return Ok(Work::Idle)}
-    let (subject,body)=format_batch(&notices);
-    let outcome=match password(a,&s){Ok(p)=>send(&s.config,&p,subject,body).await,Err(e)=>Err(e)};
+    let (subject,body,html)=format_batch(&notices);
+    let outcome=match password(a,&s){Ok(p)=>send(&s.config,&p,subject,body,html).await,Err(e)=>Err(e)};
     match outcome{
         Ok(())=>{
             let mut tx=db.pool.begin().await?;
@@ -296,7 +389,28 @@ mod tests{
         assert!(s.accepts("origin_down"));assert!(!s.accepts("switch_simulated"));
         let c=crate::tests::config();let e=Event::new("site-a","origin_down","failure");let a=notice(&c,&e);
         let mut b=a.clone();b.event_id=model::id();b.site_id="site-b".into();b.domain="api.example.com".into();
-        let (subject,body)=format_batch(&[a,b]);assert!(subject.contains("2 个加速实例"));assert!(body.contains("www.example.com")&&body.contains("api.example.com"));
+        let (subject,body,html)=format_batch(&[a,b]);assert!(html.contains("事件分布")&&html.contains("网站状态变化"));assert_eq!(subject,"api.example.com、www.example.com 源站故障");assert!(body.contains("www.example.com")&&body.contains("api.example.com"));
+    }
+    #[test]fn portable_html_preserves_markup(){
+        assert_eq!(portable_html("<b>中&amp;🌍</b>"),"<b>&#20013;&amp;&#127757;</b>");
+    }
+    #[test]fn notification_headers(){
+        let c=crate::tests::config();
+        let mut a=notice(&c,&Event::new("s","public_down","HTTP 428"));
+        a.domain="su0.example.com".into();
+        let mut b=a.clone();
+        b.kind="public_up".into();
+        b.domain="api.example.com".into();
+        assert_eq!(batch_subject(&[b.clone()]),"api.example.com 公网恢复");
+        let cfg=Settings{sender:"sender@example.com".into(),recipients:vec!["ops@example.com".into()],..Settings::default()};
+        let (subject,text,html)=format_batch(&[a.clone(),a,b]);
+        assert_eq!(subject,"su0.example.com 公网异常");
+        let wire=String::from_utf8(build_email(&cfg,subject,text,html).unwrap().formatted()).unwrap();
+        assert!(wire.contains("From: OriginPilot <sender@example.com>"));
+        assert!(wire.contains("Subject: su0.example.com "));
+        assert_eq!(wire.matches("charset=utf-8").count(),2);
+        assert_eq!(wire.matches("Content-Transfer-Encoding: base64").count(),2);
+        assert!(wire.contains("multipart/alternative"));
     }
     #[test]fn validates_smtp(){
         let mut s=Settings{enabled:true,host:"smtp.example.com".into(),sender:"sender@example.com".into(),recipients:vec!["ops@example.com".into()],username:"user".into(),..Settings::default()};

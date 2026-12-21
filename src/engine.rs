@@ -73,7 +73,7 @@ impl Prober {
         let checks:Vec<_>=cfg.origins.iter().flat_map(|o|{
             if cfg.origin_mode.grouped(){o.members.as_slice()}else{std::slice::from_ref(o)}
         }).collect();
-        let results=join_all(checks.iter().map(|o|self.check(o,cfg.timeout))).await;
+        let results=join_all(checks.iter().map(|o|self.check_routed(o,cfg.timeout,Some(&cfg.domain)))).await;
         let mut groups=Vec::new();
         if cfg.origin_mode.grouped() {
             // join_all preserves member order, so each group occupies a contiguous slice.
@@ -87,38 +87,51 @@ impl Prober {
         checks.into_iter().map(ProbeTarget::from).zip(results).chain(groups).collect()
     }
     pub async fn check_site<'a>(&self,cfg:&'a Config)->Vec<(ProbeTarget<'a>,Sample)>{
-        let public_check=async {
+        if cfg.provider==Provider::Standalone {
+            let Some(o)=cfg.origins.first() else {return vec![]};
+            let sample=self.check(o,cfg.timeout).await;
+            let mut rows=vec![(ProbeTarget::from(o),sample.clone())];
+            if crate::features::enabled("public_monitor") {
+                rows.push((ProbeTarget{id:"@public",name:"公网网站"},sample));
+            }
+            return rows;
+        }
+        let (public,mut rows)=tokio::join!(self.check_public(cfg),self.check_candidates(cfg));
+        if let Some(row)=public{rows.push(row);}
+        rows
+    }
+    async fn check_public<'a>(&self,cfg:&'a Config)->Option<(ProbeTarget<'a>,Sample)>{
             if cfg.public_url.is_empty()||!crate::features::enabled("public_monitor"){return None;}
             let public=Origin{id:"@public".into(),name:"公网网站".into(),target:if cfg.public_target.is_empty(){cfg.domain.clone()}else{cfg.public_target.clone()},health_url:cfg.public_url.clone(),upstream_ports:Default::default(),members:vec![],min_healthy:1,priority:None,connect_mode:if cfg.public_target.is_empty(){ConnectionMode::Independent}else{ConnectionMode::Direct},connect_ip:String::new(),host_header:String::new(),status_min:200,status_max:399,body_contains:String::new(),failure_conditions:vec![Condition{kind:ConditionKind::Unavailable,name:String::new(),value:String::new(),min:0,max:0,milliseconds:0}]};
             let sample=self.check(&public,cfg.timeout).await;
             Some((ProbeTarget{id:"@public",name:"公网网站"},sample))
-        };
-        let (public,mut rows)=tokio::join!(public_check,self.check_candidates(cfg));
-        if let Some(row)=public{rows.push(row);}
-        rows
     }
     pub async fn check(&self, o: &Origin, timeout: u64) -> Sample {
+        self.check_routed(o,timeout,None).await
+    }
+    async fn check_routed(&self,o:&Origin,timeout:u64,domain:Option<&str>)->Sample {
         let _permit = match self.permits.acquire().await { Ok(p)=>p, Err(_)=>return Sample {ts:now(),detail:"监视服务正在停止".into(),..Default::default()} };
         let started = Instant::now();
-        let mut sample = match self.check_inner(o,timeout,started).await {
+        let mut sample = match self.check_inner(o,timeout,started,domain).await {
             Ok(s)=>s,
             Err(e)=>evaluate(o,0,None,&[],false,false,true,started.elapsed().as_millis() as i64,e.to_string()),
         };
         sample.ts=now(); sample
     }
-    async fn check_inner(&self,o:&Origin,timeout:u64,started:Instant)->Result<Sample> {
+    async fn check_inner(&self,o:&Origin,timeout:u64,started:Instant,_domain:Option<&str>)->Result<Sample> {
         let budget = Duration::from_secs(timeout);
         let client = tokio::time::timeout(budget, self.client(o)).await
             .map_err(|_| anyhow!("源站 DNS 解析或客户端初始化超时"))??;
         let remaining = budget.checked_sub(started.elapsed()).ok_or_else(||anyhow!("健康检查超时"))?;
         let mut req = client.get(&o.health_url).timeout(remaining).header("cache-control","no-cache, no-store").header("pragma","no-cache");
+        let need_body=!o.body_contains.is_empty() || o.failure_conditions.iter().any(|c|matches!(c.kind,ConditionKind::BodyContains|ConditionKind::BodyNotContains));
+        req=req.header("accept-encoding","gzip, br, zstd");
         if !o.host_header.is_empty() {req=req.header("host",o.host_header.as_str());}
-        let mut response = req.send().await.map_err(|e|anyhow!(if e.is_timeout(){"HTTP 请求超时"}else if e.is_connect(){"连接失败（DNS、TCP 或 TLS）"}else{"HTTP 请求失败"}))?;
+        let mut response = req.send().await.map_err(|e|anyhow!(request_failure(&e)))?;
         let code = response.status().as_u16();
         let peer = response.remote_addr().map(|a|a.to_string()).unwrap_or_default();
-        let need_body=!o.body_contains.is_empty() || o.failure_conditions.iter().any(|c|matches!(c.kind,ConditionKind::BodyContains|ConditionKind::BodyNotContains));
         const BODY_LIMIT:usize=64*1024;
-        let mut bytes=Vec::new(); let mut complete=false; let mut error=false;
+        let mut bytes=Vec::new(); let mut complete=false; let mut read_error=None;
         if need_body || response.content_length().is_none_or(|n|n<=BODY_LIMIT as u64) {
             let mut remaining=BODY_LIMIT;
             loop {
@@ -129,11 +142,12 @@ impl Prober {
                         remaining-=len;
                         if len<chunk.len(){break;}
                     },
-                    Ok(None)=>{complete=true;break}, Err(_)=>{error=true;break}
+                    Ok(None)=>{complete=true;break}, Err(e)=>{read_error=Some(request_failure(&e));break}
                 }
             }
         }
-        let detail=if error {format!("HTTP {code}；响应读取失败") } else {format!("HTTP {code}")};
+        let error=read_error.is_some();
+        let detail=if let Some(reason)=read_error {format!("HTTP {code}；{reason}") } else {format!("HTTP {code}")};
         let detail=if peer.is_empty(){detail}else{format!("{detail} · {peer}")};
         Ok(evaluate(o,code,Some(response.headers()),&bytes,need_body,complete,error,started.elapsed().as_millis() as i64,detail))
     }
@@ -147,6 +161,32 @@ pub fn aggregate_group(members:&[Sample],minimum:usize)->Sample{
     // A protected member may account for the shortfall; do not trigger failover in that case.
     let eligible=!ok&&minimum>0&&!members.is_empty()&&good+suppressed<minimum;
     Sample{ts:now(),ok,eligible,latency:members.iter().map(|s|s.latency).max().unwrap_or_default(),status_code:0,detail:format!("健康成员 {good}/{}；最低健康数 {minimum}；条件满足的故障 {failed}；条件未满足 {suppressed}",members.len()),conditions:vec![good+suppressed<minimum]}
+}
+fn request_failure(e:&reqwest::Error)->&'static str {
+    if e.is_timeout(){"HTTP 请求超时"}else {
+            let mut source=std::error::Error::source(e);
+            let mut reason=if e.is_connect(){"连接失败（TCP 或 TLS）"}else if e.is_body()||e.is_decode(){"响应读取失败"}else{"HTTP 请求失败（原因未知）"};
+            while let Some(err)=source {
+                if let Some(io)=err.downcast_ref::<std::io::Error>() {
+                    use std::io::ErrorKind::*;
+                    reason=match io.kind(){
+                        ConnectionReset=>return "连接重置（RESET）",
+                        ConnectionRefused=>"TCP 连接被拒绝",
+                        NetworkUnreachable=>"网络不可达",
+                        HostUnreachable=>"主机不可达",
+                        TimedOut=>"连接超时",
+                        BrokenPipe=>"连接写入中断",
+                        UnexpectedEof=>"连接提前关闭",
+                        _=>reason,
+                    };
+                }
+                let msg=err.to_string().to_ascii_lowercase();
+                if msg.contains("certificate"){reason="TLS 证书校验失败";break}
+                if msg.contains("tls")||msg.contains("handshake"){reason="TLS 握手失败"}
+                source=err.source();
+            }
+            reason
+        }
 }
 pub fn evaluate(o:&Origin,code:u16,headers:Option<&reqwest::header::HeaderMap>,body:&[u8],body_read:bool,complete:bool,transport_error:bool,latency:i64,detail:String)->Sample {
     use ConditionKind::*;
@@ -168,7 +208,7 @@ pub fn evaluate(o:&Origin,code:u16,headers:Option<&reqwest::header::HeaderMap>,b
         LatencyAtLeast=>latency>=c.milliseconds as i64,
     }).collect();
     let eligible=!ok && !conditions.is_empty() && conditions.iter().all(|v|*v);
-    let detail=if ok {detail} else if eligible {format!("{detail}；所有切换条件均满足")} else {format!("{detail}；切换条件未全部满足")};
+
     Sample {ts:now(),ok,eligible,latency,status_code:code.into(),detail,conditions}
 
 }
@@ -204,6 +244,10 @@ pub async fn verify_target(app:&App,cfg:&Config,creds:&Credentials)->Result<Veri
 }
 
 pub async fn verify_enrollment(app:&App,cfg:&Config,creds:&Credentials,prior:Option<(&Config,&Runtime)>)->Result<Runtime> {
+    if cfg.provider==Provider::Standalone{
+        anyhow::ensure!(cfg.standalone_shape()&&creds.access_id.is_empty()&&creds.secret_key.is_empty(),"纯监视不接受云端绑定");
+        return Ok(Runtime::default());
+    }
     let mut runtime=Runtime::default();
     if let Some((previous,rt))=prior {
         runtime.last_switch=rt.last_switch;
@@ -443,6 +487,32 @@ async fn persist_then_write<T>(
     Ok(write.await)
 }
 
+pub fn compatible(cfg:&Config, rep:&Config)->bool {
+    rep.enabled && rep.representative.is_empty() && rep.mode!=Mode::Ddns && cfg.mode!=Mode::Ddns
+        && cfg.provider!=Provider::Standalone && rep.provider==cfg.provider
+        && cfg.zone_id==rep.zone_id && cfg.origin_mode==rep.origin_mode && cfg.interval==rep.interval
+        && !cfg.origins.is_empty() && cfg.origins.len()==rep.origins.len()
+        && cfg.origins.iter().all(|o| rep.origins.iter().find(|r|r.target==o.target).is_some_and(|r|
+            o.min_healthy==r.min_healthy && o.members.len()==r.members.len()
+            && o.members.iter().all(|m|r.members.iter().any(|x|x.target==m.target))))
+}
+
+fn shared_rows<'a>(cfg:&'a Config, rep:&Site, rt:&Runtime, at:i64)->Option<Vec<(ProbeTarget<'a>,Sample)>> {
+    if !compatible(cfg,&rep.config) || rep.id!=cfg.representative {return None;}
+    let mut rows=Vec::new();
+    for o in &cfg.origins {
+        let r=rep.config.origins.iter().find(|r|r.target==o.target)?;
+        for (dst,src) in std::iter::once((o,r)).chain(o.members.iter().map(|m|
+            (m,r.members.iter().find(|x|x.target==m.target).unwrap()))) {
+            let sample=rep.runtime.health.get(&src.id)?.last.as_ref()?;
+            if !(0..=(cfg.interval+rep.config.timeout+3) as i64).contains(&(at-sample.ts)){return None;}
+            if rt.health.get(&dst.id).and_then(|h|h.last.as_ref()).is_some_and(|s|s.ts>=sample.ts){continue;}
+            rows.push((ProbeTarget::from(dst),sample.clone()));
+        }
+    }
+    Some(rows)
+}
+
 async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,expected:Option<Schedule>)->Result<()> {
     let _features=crate::features::read_guard().await;
     let Ok(_account)=app.account_gate(&owner).await.try_read_owned() else{return Ok(())};
@@ -450,6 +520,8 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get_owned(&site_id,&owner).await? else{db.invalidate_schedules().await;return Ok(())};
     let cfg=&site.config;let mut rt=site.runtime;
+    let standalone=cfg.provider==Provider::Standalone;
+    if standalone{anyhow::ensure!(cfg.standalone_shape()&&rt.standalone_unbound(),"纯监视状态无效，须隔离");}
     // The cached decision may already have raced a committed control update.
     // Compare live, owner-scoped scheduling inputs while the existing per-site guard is held.
     if let Some(stamp)=expected {
@@ -469,17 +541,28 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     if cfg.mode==Mode::Ddns{return crate::ddns::cycle(&app,&db,&site_id,cfg,&mut rt,&secret,check_health).await;}
     if !check_health&&rt.pending.is_none(){return Ok(())}
     let confirming_at_start=rt.pending.is_some();
-    let use_cloud=cfg.mode==Mode::Automatic || confirming_at_start;
+    let use_cloud=!standalone&&(cfg.mode==Mode::Automatic || confirming_at_start);
     let creds=if use_cloud && !secret.is_empty(){app.vault.decode_credentials(&site_id,&secret)?}else{Credentials::default()};
     if check_health {
-        let prober=app.prober.for_owner(&owner);let rows=prober.check_site(cfg).await;
+        let prober=app.prober.for_owner(&owner);
+        let rows=if cfg.representative.is_empty(){
+            prober.check_site(cfg).await
+        }else{
+            let rep=db.get_owned(&cfg.representative,&owner).await.ok().flatten();
+            match rep.as_ref().and_then(|(s,_)|shared_rows(cfg,s,&rt,now())){
+                Some(rows)=>rows,
+                None=>prober.check_candidates(cfg).await,
+            }
+        };
         for (o,sample) in rows {
             if o.id=="@public" {
-                if rt.public.as_ref().is_some_and(|prev|prev.ok!=sample.ok)||(rt.public.is_none()&&!sample.ok){events.push(Event::new(&site_id,if sample.ok{"public_up"}else{"public_down"},format!("公网网站：{}",sample.detail)));}
-                rt.public=Some(sample.clone());
+                if let Some(kind)=rt.observe_public(&sample,cfg){
+                    events.push(Event::new(&site_id,kind,format!("公网网站：{}",sample.detail)));
+                }
             }else{
                 let health=rt.health.entry(o.id.to_owned()).or_default();
-                if health.observe(sample.clone(),cfg){let kind=if health.status==HealthStatus::Unhealthy{"origin_down"}else if health.status==HealthStatus::Healthy{"origin_up"}else if health.status==HealthStatus::Suppressed{"origin_suppressed"}else{"origin_unknown"};events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,match health.status{HealthStatus::Healthy=>"健康",HealthStatus::Unhealthy=>"故障",HealthStatus::Unknown=>"等待检查",HealthStatus::Suppressed=>"切换条件未满足"})).transition(o.id,"",""));}
+                let first_observation=health.status==HealthStatus::Unknown;
+                if health.observe(sample.clone(),cfg)&&(cfg.provider!=Provider::Standalone||!crate::features::enabled("public_monitor"))&&!(first_observation&&health.status==HealthStatus::Healthy){let kind=if health.status==HealthStatus::Unhealthy{"origin_down"}else if health.status==HealthStatus::Healthy{"origin_up"}else if health.status==HealthStatus::Suppressed{"origin_suppressed"}else{"origin_unknown"};events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,match health.status{HealthStatus::Healthy=>"健康",HealthStatus::Unhealthy=>"故障",HealthStatus::Unknown=>"等待检查",HealthStatus::Suppressed=>"切换条件未满足"})).transition(o.id,"",""));}
             }
             samples.push((o.id.to_owned(),sample));
         }
@@ -493,7 +576,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
     // A tick that started with a pending request only resolves that request.
     let effective=effective_config(cfg,&rt);
-    let guarded_observation=preflight_switch(
+    let guarded_observation=if standalone{None}else{preflight_switch(
         &app.cloud_permits,&site_id,cfg,&mut rt,&mut events,check_health&&!confirming_at_start,now,
         async {
             let result=read_target(&app.cloud_client,&effective,&creds).await?;
@@ -502,7 +585,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
             }
             Ok(result)
         },
-    ).await?;
+    ).await?};
     let (status,decision)=assess(cfg,&rt,now());
     if status=="no_healthy" && rt.status!=status {
         events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));
@@ -581,6 +664,36 @@ impl Cycles {
         }
         failed
     }
+}
+
+#[test]
+fn representative_maps_targets_and_never_counts_one_sample_twice(){
+    let mut cfg=crate::tests::config();
+    cfg.representative="rep".into();
+    let mut source=cfg.clone();
+    source.representative.clear();
+    source.enabled=true;
+    source.origins.reverse();
+    let mut rt=Runtime::default();
+    for o in &mut source.origins{
+        o.id=id();
+        rt.health.entry(o.id.clone()).or_default().last=Some(Sample{ts:100,detail:o.target.clone(),..Default::default()});
+    }
+    let mut rep=Site{id:"rep".into(),config:source,runtime:rt,has_credentials:false};
+    let mut seen=Runtime::default();
+    let rows=shared_rows(&cfg,&rep,&seen,101).unwrap();
+    assert_eq!(rows.len(),3);
+    for (o,s) in rows{
+        assert_eq!(cfg.origin(o.id).unwrap().target,s.detail);
+        seen.health.entry(o.id.into()).or_default().last=Some(s);
+    }
+    assert!(shared_rows(&cfg,&rep,&seen,102).unwrap().is_empty());
+    assert!(shared_rows(&cfg,&rep,&seen,200).is_none());
+    rep.config.enabled=false;
+    assert!(shared_rows(&cfg,&rep,&seen,102).is_none());
+    rep.config.enabled=true;
+    rep.config.origins[0].target="other.example.com".into();
+    assert!(!compatible(&cfg,&rep.config));
 }
 
 pub async fn run(app:Arc<App>) {

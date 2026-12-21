@@ -14,7 +14,24 @@ const MAX_SESSIONS_PER_USER:i64=16;
 const SESSION_SECONDS:i64=24*60*60;
 const REMEMBER_SECONDS:i64=30*SESSION_SECONDS;
 fn error(status:StatusCode,message:&str)->ApiError{ApiError(status,message.into())}
+static ADMIN_LOGIN:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+pub fn display_name(user:&str)->&str {
+    if user==ADMIN { ADMIN_LOGIN.get().map(String::as_str).unwrap_or(ADMIN) } else { user }
+}
+pub async fn configure_admin(pool:&sqlx::PgPool)->anyhow::Result<()> {
+    let Some(value)=std::env::var_os("ORIGINPILOT_ADMIN_USERNAME") else {return Ok(())};
+    let login=value.into_string().map_err(|_|anyhow::anyhow!("Invalid administrator username"))?;
+    let normalized=username(&login).map_err(|_|anyhow::anyhow!("Invalid administrator username"))?;
+    anyhow::ensure!(login.trim()==login,"Invalid administrator username");
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT username FROM op_auth_accounts UNION SELECT username FROM op_auth_retired_accounts) AS account_names WHERE lower(username)=$1")
+        .bind(normalized).fetch_one(pool).await?;
+    anyhow::ensure!(count==0,"Administrator username is already in use");
+    ADMIN_LOGIN.set(login).map_err(|_|anyhow::anyhow!("Administrator already configured"))
+}
 fn default_username()->String{ADMIN.into()}
+fn login_identity<'a>(name:&'a str,login:&str)->Option<&'a str>{
+    if name.eq_ignore_ascii_case(login){Some(ADMIN)}else if name==ADMIN{None}else{Some(name)}
+}
 fn username(raw:&str)->Result<String,ApiError>{
     let name=raw.trim().to_ascii_lowercase();
     if !(3..=32).contains(&name.len())||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'){
@@ -65,7 +82,7 @@ async fn clear_login_attempts(a:&App,user:&str){
 }
 async fn target_gate(a:&App,raw:&str)->Result<(String,OwnedRwLockWriteGuard<()>),ApiError>{
     let user=username(raw)?;
-    if user==ADMIN{return Err(error(StatusCode::FORBIDDEN,"管理员账户受保护，请通过账户设置修改管理员密码"))}
+    if user==ADMIN||user.eq_ignore_ascii_case(display_name(ADMIN)){return Err(error(StatusCode::FORBIDDEN,"管理员账户受保护，请通过账户设置修改管理员密码"))}
     let guard=tokio::time::timeout(Duration::from_secs(90),a.account_gate(&user).await.write_owned()).await.map_err(|_|error(StatusCode::CONFLICT,"账户仍有任务正在执行，请稍后重试"))?;
     Ok((user,guard))
 }
@@ -127,7 +144,7 @@ pub async fn cookie(a:&App,h:&HeaderMap,user:&str,verified_hash:&str,remember:bo
     sqlx::query("DELETE FROM op_auth_sessions WHERE id IN (SELECT id FROM op_auth_sessions WHERE username=$1 ORDER BY id DESC OFFSET $2)")
         .bind(user).bind(MAX_SESSIONS_PER_USER).execute(&mut *tx).await?;
     tx.commit().await?;
-    let mut response=Json(json!({"ok":true,"username":user,"is_admin":user==ADMIN})).into_response();
+    let mut response=Json(json!({"ok":true,"username":display_name(user),"is_admin":user==ADMIN})).into_response();
     response.headers_mut().insert("set-cookie",session_cookie(&id,remember.then_some(ttl)));
     Ok(response)
 }
@@ -161,7 +178,8 @@ fn account_guard(a:&App)->Result<tokio::sync::MutexGuard<'_,()>,ApiError>{
     a.account_lock.try_lock().map_err(|_|error(StatusCode::TOO_MANY_REQUESTS,"账户操作繁忙，请稍后重试"))
 }
 pub async fn login(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Login>)->Result<Response,ApiError>{
-    csrf(&h)?;a.database().await?;let name=username(&i.username)?;
+    csrf(&h)?;a.database().await?;let input=username(&i.username)?;
+    let name=login_identity(&input,display_name(ADMIN)).unwrap_or("@unknown").to_owned();
     let _gate=read_gate(&a,&name).await?;
     let _guard=account_guard(&a)?;
     let hash=stored_hash(&a,&name).await?;
@@ -184,7 +202,7 @@ async fn insert_account(a:&App,i:NewAccount,public:bool)->Result<(String,String)
         attempts.1+=1;
     }
     let name=username(&i.username)?;
-    if name==ADMIN{return Err(error(StatusCode::CONFLICT,"用户名已存在"))}
+    if name==ADMIN||name.eq_ignore_ascii_case(display_name(ADMIN)){return Err(error(StatusCode::CONFLICT,"用户名已存在"))}
     let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_auth_accounts").fetch_one(&a.bootstrap).await?;
     if count>=MAX_USERS{return Err(error(StatusCode::CONFLICT,"账户数量已达到上限"))}
     let exists:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_auth_accounts WHERE username=$1").bind(&name).fetch_one(&a.bootstrap).await?;
@@ -208,7 +226,7 @@ pub async fn list(State(a):State<Arc<App>>,h:HeaderMap)->Api{
     let counts=a.database().await?.account_site_counts().await?;
     let rows=sqlx::query("SELECT username,enabled FROM op_auth_accounts ORDER BY username").fetch_all(&a.bootstrap).await?;
     let mut names=Vec::with_capacity(rows.len());
-    let mut accounts=vec![json!({"username":ADMIN,"role":"admin","enabled":true,"site_count":counts.get(ADMIN).copied().unwrap_or(0)})];
+    let mut accounts=vec![json!({"username":display_name(ADMIN),"role":"admin","enabled":true,"site_count":counts.get(ADMIN).copied().unwrap_or(0)})];
     for row in rows{
         let name:String=row.try_get("username")?;
         let enabled:bool=row.try_get("enabled")?;
@@ -302,4 +320,12 @@ pub async fn change_password(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<P
     }
     clear_login_attempts(&a,&user).await;
     Ok(cleared_session())
+}
+
+#[test]
+fn administrator_login_identity(){
+    assert_eq!(login_identity("kenvix","Kenvix"),Some("admin"));
+    assert_eq!(login_identity("admin","Kenvix"),None);
+    assert_eq!(login_identity("user","Kenvix"),Some("user"));
+    assert_eq!(login_identity("admin","admin"),Some("admin"));
 }
