@@ -109,8 +109,16 @@ def exercise(binaries,label):
             assert c.execute("SELECT count(*) FROM timescaledb_information.dimensions WHERE hypertable_schema='public' AND hypertable_name='op_checks' AND column_name='ts' AND integer_interval=86400").fetchone()==(1,)
         # Actual .52 must run its version-6 and version-7 migrations; no SQL ledger edits.
         with app(binaries[1],root,port,url) as base:
-            assert api(old_session,base,'/api/status')['authenticated']
-            assert len(api(old_session,base,'/api/overview')['sites'])==expected[0]
+            # .28 held sessions only in its process-local HashMap. The old process
+            # has stopped, so this historical session must NOT be authenticated.
+            assert not api(old_session,base,'/api/status')['authenticated']
+            print(f'{label}: historical .28 process-local session correctly expired on restart',flush=True)
+            # Establish a genuine durable .52 session through the same original
+            # synthetic account and its normal authenticated login endpoint.
+            durable_session=client()
+            api(durable_session,base,'/api/login',{'username':'admin','password':password})
+            assert api(durable_session,base,'/api/status')['authenticated']
+            assert len(api(durable_session,base,'/api/overview')['sites'])==expected[0]
         with connect(name) as c:
             assert version(c)==7 and state(c)==initial and old_indexes<=indexes(c)
             assert c.execute('SELECT count(*) FROM op_site_owners').fetchone()==(expected[0],)
@@ -134,8 +142,9 @@ def exercise(binaries,label):
             print(f'{label}: actual offline importer schema=8; installation/key byte parity and exact inherited PG rows',flush=True)
         for _ in range(2):
             with app(binaries[2],root,port,url,latest=True) as base:
-                status=api(old_session,base,'/api/status');assert status['authenticated']
-                assert len(api(old_session,base,'/api/overview')['sites'])==expected[0]
+                status=api(durable_session,base,'/api/status');assert status['authenticated']
+                assert not api(old_session,base,'/api/status')['authenticated']
+                assert len(api(durable_session,base,'/api/overview')['sites'])==expected[0]
                 new_session=client();api(new_session,base,'/api/login',{'username':'admin','password':password});assert api(new_session,base,'/api/status')['authenticated']
             with connect(name) as c:
                 assert version(c)==9 and extension(c)==(PINNED_TS,) and counts(c)==expected
@@ -145,7 +154,7 @@ def exercise(binaries,label):
                 assert c.execute("SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'op_dashboard_%' AND tgenabled='O'").fetchone()==(6,)
                 assert c.execute("SELECT count(*) FROM timescaledb_information.dimensions WHERE hypertable_schema='public' AND hypertable_name='op_checks' AND integer_interval=86400").fetchone()==(1,)
         assert fingerprint(root/'installation.sqlite')==stopped_installation and fingerprint(root/'master.key')==key
-        print(f'{label}: genuine .154 schema=9 twice, old session and fresh ordinary login retained, exact business/settings/index parity',flush=True)
+        print(f'{label}: genuine .154 schema=9 twice, durable .52 session and fresh ordinary login retained; .28 session stays anonymous, exact business/settings/index parity',flush=True)
 
 if __name__=='__main__':
     binaries=[pathlib.Path(p).resolve() for p in sys.argv[1:]];assert len(binaries)==3 and all(p.is_file() for p in binaries)
