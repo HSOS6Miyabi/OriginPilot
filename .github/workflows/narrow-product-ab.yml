@@ -1,0 +1,91 @@
+name: OriginPilot narrow scalar product comparison (no release)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  native-ab:
+    if: github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/op-narrow-product-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 6d41ae18f07e5d2b2cc627446f5575576a7f8ef4
+          path: scalar-baseline
+          persist-credentials: false
+      - name: Compile exact baseline and candidate with the same synthetic benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C scalar-baseline rev-parse HEAD)" = 6d41ae18f07e5d2b2cc627446f5575576a7f8ef4
+          cp tests/narrow_product_ab.rs scalar-baseline/tests/narrow_product_ab.rs
+          printf '\n#[cfg(test)]\n#[path="../tests/narrow_product_ab.rs"]\nmod narrow_product_ab;\n' >> scalar-baseline/src/db.rs
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/scalar-product-target"
+          export CARGO_INCREMENTAL=0
+          for arm in base narrow; do
+            work="$PWD"; if [ "$arm" = base ]; then work="$PWD/scalar-baseline"; fi
+            (cd "$work" && cargo test --release --locked --no-run --message-format=json) > "$RUNNER_TEMP/scalar-$arm-build.jsonl"
+            python3 - "$arm" <<'PY'
+          import json,os,pathlib,shutil,sys
+          arm=sys.argv[1]; root=pathlib.Path(os.environ["RUNNER_TEMP"])
+          artifacts=[]
+          for line in (root/f"scalar-{arm}-build.jsonl").read_text().splitlines():
+              try:r=json.loads(line)
+              except ValueError:continue
+              if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="originpilot" and r.get("profile",{}).get("test") and r.get("executable"):
+                  artifacts.append(r["executable"])
+          assert len(artifacts)==1,artifacts
+          shutil.copy2(artifacts[0],root/f"scalar-{arm}-tests")
+          PY
+          done
+      - name: Run disposable Timescale migration and balanced native Rust workload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${GITHUB_EVENT_NAME:-}" = pull_request
+          case "${GITHUB_HEAD_REF:-}" in review/op-narrow-product-*) ;; *) exit 3;; esac
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          fixture="op-narrow-product-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          label="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cleanup() {
+            if [ "$(docker inspect --format='{{index .Config.Labels "originpilot.narrow-product-fixture"}}' "$fixture" 2>/dev/null || true)" = "$label" ]; then
+              docker rm -fv "$fixture" >/dev/null
+            fi
+          }
+          trap cleanup EXIT
+          pass="$(openssl rand -hex 24)"
+          echo "::add-mask::$pass"
+          docker run -d --cpus=4 --memory=8g --pids-limit=512 --name "$fixture" --publish 127.0.0.1::5432 --label "originpilot.narrow-product-fixture=$label" \
+            -e POSTGRES_PASSWORD="$pass" -e TIMESCALEDB_TELEMETRY=off \
+            timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0 \
+            -c shared_preload_libraries=timescaledb,pg_stat_statements >/dev/null
+          for i in $(seq 1 60); do
+            if docker exec "$fixture" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then break; fi
+            test "$i" -lt 60; sleep 1
+          done
+          port="$(docker port "$fixture" 5432/tcp)"; port="${port##*:}"; [[ "$port" =~ ^[0-9]+$ ]]
+          export OP_TS_TEST_CONTROL_URL="postgresql://postgres:$pass@127.0.0.1:$port/postgres"
+          export ORIGINPILOT_DISPOSABLE_CI=1
+          "$RUNNER_TEMP/scalar-narrow-tests" scalar_migration_ --nocapture --test-threads=1 | tee narrow-migration-native.log
+          for arm in base narrow narrow base narrow base base narrow; do
+            OP_SCALAR_PRODUCT_ARM="$arm" "$RUNNER_TEMP/scalar-$arm-tests" scalar_product_native_ab --ignored --nocapture --test-threads=1 | tee -a narrow-product-native.log
+          done
+          python3 tests/narrow_product_gate.py narrow-product-native.log | tee narrow-product-summary.json
+          unset OP_TS_TEST_CONTROL_URL pass
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: narrow-product-native-evidence
+          path: |
+            narrow-migration-native.log
+            narrow-product-native.log
+            narrow-product-summary.json
+          if-no-files-found: warn
