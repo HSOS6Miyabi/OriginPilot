@@ -624,6 +624,33 @@ def main():
         expect(page.locator('#modal')).not_to_be_visible()
         expect(page.locator('.site').filter(has_text='Home IPv6')).not_to_contain_text('功能已禁用')
 
+        # Explicit single-origin monitor uses its own mode and no provider credentials.
+        page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor')
+        form.locator('[name=provider]').select_option('standalone')
+        expect(form.locator('[name=mode] option')).to_have_count(1)
+        expect(form.locator('[name=mode]')).to_have_value('monitor')
+        expect(form.locator('[name=origin_mode] option')).to_have_count(1)
+        expect(form.locator('[name=origin_mode]')).to_have_value('direct')
+        expect(form.locator('[data-origin]')).to_have_count(1)
+        for selector in ('[name=access_id]','[name=secret_key]','[name=zone_id]','[name=record_id]','[name=public_target]','[data-action=discover]','[data-action=origin-add]'):
+            expect(form.locator(selector)).to_have_count(0)
+        form.locator('input[name=name]').first.fill('Single Monitor fixture')
+        form.locator('[name=domain]').fill('standalone.example.com')
+        form.locator('[data-origin] [name=target]').fill('192.0.2.99')
+        form.locator('[data-origin] [name=health_url]').fill('https://origin99.example.com/health')
+        form.locator('[name=public_url]').fill('https://standalone.example.com/health')
+        for width in (320,390,1440):
+            page.set_viewport_size({'width':width,'height':900})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+            assert page.locator('#modal').evaluate('el=>el.scrollWidth <= el.clientWidth+1')
+            page.locator('#modal').evaluate('el=>el.scrollTop=0')
+            capture_modal(page,f'editor-standalone-{width}.png')
+            form.locator('[data-origin] [name=target]').scroll_into_view_if_needed()
+            capture_modal(page,f'editor-standalone-source-{width}.png',page.locator('#modal').evaluate('el=>el.scrollTop'))
+        form.get_by_role('button',name='保存配置').click()
+        expect(page.get_by_role('heading',name='Single Monitor fixture',exact=True)).to_be_visible()
+        assert saved[-1]['provider']=='standalone' and saved[-1]['mode']=='monitor' and saved[-1]['origin_mode']=='direct' and len(saved[-1]['origins'])==1
+        assert not saved[-1]['access_id'] and not saved[-1]['secret_key'] and not saved[-1]['zone_id']
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':

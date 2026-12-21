@@ -518,7 +518,7 @@ async fn legacy_unknown_provider_isolated_without_rebinding_or_losing_history(){
     for (i,mode) in ["monitor","automatic"].into_iter().enumerate(){
         let id=id();
         let mut old=serde_json::to_value(config()).unwrap();
-        old["provider"]=serde_json::json!("standalone");
+        old["provider"]=serde_json::json!(if i==0{"future-legacy"}else{"standalone"});
         old["mode"]=serde_json::json!(mode);
         old["name"]=serde_json::json!(format!("Legacy fixture {i}"));
         old["historical_unknown_field"]=serde_json::json!("keep exactly");
@@ -536,7 +536,7 @@ async fn legacy_unknown_provider_isolated_without_rebinding_or_losing_history(){
     let a_inventory=db.inventory_owned("alice").await.unwrap();
     assert_eq!(a_inventory.sites.len(),2);
     assert_eq!(a_inventory.unavailable.len(),2);
-    assert!(a_inventory.unavailable.iter().all(|s|unknown_ids.contains(&s.id)&&s.reason=="unknown_provider"&&s.provider.as_deref()==Some("standalone")));
+    assert!(a_inventory.unavailable.iter().all(|s|unknown_ids.contains(&s.id)&&matches!((s.provider.as_deref(),s.reason), (Some("future-legacy"),"unknown_provider")|(Some("standalone"),"invalid_config"))));
     let json=serde_json::to_string(&a_inventory.unavailable).unwrap();
     assert!(!json.contains("synthetic-envelope")&&!json.contains("historical_unknown_field")&&!json.contains("legacy_unknown"));
     let other=db.inventory_owned("bob").await.unwrap();

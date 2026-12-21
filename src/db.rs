@@ -114,7 +114,15 @@ fn decode_persisted(config:&str,runtime:&str)->std::result::Result<(Config,Runti
             "unknown_provider"
         }else{"invalid_config"}
     })?;
-    let runtime=serde_json::from_str(runtime).map_err(|_|"invalid_runtime")?;
+    let runtime:Runtime=serde_json::from_str(runtime).map_err(|_|"invalid_runtime")?;
+    if config.provider==Provider::Standalone{
+        // Admit only the explicit shape. Validate a copy; never invent or
+        // rewrite an existing origin ID or change persisted legacy text.
+        let mut checked=config.clone();
+        if !config.standalone_shape()||config.origins.iter().any(|o|uuid::Uuid::parse_str(&o.id).is_err())
+            ||checked.validate(&Credentials::default()).is_err(){return Err("invalid_config")}
+        if !runtime.standalone_unbound(){return Err("invalid_runtime")}
+    }
     Ok((config,runtime))
 }
 fn unavailable_site(id:String,config:&str,reason:&'static str)->UnavailableSite{
@@ -131,7 +139,8 @@ fn decode_site(row: &PgRow) -> Result<(Site, String)> {
     let (config,runtime)=decode_persisted(row.try_get("config")?,row.try_get("runtime")?)
         .map_err(|reason|anyhow!("站点已隔离，原配置保留: {reason}"))?;
     let secret: String = row.try_get("secret")?;
-    Ok((Site { id: row.try_get("id")?, config, runtime, has_credentials: !secret.is_empty() }, secret))
+    let has_credentials=config.provider!=Provider::Standalone&&!secret.is_empty();
+    Ok((Site { id: row.try_get("id")?, config, runtime, has_credentials }, secret))
 }
 fn event_row(r: &PgRow) -> Result<Event> {
     Ok(Event { id: r.try_get("id")?, site_id: r.try_get("site_id")?, ts: r.try_get("ts")?, kind: r.try_get("kind")?, message: r.try_get("message")?, from_origin: r.try_get("from_origin")?, to_origin: r.try_get("to_origin")?, request_id: r.try_get("request_id")? })
@@ -274,7 +283,7 @@ impl Db {
     }
     #[cfg(test)]
     pub async fn list(&self) -> Result<Vec<Site>> {
-        let rows = sqlx::query("SELECT id,config,secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;
+        let rows = sqlx::query("SELECT id,config,CASE WHEN config IS JSON OBJECT THEN CASE WHEN config::jsonb->>'provider'='standalone' THEN '' ELSE secret END ELSE '' END AS secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;
         rows.iter().map(|r| decode_site(r).map(|(s,_)| s)).collect()
     }
 
@@ -371,7 +380,7 @@ impl Db {
         Ok(None)
     }
     pub async fn get(&self, id: &str) -> Result<Option<(Site,String)>> {
-        sqlx::query("SELECT id,config,secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
+        sqlx::query("SELECT id,config,CASE WHEN config IS JSON OBJECT THEN CASE WHEN config::jsonb->>'provider'='standalone' THEN '' ELSE secret END ELSE '' END AS secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
     }
     pub async fn inventory_owned(&self, username:&str) -> Result<OwnedSiteInventory> {
         // Only the owner's rows, and only the presence of credentials, not
@@ -382,7 +391,10 @@ impl Db {
             let id:String=row.try_get("id")?;
             let raw:&str=row.try_get("config")?;
             match decode_persisted(raw,row.try_get("runtime")?) {
-                Ok((config,runtime))=>inventory.sites.push(Site{id,config,runtime,has_credentials:row.try_get("has_credentials")?}),
+                Ok((config,runtime))=>{
+                    let has_credentials=config.provider!=Provider::Standalone&&row.try_get::<bool,_>("has_credentials")?;
+                    inventory.sites.push(Site{id,config,runtime,has_credentials});
+                },
                 Err(reason)=>inventory.unavailable.push(unavailable_site(id,raw,reason)),
             }
         }
@@ -431,7 +443,7 @@ impl Db {
         Ok(deleted)
     }
     pub async fn get_owned(&self,id:&str,username:&str)->Result<Option<(Site,String)>> {
-        sqlx::query("SELECT s.id,s.config,s.secret,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.id=$1 AND o.username=$2").bind(id).bind(username).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
+        sqlx::query("SELECT s.id,s.config,CASE WHEN s.config IS JSON OBJECT THEN CASE WHEN s.config::jsonb->>'provider'='standalone' THEN '' ELSE s.secret END ELSE '' END AS secret,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.id=$1 AND o.username=$2").bind(id).bind(username).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
     }
     fn resource_key(site:&Site,username:&str)->String {
         let key=site.config.resource_key();
@@ -439,9 +451,13 @@ impl Db {
     }
     pub async fn ensure_dns_can_provision(&self,site_id:&str,config:&Config)->Result<()> {
         let Some(scope)=config.dns_write_scope() else{return Ok(())};
-        let rows=sqlx::query("SELECT config FROM op_sites WHERE id<>$1").bind(site_id).fetch_all(&self.pool).await?;
+        let rows=sqlx::query("SELECT config,runtime FROM op_sites WHERE id<>$1").bind(site_id).fetch_all(&self.pool).await?;
         for row in rows {
-            let other:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
+            let raw:String=row.try_get("config")?;
+            let other:Config=serde_json::from_str(&raw)?;
+            if other.provider==Provider::Standalone{
+                ensure!(decode_persisted(&raw,&row.try_get::<String,_>("runtime")?).is_ok(),"无法确认旧独立监测配置，保留原 DNS 保护");
+            }
             ensure!(other.dns_write_scope().as_deref()!=Some(scope.as_str()),
                 "Cannot create a missing DNS record while another writer is configured for this zone/name/type");
         }
@@ -454,7 +470,11 @@ impl Db {
         sqlx::query("UPDATE op_schema_version SET version=version WHERE id=1").execute(&mut **tx).await?;
         let rows=sqlx::query("SELECT config,runtime FROM op_sites WHERE id<>$1").bind(&site.id).fetch_all(&mut **tx).await?;
         for row in rows {
-            let other:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
+            let raw:String=row.try_get("config")?;
+            let other:Config=serde_json::from_str(&raw)?;
+            if other.provider==Provider::Standalone{
+                ensure!(decode_persisted(&raw,&row.try_get::<String,_>("runtime")?).is_ok(),"无法确认旧独立监测配置，保留原 DNS 保护");
+            }
             if other.dns_write_scope().as_deref()==Some(scope.as_str()) {
                 let rt:Runtime=serde_json::from_str(&row.try_get::<String,_>("runtime")?)?;
                 let candidate=[Some(&site.config.record_id),site.runtime.dns_record_id.as_ref(),site.runtime.pending_dns_record_id.as_ref()];
@@ -472,6 +492,7 @@ impl Db {
         self.create_owned(site,secret,"admin").await
     }
     pub async fn create_owned(&self, site: &Site, secret: &str, username:&str) -> Result<()> {
+        if site.config.provider==Provider::Standalone{ensure!(secret.is_empty()&&site.config.standalone_shape()&&site.runtime.standalone_unbound(),"独立监测不接受云绑定或凭据");}
         let mut tx=self.pool.begin().await?;
         Self::guard_dns_write_scope(&mut tx,site).await?;
         sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
@@ -482,7 +503,47 @@ impl Db {
         self.invalidate_schedules().await;
         Ok(())
     }
+    // The sealed legacy envelope and persisted resource identity are neither
+    // selected nor modified by this explicit pure-monitor update.
+    pub async fn toggle_standalone(&self,site:&Site)->Result<()>{
+        ensure!(site.config.standalone_shape()&&site.runtime.standalone_unbound(),"独立监测配置或运行状态无效");
+        let mut tx=self.pool.begin().await?;
+        let changed=sqlx::query("UPDATE op_sites SET config=jsonb_set(config::jsonb,'{enabled}',to_jsonb($1::boolean),false)::text,runtime=$2,updated_at=$3 WHERE id=$4 AND config::jsonb->>'provider'='standalone' AND config::jsonb->>'domain'=$5")
+            .bind(site.config.enabled).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).bind(&site.config.domain)
+            .execute(&mut *tx).await?.rows_affected();
+        ensure!(changed==1,"独立监测身份已变化");
+        Self::notify_schedules(&mut tx).await?;
+        tx.commit().await?;
+        self.invalidate_schedules().await;
+        Ok(())
+    }
+    pub async fn update_standalone(&self,site:&Site)->Result<()>{
+        ensure!(site.config.standalone_shape()&&site.runtime.standalone_unbound(),"独立监测配置或运行状态无效");
+        let mut tx=self.pool.begin().await?;
+        // A typed edit must not silently erase unknown historical extension keys.
+        // A normal pause/enable uses the separate field-only path above.
+        let previous:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1 FOR UPDATE").bind(&site.id).fetch_one(&mut *tx).await?;
+        let raw:serde_json::Value=serde_json::from_str(&previous)?;
+        let typed:Config=serde_json::from_value(raw.clone())?;
+        fn known_keys(raw:&serde_json::Value,typed:&serde_json::Value)->bool{
+            match (raw,typed){
+                (serde_json::Value::Object(r),serde_json::Value::Object(t))=>r.iter().all(|(k,v)|t.get(k).is_some_and(|other|known_keys(v,other))),
+                (serde_json::Value::Array(r),serde_json::Value::Array(t))=>r.len()==t.len()&&r.iter().zip(t).all(|(v,o)|known_keys(v,o)),
+                _=>true,
+            }
+        }
+        ensure!(known_keys(&raw,&serde_json::to_value(typed)?),"旧配置包含未识别扩展字段，保留原配置；可继续监测或暂停");
+        let changed=sqlx::query("UPDATE op_sites SET config=$1,runtime=$2,updated_at=$3 WHERE id=$4 AND config::jsonb->>'provider'='standalone' AND config::jsonb->>'domain'=$5")
+            .bind(serde_json::to_string(&site.config)?).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).bind(&site.config.domain)
+            .execute(&mut *tx).await?.rows_affected();
+        ensure!(changed==1,"独立监测身份已变化，不能自动替换原站点");
+        Self::notify_schedules(&mut tx).await?;
+        tx.commit().await?;
+        self.invalidate_schedules().await;
+        Ok(())
+    }
     pub async fn update(&self, site: &Site, secret: &str) -> Result<()> {
+        ensure!(site.config.provider!=Provider::Standalone,"独立监测须使用无云凭据更新路径");
         let owner=self.owner(&site.id).await?.ok_or_else(||anyhow!("站点不存在"))?;
         let mut tx=self.pool.begin().await?;
         Self::guard_dns_write_scope(&mut tx,site).await?;

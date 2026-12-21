@@ -31,3 +31,9 @@ The regression tests cover native owner isolation and normal scheduling,
 original values retained, offline import of a synthetic unknown provider and
 real service overview across restart, and Chromium 320/390/1440 diagnostics.
 Actual combined CI is required before production use.
+
+## Explicit standalone monitoring
+
+The standalone type is a newly defined single-origin monitor contract, not an inferred alias for any cloud provider or proof of an earlier implementation. Only monitor/direct, exactly one ordinary validated origin with its existing UUID, no cloud credentials or DNS/group binding, and no pending write intent are admitted. Other malformed or unknown configurations remain isolated. The existing ordinary owner-aware health checks run without using the sealed legacy column or calling a provider adapter. Automatic and simulated switching, cloud discovery and verification are not available. Existing provider origin-count and DNS ownership rules remain unchanged.
+
+Reading and scheduled monitoring do not rewrite the config, resource identity, ownership, or sealed legacy envelope. Normal health state and history are updated as with other monitored sites. Pause and enable modify only the enabled property (JSON formatting may change), preserving unknown extension values; explicit typed configuration edits are refused if unrecognized historical keys would be lost. No database migration or historical provider remapping is performed.

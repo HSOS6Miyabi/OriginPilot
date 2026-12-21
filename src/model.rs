@@ -10,7 +10,7 @@ pub fn id() -> String { Uuid::new_v4().to_string() }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny, CloudflareDns, Dnspod, AlibabaDns, Route53 }
+pub enum Provider { Edgeone, Esa, TencentCdn, AlibabaCdn, Cloudflare, Cloudfront, HuaweiCdn, Bunny, CloudflareDns, Dnspod, AlibabaDns, Route53, Standalone }
 impl Provider {
     pub fn token_auth(self)->bool { matches!(self,Self::Cloudflare|Self::CloudflareDns|Self::Bunny) }
     pub fn dns_only(self)->bool { matches!(self,Self::CloudflareDns|Self::Dnspod|Self::AlibabaDns|Self::Route53) }
@@ -132,6 +132,7 @@ fn default_region() -> String { "cn-hangzhou".into() }
 pub struct Credentials { pub access_id: String, pub secret_key: String }
 impl Credentials {
     pub fn validate_for(&self,provider:Provider)->Result<()> {
+        ensure!(provider!=Provider::Standalone,"独立监测没有云端适配器或凭据");
         ensure!(!self.secret_key.is_empty()&&self.secret_key.len()<=512,"请输入有效的云平台密钥或 API Token");
         if provider.token_auth() {
             ensure!(self.access_id.is_empty(),"此平台仅需要 API Token");
@@ -269,9 +270,21 @@ impl Config {
             Provider::Cloudfront => format!("cloudfront:{}",self.zone_id),
             Provider::HuaweiCdn => format!("huawei-cdn:{}",self.domain),
             Provider::Bunny => format!("bunny:{}",self.record_id),
+            Provider::Standalone => format!("standalone:{}",self.domain.to_ascii_lowercase()),
         }
     }
+    pub fn standalone_shape(&self)->bool{
+        self.provider==Provider::Standalone&&self.mode==Mode::Monitor&&self.origin_mode==OriginMode::Direct
+            &&self.origins.len()==1&&self.ddns.is_none()&&!self.allow_overwrite
+            &&self.zone_id.is_empty()&&self.record_id.is_empty()&&self.dns_record_type.is_empty()
+            &&self.origin_group_id.is_empty()&&self.origin_host.is_empty()&&self.public_target.is_empty()
+            &&self.origins.iter().all(|o|o.members.is_empty()&&o.upstream_ports.is_empty()&&o.priority.is_none())
+    }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
+        if self.provider==Provider::Standalone {
+            ensure!(self.standalone_shape(),"独立监测只允许单个直接源站、仅监视模式且无云端配置");
+            ensure!(credentials.access_id.is_empty()&&credentials.secret_key.is_empty(),"独立监测不接受云凭据");
+        }
         self.name = self.name.trim().to_owned();
         self.website = self.website.trim().to_owned();
         ensure!(self.website.chars().count()<=100,"网站分组名称最多 100 个字符");
@@ -305,7 +318,7 @@ impl Config {
         ensure!(self.recovery_seconds <= 86400 && self.dwell_seconds <= 86400, "恢复确认和回切等待不得超过 86400 秒");
         ensure!((10..=3600).contains(&self.retry_seconds), "API 重试间隔应为 10–3600 秒");
         ensure!((15..=3600).contains(&self.confirm_seconds), "配置确认等待应为 15–3600 秒");
-        if self.mode!=Mode::Ddns{ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");}
+        if self.mode!=Mode::Ddns&&self.provider!=Provider::Standalone{ensure!((2..=16).contains(&self.origins.len()), "请配置 2–16 个源站，顺序代表优先级");}
         ensure!(self.origin_host.is_empty() || valid_target(&self.origin_host), "回源 Host 必须为域名或 IP");
         match self.provider {
             Provider::Edgeone => ensure!(self.zone_id.starts_with("zone-") && self.zone_id.len() <= 100 && self.zone_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "请输入 EO ZoneId"),
@@ -318,7 +331,7 @@ impl Config {
                 }
                 ensure!(matches!(self.region.as_str(), "cn-hangzhou" | "ap-southeast-1"), "ESA 区域无效");
             }
-            Provider::TencentCdn | Provider::AlibabaCdn => {}
+            Provider::TencentCdn | Provider::AlibabaCdn | Provider::Standalone => {}
             Provider::Cloudflare|Provider::CloudflareDns => {
                 self.zone_id=self.zone_id.to_ascii_lowercase();
                 ensure!(self.zone_id.len()==32&&self.zone_id.bytes().all(|b|b.is_ascii_hexdigit()),"请输入 Cloudflare Zone ID（32 位十六进制）");
@@ -632,6 +645,10 @@ pub struct Runtime {
     pub dns_missing: bool,
 }
 impl Runtime {
+    pub fn standalone_unbound(&self)->bool{
+        self.pending.is_none()&&self.dns_record_id.is_none()&&self.pending_dns_record_id.is_none()
+            &&self.pending_dns_ttl.is_none()&&self.dns_creation_target.is_none()&&!self.dns_missing
+    }
     pub fn reset_observations(&mut self) {
         self.health.clear(); self.public=None; self.last_cycle=0;
         self.last_cloud=0; self.last_cloud_attempt=0; self.cloud_error.clear(); self.dns_missing=false;

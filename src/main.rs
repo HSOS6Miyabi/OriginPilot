@@ -151,6 +151,10 @@ fn validate_user_config(user:&str,cfg:&Config)->Result<()>{
     Ok(())
 }
 fn credentials(i:&SiteInput,old:Option<Credentials>)->Result<Credentials>{
+    if i.config.provider==Provider::Standalone{
+        ensure!(i.access_id.is_empty()&&i.secret_key.is_empty(),"独立监测不接受云凭据");
+        return Ok(Credentials::default())
+    }
     if i.access_id.is_empty()&&i.secret_key.is_empty(){return Ok(old.unwrap_or_default())}
     let c=Credentials{access_id:if i.config.provider.token_auth(){String::new()}else{i.access_id.trim().into()},secret_key:i.secret_key.clone()};
     c.validate_for(i.config.provider)?;Ok(c)
@@ -160,7 +164,16 @@ async fn dns_scope_lock(a:&App,cfg:&Config)->Option<tokio::sync::OwnedMutexGuard
     Some(a.site_lock(&format!("dns-scope:{scope}")).await.lock_owned().await)
 }
 async fn save_new(State(a):State<Arc<App>>,h:HeaderMap,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;let _scope=dns_scope_lock(&a,&i.config).await;let runtime=engine::verify_enrollment(&a,&i.config,&c,None).await?;let id=id();let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};let s=Site{id:id.clone(),config:i.config,runtime,has_credentials:!secret.is_empty()};let _guard=a.site_creation_lock.lock().await;ensure!(user=="admin"||d.count_owned(&user).await?<16,"普通用户最多创建 16 个站点");d.create_owned(&s,&secret,&user).await?;Ok(Json(json!({"id":id})))}
-async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;let _scope=dns_scope_lock(&a,&i.config).await;let runtime=engine::verify_enrollment(&a,&i.config,&c,Some((&s.config,&s.runtime))).await?;let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime,has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
+async fn save_existing(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(mut i):Json<SiteInput>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后修改");
+    if s.config.provider==Provider::Standalone||i.config.provider==Provider::Standalone{
+        ensure!(s.config.provider==Provider::Standalone&&i.config.provider==Provider::Standalone,"独立监测与云管理实例不能直接转换，请另建实例");
+        ensure!(s.config.domain==i.config.domain,"独立监测保留原站点标识，不能直接更改域名");
+        let c=credentials(&i,None)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;
+        let runtime=engine::verify_enrollment(&a,&i.config,&c,Some((&s.config,&s.runtime))).await?;
+        d.update_standalone(&Site{id:id.clone(),config:i.config,runtime,has_credentials:false}).await?;
+        return Ok(Json(json!({"id":id})))
+    }
+    let old=if secret.is_empty()||s.config.provider!=i.config.provider{None}else{Some(a.vault.decode_credentials(&id,&secret)?)};let c=credentials(&i,old)?;i.config.validate(&c)?;validate_user_config(&user,&i.config)?;let _scope=dns_scope_lock(&a,&i.config).await;let runtime=engine::verify_enrollment(&a,&i.config,&c,Some((&s.config,&s.runtime))).await?;let secret=if c.secret_key.is_empty(){String::new()}else{a.vault.encode_credentials(&id,&c)?};d.update(&Site{id:id.clone(),config:i.config,runtime,has_credentials:!secret.is_empty()},&secret).await?;Ok(Json(json!({"id":id})))}
 #[derive(Deserialize)]struct Enable{enabled:bool}
 async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(i):Json<Enable>)->Api{
     let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
@@ -171,7 +184,7 @@ async fn enable(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Json(
     if s.config.enabled!=i.enabled {
         s.config.enabled=i.enabled;
         if i.enabled{s.runtime.reset_observations();}else{s.runtime.status="paused".into();}
-        d.update(&s,&secret).await?;
+        if s.config.provider==Provider::Standalone{d.toggle_standalone(&s).await?;}else{d.update(&s,&secret).await?;}
     }
     Ok(Json(json!({"enabled":s.config.enabled})))
 }
@@ -196,6 +209,7 @@ async fn probe_now(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->
 }
 async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::DiscoverInput>)->Api {
     let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;
+    ensure!(i.provider!=Provider::Standalone,"独立监测不发现云端资源");
     let c=if i.access_id.is_empty()&&i.secret_key.is_empty()&&!i.site_id.is_empty(){
         let d=a.database().await?;let (s,secret)=owned_site(&d,&i.site_id,&user).await?;
         ensure!(s.config.provider==i.provider&&!secret.is_empty(),"请填写对应平台的访问凭据");
@@ -205,7 +219,7 @@ async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::D
     Ok(Json(providers::discover(&a.cloud_client,&i,&c).await?))
 }
 async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,_)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;Ok(Json(json!({"ok":true})))}
-async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let cfg=engine::effective_config(&s.config,&s.runtime);match engine::verify_target(&a,&cfg,&c).await?{engine::VerifiedTarget::Found{record_id,observed:obs}=>Ok(Json(json!({"exists":true,"record_id":record_id,"target":obs.target,"record_type":obs.record_type,"request_id":obs.request_id,"managed":cfg.mode==Mode::Ddns||cfg.by_target(&obs.target).is_some()}))),engine::VerifiedTarget::DnsAbsent=>Ok(Json(json!({"exists":false,"target":"","record_type":cfg.dns_type(),"request_id":"","managed":false})))}}
+async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.config.provider!=Provider::Standalone,"独立监测不查询云端");ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let cfg=engine::effective_config(&s.config,&s.runtime);match engine::verify_target(&a,&cfg,&c).await?{engine::VerifiedTarget::Found{record_id,observed:obs}=>Ok(Json(json!({"exists":true,"record_id":record_id,"target":obs.target,"record_type":obs.record_type,"request_id":obs.request_id,"managed":cfg.mode==Mode::Ddns||cfg.by_target(&obs.target).is_some()}))),engine::VerifiedTarget::DnsAbsent=>Ok(Json(json!({"exists":false,"target":"","record_type":cfg.dns_type(),"request_id":"","managed":false})))}}
 async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<history::Window>)->Api<db::Report>{
     let (user,_account)=authorize(&a,&h).await?;let span=r.span(now())?;let d=a.database().await?;
     if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}

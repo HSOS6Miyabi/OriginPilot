@@ -204,6 +204,10 @@ pub async fn verify_target(app:&App,cfg:&Config,creds:&Credentials)->Result<Veri
 }
 
 pub async fn verify_enrollment(app:&App,cfg:&Config,creds:&Credentials,prior:Option<(&Config,&Runtime)>)->Result<Runtime> {
+    if cfg.provider==Provider::Standalone {
+        anyhow::ensure!(cfg.standalone_shape()&&creds.access_id.is_empty()&&creds.secret_key.is_empty(),"独立监测不允许云绑定或凭据");
+        return Ok(Runtime::default());
+    }
     let mut runtime=Runtime::default();
     if let Some((previous,rt))=prior {
         runtime.last_switch=rt.last_switch;
@@ -450,6 +454,8 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     let lock=app.site_lock(&site_id).await;let _guard=lock.lock().await;
     let Some((site,secret))=db.get_owned(&site_id,&owner).await? else{db.invalidate_schedules().await;return Ok(())};
     let cfg=&site.config;let mut rt=site.runtime;
+    let standalone=cfg.provider==Provider::Standalone;
+    if standalone{anyhow::ensure!(cfg.standalone_shape()&&rt.standalone_unbound(),"独立监测状态无效，须隔离");}
     // The cached decision may already have raced a committed control update.
     // Compare live, owner-scoped scheduling inputs while the existing per-site guard is held.
     if let Some(stamp)=expected {
@@ -469,7 +475,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     if cfg.mode==Mode::Ddns{return crate::ddns::cycle(&app,&db,&site_id,cfg,&mut rt,&secret,check_health).await;}
     if !check_health&&rt.pending.is_none(){return Ok(())}
     let confirming_at_start=rt.pending.is_some();
-    let use_cloud=cfg.mode==Mode::Automatic || confirming_at_start;
+    let use_cloud=!standalone&&(cfg.mode==Mode::Automatic || confirming_at_start);
     let creds=if use_cloud && !secret.is_empty(){app.vault.decode_credentials(&site_id,&secret)?}else{Credentials::default()};
     if check_health {
         let prober=app.prober.for_owner(&owner);let rows=prober.check_site(cfg).await;
@@ -493,7 +499,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
     // A tick that started with a pending request only resolves that request.
     let effective=effective_config(cfg,&rt);
-    let guarded_observation=preflight_switch(
+    let guarded_observation=if standalone{None}else{preflight_switch(
         &app.cloud_permits,&site_id,cfg,&mut rt,&mut events,check_health&&!confirming_at_start,now,
         async {
             let result=read_target(&app.cloud_client,&effective,&creds).await?;
@@ -502,7 +508,7 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
             }
             Ok(result)
         },
-    ).await?;
+    ).await?};
     let (status,decision)=assess(cfg,&rt,now());
     if status=="no_healthy" && rt.status!=status {
         events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));

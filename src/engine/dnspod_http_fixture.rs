@@ -252,3 +252,103 @@ async fn dnspod_lookup_denied_does_not_arm_a_creation() {run_scenario(Scenario::
 
 #[tokio::test]
 async fn dnspod_readiness_can_expire_between_absence_read_and_write() {run_scenario(Scenario::ExpiredReadiness).await;}
+
+
+#[tokio::test]
+async fn standalone_legacy_monitor_actual_health_and_no_cloud_calls() {
+    use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+    let db=crate::db::test_db().await;
+    let healthy=Arc::new(AtomicBool::new(true));
+    let origin_calls=Arc::new(AtomicUsize::new(0));
+    let public_calls=Arc::new(AtomicUsize::new(0));
+    let cloud_calls=Arc::new(AtomicUsize::new(0));
+    let router=Router::new()
+        .route("/origin",get({let h=healthy.clone();let n=origin_calls.clone();move||{
+            let status=if h.load(Ordering::SeqCst){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE};
+            n.fetch_add(1,Ordering::SeqCst);async move{status}
+        }}))
+        .route("/public",get({let h=healthy.clone();let n=public_calls.clone();move||{
+            let status=if h.load(Ordering::SeqCst){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE};
+            n.fetch_add(1,Ordering::SeqCst);async move{status}
+        }}))
+        .fallback({let n=cloud_calls.clone();move||{n.fetch_add(1,Ordering::SeqCst);async{StatusCode::BAD_REQUEST}}});
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://{}",listener.local_addr().unwrap());
+    let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap()});
+    let app=make_app(db.clone()).await;
+    let mut cfg=crate::tests::config();
+    cfg.provider=Provider::Standalone;cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+    cfg.origins.truncate(1);cfg.failure_count=1;cfg.recovery_count=1;
+    cfg.origins[0].target="127.0.0.1".into();
+    cfg.origins[0].connect_mode=ConnectionMode::Independent;
+    cfg.origins[0].health_url=format!("{base}/origin");
+    cfg.public_url=format!("{base}/public");
+    cfg.validate(&Credentials::default()).unwrap();
+    let site_id=id();let origin_id=cfg.origins[0].id.clone();
+    let seed=Site{id:site_id.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&seed,"").await.unwrap();
+    let mut raw=serde_json::to_value(&cfg).unwrap();
+    raw["legacy_extension"]=json!({"keep":"literal"});raw["origins"][0]["legacy_origin_extension"]=json!(true);
+    let raw=serde_json::to_string_pretty(&raw).unwrap();
+    let opaque="synthetic-opaque-envelope-not-a-real-key";
+    sqlx::query("UPDATE op_sites SET config=$1,secret=$2 WHERE id=$3").bind(&raw).bind(opaque).bind(&site_id).execute(&db.pool).await.unwrap();
+    let before:(String,String,String)=sqlx::query_as("SELECT config,secret,resource_key FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    let inventory=db.inventory_owned("admin").await.unwrap();
+    assert!(inventory.sites.iter().any(|s|s.id==site_id&&!s.has_credentials));
+    assert!(inventory.unavailable.is_empty());
+    let (site,projected)=db.get_owned(&site_id,"admin").await.unwrap().unwrap();
+    assert!(projected.is_empty()&&!site.has_credentials);
+    let listener_db=db.clone();
+    let scheduler_listener=tokio::spawn(async move{listener_db.listen_schedules().await});
+    let schedules=tokio::time::timeout(Duration::from_secs(5),async{
+        loop{
+            if let Some(s)=db.schedules().await.unwrap(){break s}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(schedules.iter().any(|s|s.id==site_id&&s.owner=="admin"&&s.enabled&&s.mode==Mode::Monitor&&s.origin_mode==OriginMode::Direct));
+    let mut invalid=cfg.clone();invalid.mode=Mode::Automatic;assert!(invalid.validate(&Credentials::default()).is_err());
+    let mut invalid=cfg.clone();invalid.origins.push(invalid.origins[0].clone());assert!(invalid.validate(&Credentials::default()).is_err());
+    let mut invalid=cfg.clone();invalid.zone_id="zone-fixture".into();assert!(invalid.validate(&Credentials::default()).is_err());
+    let start=now();
+    providers::with_test_provider_endpoint(base.clone(),async {
+        for (i,state) in [true,false,true].into_iter().enumerate() {
+            if i>0 {
+                let previous=db.get(&site_id).await.unwrap().unwrap().0.runtime.last_cycle;
+                tokio::time::timeout(Duration::from_secs(3),async {
+                    while now()<=previous {tokio::time::sleep(Duration::from_millis(20)).await;}
+                }).await.unwrap();
+            }
+            healthy.store(state,Ordering::SeqCst);
+            cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
+            let (s,empty)=db.get(&site_id).await.unwrap().unwrap();assert!(empty.is_empty());
+            assert_eq!(s.runtime.status,"monitoring");
+            assert_eq!(s.runtime.health[&origin_id].status,if state{HealthStatus::Healthy}else{HealthStatus::Unhealthy});
+            assert_eq!(s.runtime.public.as_ref().unwrap().ok,state);
+            assert!(s.runtime.standalone_unbound()&&s.runtime.active.is_none());
+            assert_eq!(s.runtime.last_switch,0);
+        }
+    }).await;
+    assert_eq!(origin_calls.load(Ordering::SeqCst),3);
+    assert_eq!(public_calls.load(Ordering::SeqCst),3);
+    assert_eq!(cloud_calls.load(Ordering::SeqCst),0);
+    let report=db.report_between(&site_id,start-1,now()+1).await.unwrap();
+    assert!(report.events.iter().any(|e|e.kind=="origin_down"));
+    assert!(report.events.iter().any(|e|e.kind=="origin_up"));
+    assert!(report.events.iter().any(|e|e.kind=="public_down"));
+    assert!(report.events.iter().any(|e|e.kind=="public_up"));
+    assert!(report.events.iter().all(|e|!e.kind.starts_with("switch_")));
+    let after:(String,String,String)=sqlx::query_as("SELECT config,secret,resource_key FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(before,after,"normal monitoring may update runtime and history, never config or legacy identity");
+    let (unchanged,_)=db.get(&site_id).await.unwrap().unwrap();
+    assert!(db.update_standalone(&unchanged).await.is_err(),"typed edit must not erase unknown historical keys");
+    let (mut paused,_)=db.get(&site_id).await.unwrap().unwrap();
+    paused.config.enabled=false;paused.runtime.status="paused".into();
+    db.toggle_standalone(&paused).await.unwrap();
+    let (changed,secret,key):(String,String,String)=sqlx::query_as("SELECT config,secret,resource_key FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    let mut expected:Value=serde_json::from_str(&before.0).unwrap();expected["enabled"]=json!(false);
+    assert_eq!(serde_json::from_str::<Value>(&changed).unwrap(),expected);
+    assert_eq!(secret,opaque);assert_eq!(key,before.2);
+    scheduler_listener.abort();
+    task.abort();
+}
