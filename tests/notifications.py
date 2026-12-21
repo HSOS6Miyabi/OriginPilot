@@ -65,6 +65,10 @@ def run(binary,kind,url=""):
                 api("/notifications","PUT",cfg)
                 assert api("/notifications")["config"]["event_types"]==["origin_down"]
                 api("/notifications/test","POST",{});assert len(relay.messages)==1
+                test_msg=email.message_from_bytes(relay.messages[0],policy=email.policy.default)
+                assert test_msg.get_content_type()=="multipart/alternative"
+                assert "SMTP 服务已受理" in test_msg.get_body(preferencelist=("plain",)).get_content()
+                assert "SMTP 服务已受理" in test_msg.get_body(preferencelist=("html",)).get_content()
                 site_ids=[]
                 for index in range(2):
                     domain=f"notify-{index}.example.com"
@@ -82,7 +86,14 @@ def run(binary,kind,url=""):
                 msg=email.message_from_bytes(relay.messages[-1],policy=email.policy.default)
                 body=msg.get_body(preferencelist=("plain",)).get_content()
                 assert "notify-0.example.com" in body and "notify-1.example.com" in body,body
-                assert "2 个加速实例" in str(msg["Subject"])
+                assert str(msg["Subject"])=="notify-0.example.com、notify-1.example.com 源站故障"
+                assert msg.get_content_type()=="multipart/alternative"
+                assert msg["From"].addresses[0].display_name=="OriginPilot"
+                html=msg.get_body(preferencelist=("html",)).get_content()
+                assert "2 个实例 · 2 条事件" in html
+                assert "异常 2 · 恢复 0 · 切换与更新 0 · 其他 0" in body
+                assert body.count(" UTC [")==2
+                assert all(domain in html for domain in ("notify-0.example.com","notify-1.example.com"))
                 assert all(s["runtime"]["status"]=="fallback" for s in rows())
                 first.code=200;wait(lambda:all(s["runtime"]["status"]=="primary" for s in rows()))
                 assert api("/notifications")["pending"]==0
