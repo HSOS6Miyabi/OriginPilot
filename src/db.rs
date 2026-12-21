@@ -4,7 +4,8 @@ use anyhow::{anyhow, ensure, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
 use sqlx::{postgres::{PgPoolOptions, PgRow}, PgPool, Row};
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+#[cfg(test)] use std::time::Instant;
 
 #[derive(Clone)]
 pub struct Vault(Aes256Gcm);
@@ -28,18 +29,61 @@ impl Vault {
 #[derive(Clone)]
 pub struct Db {
     pub pool: PgPool,
-    schedules: Arc<tokio::sync::Mutex<Option<ScheduleCache>>>,
+    schedules: Arc<tokio::sync::Mutex<ScheduleState>>,
+    schedule_reload: Arc<tokio::sync::Mutex<()>>,
 }
 
-struct ScheduleCache {
-    loaded: Instant,
-    sites: HashMap<String, Schedule>,
+#[derive(Default)]
+struct ScheduleState {
+    ready: bool,
+    epoch: u64,
+    sites: Option<HashMap<String, Schedule>>,
+    retry_at: Option<tokio::time::Instant>,
+    retry_failures: u8,
+}
+
+impl ScheduleState {
+    fn clear_retry(&mut self) {
+        self.retry_at=None;
+        self.retry_failures=0;
+    }
+    fn retry_pending(&self, now:tokio::time::Instant)->bool {
+        self.retry_at.is_some_and(|at|at>now)
+    }
+    fn defer_reload(&mut self, now:tokio::time::Instant) {
+        // Only failed snapshots arm this deadline; a healthy cached snapshot never does.
+        let delay=Duration::from_secs((3u64 << self.retry_failures.min(3)).min(15));
+        self.retry_failures=self.retry_failures.saturating_add(1);
+        self.retry_at=Some(now+delay);
+    }
+}
+
+#[cfg(test)]
+mod schedule_retry_tests {
+    use super::*;
+    #[test]
+    fn snapshot_retry_is_failure_only_and_capped() {
+        let mut state=ScheduleState::default();
+        let mut at=tokio::time::Instant::now();
+        assert!(!state.retry_pending(at));
+        for delay in [3,6,12,15,15] {
+            state.defer_reload(at);
+            assert!(state.retry_pending(at+Duration::from_secs(delay-1)));
+            at+=Duration::from_secs(delay);
+            assert!(!state.retry_pending(at));
+        }
+        state.clear_retry();
+        assert!(!state.retry_pending(at));
+        state.defer_reload(at);
+        assert_eq!(state.retry_at,Some(at+Duration::from_secs(3)));
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Schedule {
     pub id: String,
     pub owner: String,
+    pub owner_enabled: bool,
     pub mode: Mode,
     pub origin_mode: OriginMode,
     pub enabled: bool,
@@ -185,7 +229,7 @@ impl Db {
             anyhow::bail!("既有 OriginPilot 数据库尚未导入安装状态；请先执行离线迁移，不可直接启动");
         }
         migrate(&pool).await.context("无法升级数据库结构")?;
-        Ok(Self { pool, schedules: Arc::default() })
+        Ok(Self { pool, schedules: Arc::default(), schedule_reload: Arc::default() })
     }
     pub async fn reset_runtime(&self)->Result<()> {
         let mut tx=self.pool.begin().await?;
@@ -196,8 +240,9 @@ impl Db {
             rt.reset_observations();
             sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(&rt)?).bind(id).execute(&mut *tx).await?;
         }
+        Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
-        *self.schedules.lock().await=None;
+        self.invalidate_schedules().await;
         Ok(())
     }
     #[cfg(test)]
@@ -205,33 +250,103 @@ impl Db {
         let rows = sqlx::query("SELECT id,config,secret,runtime FROM op_sites ORDER BY updated_at DESC,id").fetch_all(&self.pool).await?;
         rows.iter().map(|r| decode_site(r).map(|(s,_)| s)).collect()
     }
-    pub async fn schedules(&self) -> Result<Vec<Schedule>> {
-        // The controller shares one schedule across all workers. A periodic reload also
-        // reconciles writes completed by the database after a caller was cancelled.
-        let mut cache=self.schedules.lock().await;
-        if let Some(current)=cache.as_ref().filter(|c|c.loaded.elapsed()<Duration::from_secs(60)){
-            return Ok(current.sites.values().cloned().collect());
-        }
-        #[derive(serde::Deserialize)]
-        struct Timing { enabled:bool, interval:u64, mode:Mode, #[serde(default)] origin_mode:OriginMode }
-        #[derive(Default,serde::Deserialize)]
-        #[serde(default)]
-        struct Progress { last_cycle:i64, last_cloud_attempt:i64, pending:Option<serde::de::IgnoredAny> }
 
-        let rows=sqlx::query("SELECT s.id,s.updated_at,s.config,s.runtime,o.username FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id").fetch_all(&self.pool).await?;
-        let mut sites=HashMap::with_capacity(rows.len());
-        for r in rows {
-            let id:String=r.try_get("id")?;
-            let cfg:Timing=serde_json::from_str(r.try_get("config")?)?;
-            let rt:Progress=serde_json::from_str(r.try_get("runtime")?)?;
-            sites.insert(id.clone(),Schedule {
-                id, owner:r.try_get("username")?, updated_at:r.try_get("updated_at")?, enabled:cfg.enabled, interval:cfg.interval,mode:cfg.mode,origin_mode:cfg.origin_mode,
-                last_cycle:rt.last_cycle, last_cloud_attempt:rt.last_cloud_attempt, pending:rt.pending.is_some(),
-            });
+    pub async fn notify_schedules(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>)->Result<()> {
+        sqlx::query("SELECT pg_notify('originpilot_schedule_change','')").execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    pub async fn invalidate_schedules(&self) {
+        let mut state=self.schedules.lock().await;
+        state.epoch=state.epoch.wrapping_add(1);
+        state.sites=None;
+        state.clear_retry();
+    }
+
+    async fn schedule_listener_state(&self,ready:bool) {
+        let mut state=self.schedules.lock().await;
+        state.ready=ready;
+        state.epoch=state.epoch.wrapping_add(1);
+        state.sites=None;
+        state.clear_retry();
+    }
+
+    pub async fn listen_schedules(&self) {
+        let options=(*self.pool.connect_options()).clone().application_name("originpilot-schedule-listener");
+        let pool=PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5)).connect_lazy_with(options);
+        let mut delay=Duration::from_millis(250);
+        loop{
+            let result=async {
+                let mut l=sqlx::postgres::PgListener::connect_with(&pool).await?;
+                l.listen("originpilot_schedule_change").await?;
+                delay=Duration::from_millis(250);
+                self.schedule_listener_state(true).await;
+                while l.try_recv().await?.is_some(){self.invalidate_schedules().await;}
+                Ok::<(),sqlx::Error>(())
+            }.await;
+            self.schedule_listener_state(false).await;
+            if let Err(error)=result{tracing::warn!(error=%error,"schedule change listener interrupted");}
+            tokio::time::sleep(delay).await;
+            delay=(delay*2).min(Duration::from_secs(15));
         }
-        let result=sites.values().cloned().collect();
-        *cache=Some(ScheduleCache{loaded:Instant::now(),sites});
-        Ok(result)
+    }
+
+    pub async fn schedules(&self) -> Result<Option<Vec<Schedule>>> {
+        {
+            let state=self.schedules.lock().await;
+            if !state.ready{return Ok(None);}
+            if let Some(s)=state.sites.as_ref(){return Ok(Some(s.values().cloned().collect()));}
+        }
+        let _reload=self.schedule_reload.lock().await;
+        for _ in 0..3 {
+            let epoch={
+                let state=self.schedules.lock().await;
+                if !state.ready||state.retry_pending(tokio::time::Instant::now()){return Ok(None);}
+                if let Some(s)=state.sites.as_ref(){return Ok(Some(s.values().cloned().collect()));}
+                state.epoch
+            };
+            #[derive(serde::Deserialize)]
+            struct Timing { enabled:bool, interval:u64, mode:Mode, #[serde(default)] origin_mode:OriginMode }
+            #[derive(Default,serde::Deserialize)]
+            #[serde(default)]
+            struct Progress { last_cycle:i64,last_cloud_attempt:i64,pending:Option<serde::de::IgnoredAny> }
+
+            // One PostgreSQL MVCC snapshot reads site configuration, runtime, owner and authorization.
+            let result:Result<HashMap<String,Schedule>>=async{
+            let rows=sqlx::query("SELECT s.id,s.updated_at,s.config,s.runtime,o.username,
+                COALESCE(a.enabled,false) OR o.username='admin' AS owner_enabled
+                FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id
+                LEFT JOIN op_auth_accounts a ON a.username=o.username").fetch_all(&self.pool).await?;
+            let mut sites=HashMap::with_capacity(rows.len());
+            for r in rows {
+                let id:String=r.try_get("id")?;
+                let cfg:Timing=serde_json::from_str(r.try_get("config")?)?;
+                let rt:Progress=serde_json::from_str(r.try_get("runtime")?)?;
+                sites.insert(id.clone(),Schedule {
+                    id,owner:r.try_get("username")?,owner_enabled:r.try_get("owner_enabled")?,
+                    updated_at:r.try_get("updated_at")?,enabled:cfg.enabled,interval:cfg.interval,mode:cfg.mode,origin_mode:cfg.origin_mode,
+                    last_cycle:rt.last_cycle,last_cloud_attempt:rt.last_cloud_attempt,pending:rt.pending.is_some(),
+                });
+            }
+            Ok(sites)
+            }.await;
+            let mut state=self.schedules.lock().await;
+            if !state.ready{return Ok(None);}
+            if state.epoch!=epoch{continue;}
+            let sites=match result{
+                Ok(sites)=>sites,
+                Err(error)=>{
+                    state.defer_reload(tokio::time::Instant::now());
+                    return Err(error);
+                }
+            };
+            state.clear_retry();
+            let results=sites.values().cloned().collect();
+            state.sites=Some(sites);
+            return Ok(Some(results));
+        }
+        // Active mutations prevented a consistent publish; don't launch from an older snapshot.
+        Ok(None)
     }
     pub async fn get(&self, id: &str) -> Result<Option<(Site,String)>> {
         sqlx::query("SELECT id,config,secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
@@ -261,8 +376,9 @@ impl Db {
             if !cfg.enabled&&rt.pending.is_none(){rt.status="paused".into();}
             sqlx::query("UPDATE op_sites SET runtime=$1,updated_at=$2 WHERE id=$3").bind(serde_json::to_string(&rt)?).bind(now()).bind(id).execute(&mut *tx).await?;
         }
+        Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
-        *self.schedules.lock().await=None;
+        self.invalidate_schedules().await;
         Ok(())
     }
     pub async fn delete_owned(&self,username:&str)->Result<u64>{
@@ -275,8 +391,9 @@ impl Db {
         }
         let deleted=sqlx::query("DELETE FROM op_sites WHERE id IN (SELECT site_id FROM op_site_owners WHERE username=$1)").bind(username).execute(&mut *tx).await?.rows_affected();
         sqlx::query("DELETE FROM op_site_owners WHERE username=$1").bind(username).execute(&mut *tx).await?;
+        Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
-        *self.schedules.lock().await=None;
+        self.invalidate_schedules().await;
         Ok(deleted)
     }
     pub async fn get_owned(&self,id:&str,username:&str)->Result<Option<(Site,String)>> {
@@ -326,8 +443,9 @@ impl Db {
         sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(&site.id).bind(Self::resource_key(site,username)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO op_site_owners(site_id,username) VALUES($1,$2)").bind(&site.id).bind(username).execute(&mut *tx).await?;
+        Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
-        *self.schedules.lock().await=None;
+        self.invalidate_schedules().await;
         Ok(())
     }
     pub async fn update(&self, site: &Site, secret: &str) -> Result<()> {
@@ -336,8 +454,9 @@ impl Db {
         Self::guard_dns_write_scope(&mut tx,site).await?;
         sqlx::query("UPDATE op_sites SET resource_key=$1,config=$2,secret=$3,runtime=$4,updated_at=$5 WHERE id=$6")
             .bind(Self::resource_key(site,&owner)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&mut *tx).await?;
+        Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
-        *self.schedules.lock().await=None;
+        self.invalidate_schedules().await;
         Ok(())
     }
     pub async fn delete(&self, site: &str) -> Result<()> {
@@ -347,8 +466,9 @@ impl Db {
         sqlx::query("DELETE FROM op_events WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_site_owners WHERE site_id=$1").bind(site).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM op_sites WHERE id=$1").bind(site).execute(&mut *tx).await?;
+        Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
-        *self.schedules.lock().await=None;
+        self.invalidate_schedules().await;
         Ok(())
     }
     pub async fn commit(&self, site: &str, rt: &Runtime, samples: &[(String,Sample)], events: &[Event]) -> Result<()> {
@@ -379,7 +499,10 @@ impl Db {
         }
         if !events.is_empty(){crate::notifications::enqueue(&mut tx,site,events).await?;}
         tx.commit().await?;
-        if let Some(entry)=self.schedules.lock().await.as_mut().and_then(|c|c.sites.get_mut(site)){
+        let mut schedule=self.schedules.lock().await;
+        // A successful probe commit is reflected in-memory but sends no database notification.
+        schedule.epoch=schedule.epoch.wrapping_add(1);
+        if let Some(entry)=schedule.sites.as_mut().and_then(|sites|sites.get_mut(site)){
             entry.last_cycle=rt.last_cycle;
             entry.last_cloud_attempt=rt.last_cloud_attempt;
             entry.pending=rt.pending.is_some();

@@ -46,12 +46,6 @@ pub async fn is_active(a:&App,user:&str)->Result<bool,sqlx::Error>{
     let enabled:Option<bool>=sqlx::query_scalar("SELECT enabled FROM op_auth_accounts WHERE username=$1").bind(user).fetch_optional(&a.bootstrap).await?;
     Ok(enabled==Some(true))
 }
-pub async fn active_users(a:&App)->Result<HashSet<String>,sqlx::Error>{
-    if !crate::features::enabled("accounts"){return Ok(HashSet::from([ADMIN.to_owned()]));}
-    let mut names:HashSet<String>=sqlx::query_scalar::<_,String>("SELECT username FROM op_auth_accounts WHERE enabled IS TRUE").fetch_all(&a.bootstrap).await?.into_iter().collect();
-    names.insert(ADMIN.into());
-    Ok(names)
-}
 pub async fn auth(a:&App,h:&HeaderMap)->Result<String,ApiError>{
     let user=session_user(a,h).await?;
     if !is_active(a,&user).await?{return Err(error(StatusCode::UNAUTHORIZED,"请先登录"))}
@@ -223,6 +217,16 @@ pub async fn list(State(a):State<Arc<App>>,h:HeaderMap)->Api{
     }
     Ok(Json(json!({"registration_enabled":registration_enabled(&a).await?,"users":names,"accounts":accounts,"max_users":MAX_USERS})))
 }
+
+async fn set_enabled_row(a:&App, user:&str, enabled:bool)->Result<(),ApiError>{
+    let db=a.database().await?;
+    let mut tx=a.bootstrap.begin().await?;
+    sqlx::query("UPDATE op_auth_accounts SET enabled=$1 WHERE username=$2").bind(enabled).bind(user).execute(&mut *tx).await?;
+    crate::db::Db::notify_schedules(&mut tx).await?;
+    tx.commit().await?;
+    db.invalidate_schedules().await;
+    Ok(())
+}
 #[derive(Deserialize)]
 pub struct EnableAccount{enabled:bool}
 pub async fn set_enabled(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<String>,Json(i):Json<EnableAccount>)->Api{
@@ -235,7 +239,7 @@ pub async fn set_enabled(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<Str
         if i.enabled{
             a.database().await?.reset_owned_runtime(&user).await?;
         }
-        sqlx::query("UPDATE op_auth_accounts SET enabled=$1 WHERE username=$2").bind(i.enabled).bind(&user).execute(&a.bootstrap).await?;
+        set_enabled_row(&a,&user,i.enabled).await?;
         clear_login_attempts(&a,&user).await;
     }
     Ok(Json(json!({"username":user,"enabled":i.enabled})))
@@ -263,7 +267,7 @@ pub async fn delete_account(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<
     let db=a.database().await?;
     // Disable before touching the monitor database. A failed deletion leaves a
     // disabled account that can be retried without assigning its sites to others.
-    sqlx::query("UPDATE op_auth_accounts SET enabled=FALSE WHERE username=$1").bind(&user).execute(&a.bootstrap).await?;
+    set_enabled_row(&a,&user,false).await?;
     clear_login_attempts(&a,&user).await;
     let removed=db.delete_owned(&user).await?;
     let mut tx=a.bootstrap.begin().await?;

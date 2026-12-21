@@ -12,6 +12,14 @@ fn update(rt:&mut Runtime,cfg:&Config,i:usize,ts:i64,ok:bool,eligible:bool){rt.h
 #[tokio::test]async fn actual_http_checks(){let state=Arc::new(AtomicUsize::new(0));let route=axum::Router::new().route("/health",axum::routing::get({let state=state.clone();move||{let n=state.load(Ordering::SeqCst);async move{let mut h=HeaderMap::new();if n==1{h.insert("x-maintenance",HeaderValue::from_static("true"));}(if n==0{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE},h,"test")}}}));let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,route).await.unwrap()});let mut c=config();c.origins[0].health_url=format!("http://unresolvable.invalid:{}/health", addr.port());c.origins[0].target=addr.ip().to_string();let p=engine::Prober::new().unwrap();assert!(p.check(&c.origins[0],2).await.ok);state.store(1,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&!s.eligible);state.store(2,Ordering::SeqCst);let s=p.check(&c.origins[0],2).await;assert!(!s.ok&&s.eligible);task.abort();}
 async fn db_contract(url:&str){
     let db=Db::connect(url).await.unwrap();
+    assert!(db.schedules().await.unwrap().is_none());
+    let schedule_db=db.clone();
+    let listening=tokio::spawn(async move{schedule_db.listen_schedules().await});
+    tokio::time::timeout(std::time::Duration::from_secs(5),async{
+        while db.schedules().await.unwrap().is_none(){
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("scheduler must LISTEN before publishing its snapshot");
     let mut c=config();
     c.zone_id=format!("zone-{}",id());
     let mut s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
@@ -25,7 +33,7 @@ async fn db_contract(url:&str){
     u.runtime.last_cycle=now();u.runtime.last_switch=now()-10;
     db.commit(&u.id,&u.runtime,&[("@public".into(),sample(now(),true,false))],&[Event::new(&u.id,"test","owner A")]).await.unwrap();
     assert_eq!(db.account_site_counts().await.unwrap().get(&account_a),Some(&1));
-    assert_eq!(db.schedules().await.unwrap().iter().find(|s|s.id==u.id).unwrap().owner,account_a);
+    assert_eq!(db.schedules().await.unwrap().expect("listener is ready").iter().find(|s|s.id==u.id).unwrap().owner,account_a);
     db.reset_owned_runtime(&account_a).await.unwrap();
     let reset=db.get(&u.id).await.unwrap().unwrap().0.runtime;
     assert_eq!(reset.last_cycle,0);assert_eq!(reset.last_switch,u.runtime.last_switch);assert_eq!(reset.status,"paused");
@@ -35,7 +43,7 @@ async fn db_contract(url:&str){
     assert!(db.report(&u.id,1).await.unwrap().events.is_empty());
     assert!(db.get(&v.id).await.unwrap().is_some());assert!(db.get(&s.id).await.unwrap().is_some());
     db.delete_owned(&account_b).await.unwrap();
-    let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
+    let schedule=db.schedules().await.unwrap().expect("listener is ready").into_iter().find(|row|row.id==s.id).unwrap();
     assert!(schedule.enabled&&!schedule.pending);
     assert_eq!(schedule.interval,s.config.interval);
     let t=now()-5;
@@ -53,7 +61,7 @@ async fn db_contract(url:&str){
     s.runtime.last_cloud_attempt=t+1;
     s.runtime.pending=Some(Pending{from:"a".into(),to:"b".into(),since:t,request_id:"test".into()});
     db.update(&s,"").await.unwrap();
-    let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
+    let schedule=db.schedules().await.unwrap().expect("listener is ready").into_iter().find(|row|row.id==s.id).unwrap();
     assert!(!schedule.enabled&&schedule.pending);
     assert_eq!((schedule.last_cycle,schedule.last_cloud_attempt),(t,t+1));
 
@@ -72,11 +80,11 @@ async fn db_contract(url:&str){
     assert_eq!(report.events.len(),102);
     assert!(db.get(&s.id).await.unwrap().unwrap().0.runtime.pending.is_some());
     let worker=db.clone();
-    assert!(worker.schedules().await.unwrap().iter().any(|r|r.id==s.id&&r.pending));
+    assert!(worker.schedules().await.unwrap().expect("listener is ready").iter().any(|r|r.id==s.id&&r.pending));
     s.runtime.pending=None;
     s.runtime.last_cycle=t+2;
     worker.commit(&s.id,&s.runtime,&[],&[]).await.unwrap();
-    let schedule=db.schedules().await.unwrap().into_iter().find(|row|row.id==s.id).unwrap();
+    let schedule=db.schedules().await.unwrap().expect("listener is ready").into_iter().find(|row|row.id==s.id).unwrap();
     assert!(!schedule.pending);
     assert_eq!(schedule.last_cycle,t+2);
     let old=now()-(db.retention().await.unwrap()+1)*86400;
@@ -93,7 +101,9 @@ async fn db_contract(url:&str){
     assert_eq!((checks,events),(104,102));
     db.delete(&s.id).await.unwrap();
     assert!(db.get(&s.id).await.unwrap().is_none());
-    assert!(worker.schedules().await.unwrap().iter().all(|r|r.id!=s.id));
+    assert!(worker.schedules().await.unwrap().expect("listener is ready").iter().all(|r|r.id!=s.id));
+    listening.abort();
+    let _=listening.await;
 }
 #[tokio::test]async fn postgres_contract(){let url=crate::db::test_url().await;db_contract(&url).await;}
 #[test]fn encrypted_credentials(){let v=Vault::new(&[7;32]).unwrap();let a=v.seal("site-a","private-value").unwrap();assert_eq!(v.open("site-a",&a).unwrap(),"private-value");assert!(v.open("site-b",&a).is_err());assert_ne!(a,v.seal("site-a","private-value").unwrap());}

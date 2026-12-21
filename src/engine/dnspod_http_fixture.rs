@@ -177,7 +177,7 @@ async fn run_scenario(scenario:Scenario) {
             eprintln!("ExpiredReadiness: DescribeRecordList -> deferred");
             return;
         }
-        cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health).await.unwrap();
+        cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
         let (s,_)=db.get(&site_id).await.unwrap().unwrap();
         assert_eq!(s.config.record_id,original_record_id);
         if matches!(scenario,Scenario::DeniedRead) {
@@ -208,7 +208,7 @@ async fn run_scenario(scenario:Scenario) {
             restarting.runtime.pending.as_mut().unwrap().since=now()-61;
             db.commit(&site_id,&restarting.runtime,&[],&[]).await.unwrap();
         }
-        cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Confirmation).await.unwrap();
+        cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Confirmation,None).await.unwrap();
         if matches!(scenario,Scenario::Create|Scenario::UncertainCreate) {
             let (after,_)=db.get(&site_id).await.unwrap().unwrap();
             assert!(after.runtime.pending.is_none());
@@ -217,7 +217,7 @@ async fn run_scenario(scenario:Scenario) {
                 assert_eq!(after.runtime.pending_dns_record_id.as_deref(),Some("77"));
             }
             db.reset_runtime().await.unwrap();
-            cycle(app,db.clone(),site_id.clone(),"admin".into(),CycleKind::Health).await.unwrap();
+            cycle(app,db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
         }
         let (final_site,_)=db.get(&site_id).await.unwrap().unwrap();
         assert!(final_site.runtime.pending.is_none());
