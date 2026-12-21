@@ -15,7 +15,7 @@ def main():
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
-    history_fixture=[];history_queries=[]
+    history_fixture=[];history_queries=[];report_requests=[]
     smtp_has_password=False
     def smtp_response():
         return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
@@ -75,6 +75,7 @@ def main():
             rows.sort(key=lambda e:(-e['ts'],e['id']))
             res={'window':{'from':start,'until':end},'rows':rows,'total':len(rows),'next':None}
         elif '/report?' in path:
+            report_requests.append(path)
             now=int(time.time());hours=int(path.split('hours=')[-1]);interval=hours*30;start=(now-hours*3600)//interval*interval;buckets=[]
             site=next(s for s in sites if s['id']==path.split('/')[2]);
             for j,o in enumerate([{'id':'@public'},*site['config']['origins']]):
@@ -97,6 +98,28 @@ def main():
         page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/name))
     def capture_page(page,name):
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/name),full_page=True)
+    def verify_report_chart_resize(page):
+        chart=page.locator('#history svg.chart')
+        statistics=page.locator('#history .statistics-table').text_content()
+        before=len(report_requests)
+        page.locator('#history').evaluate("el=>{el.dataset.resizeFixture='retained'}")
+        expect(chart).to_have_attribute('viewBox','0 0 960 240')
+        expect(chart.locator('text')).to_have_count(10)
+        for width,viewbox,ticks in [(390,'0 0 326 210',8),(320,'0 0 280 210',8),(1440,'0 0 960 240',10)]:
+            page.set_viewport_size({'width':width,'height':1000 if width>1000 else 844})
+            expect(chart).to_have_attribute('viewBox',viewbox)
+            expect(chart.locator('text')).to_have_count(ticks)
+            assert chart.locator('text').first.evaluate("el=>parseFloat(getComputedStyle(el).fontSize)*el.getScreenCTM().a")>=9
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+            expect(page.locator('#history')).to_have_attribute('data-resize-fixture','retained')
+            assert page.locator('#history .statistics-table').text_content()==statistics
+            if screenshot_dir:
+                panel=page.locator('#history .panel').nth(1)
+                panel.evaluate("el=>el.scrollIntoView({block:'center'})")
+                panel.screenshot(path=str(pathlib.Path(screenshot_dir)/f'chart-resize-{width}.png'))
+            assert len(report_requests)==before, 'viewport resize must not fetch reports'
+        page.locator('#history').evaluate("el=>{delete el.dataset.resizeFixture}")
+
     def history_kind_flow(page,site_id,width):
         # Synthetic history only. The real UI must carry the chosen kind to the
         # fixture, map new labels, and preserve unknown historical values.
@@ -243,6 +266,7 @@ def main():
         csv=download.value.path().read_text(encoding='utf-8-sig');assert '切换条件未满足' in csv and '公网网站' in csv
         if os.getenv('SCREENSHOT_PATH'):
             page.evaluate("document.querySelector('#toast').classList.remove('visible')");page.screenshot(path=os.environ['SCREENSHOT_PATH'],full_page=True)
+        verify_report_chart_resize(page)
         history_kind_flow(page,sites[0]['id'],1440)
         history_kind_flow(page,sites[0]['id'],390)
         page.set_viewport_size({'width':1440,'height':1000})
