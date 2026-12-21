@@ -254,6 +254,24 @@ def main():
             elif provider=='cloudfront':
                 form.locator('[name=zone_id]').fill('E123ABC')
                 for i in range(3):form.locator(f'[data-origin="{i}"] [name=target]').fill(f'origin{i}.example.net')
+                families=form.locator('select[name=cloudfront_ip_address_type]')
+                expect(families).to_have_count(3)
+                assert families.evaluate_all('xs=>xs.map(x=>x.value)')==['','','']
+                families.nth(0).select_option('ipv4')
+                expect(families.nth(0)).to_have_value('ipv4')
+                families.nth(0).select_option('')  # default preserve must be omitted
+                families.nth(1).select_option('ipv6')
+                families.nth(2).select_option('dualstack')
+                for width in (320,390,1440):
+                    page.set_viewport_size({'width':width,'height':1000 if width>1000 else 844})
+                    expect(families.nth(1)).to_have_value('ipv6')
+                    expect(families.nth(2)).to_have_value('dualstack')
+                    families.nth(1).evaluate("el=>el.scrollIntoView({block:'center'})")
+                    box=families.nth(1).bounding_box()
+                    assert box and box['x']>=0 and box['x']+box['width']<=width+1
+                    assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+                    if screenshot_dir:page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/f'cloudfront-origin-family-{width}.png'))
+                page.locator('#modal').evaluate('el=>el.scrollTop=0')
             elif provider=='huawei_cdn':form.locator('[name=zone_id]').fill('0')
             elif provider=='bunny':form.locator('[name=record_id]').fill('42')
             else:expect(form.locator('[name=zone_id]')).to_have_count(0);expect(form.locator('[name=record_id]')).to_have_count(0)
@@ -300,6 +318,20 @@ def main():
                 if provider in ('cloudflare','bunny'):form.locator('[name=secret_key]').fill('fixture-only-token')
             form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name=name,exact=True)).to_be_visible();assert saved[-1]['provider']==provider and saved[-1]['website']==website and saved[-1]['mode']=='simulation';assert len(saved[-1]['origins'])==3;assert not saved[-1]['access_id'];assert {o['id'] for o in saved[-1]['origins']}.isdisjoint({o['id'] for o in sites[0]['config']['origins']})
             if provider in ('cloudflare','bunny'):assert saved[-1]['secret_key']=='fixture-only-token'
+            if provider=='cloudfront':
+                assert 'cloudfront_ip_address_type' not in saved[-1]['origins'][0]
+                assert saved[-1]['origins'][1]['cloudfront_ip_address_type']=='ipv6'
+                assert saved[-1]['origins'][2]['cloudfront_ip_address_type']=='dualstack'
+                page.locator('.site').filter(has=page.get_by_role('heading',name=name,exact=True)).get_by_role('button',name='配置',exact=True).click()
+                form=page.locator('#editor')
+                expect(form.locator('select[name=cloudfront_ip_address_type]').nth(1)).to_have_value('ipv6')
+                form.locator('[name=provider]').select_option('bunny')
+                expect(form.locator('select[name=cloudfront_ip_address_type]')).to_have_count(0)
+                form.locator('[name=provider]').select_option('cloudfront')
+                assert form.locator('select[name=cloudfront_ip_address_type]').evaluate_all('xs=>xs.map(x=>x.value)')==['','','']
+                page.locator('#modal').get_by_role('button',name='关闭',exact=True).click()
+            else:
+                assert all('cloudfront_ip_address_type' not in o for o in saved[-1]['origins'])
         expect(page.locator('.website-group')).to_have_count(2);expect(page.locator('.site')).to_have_count(8);page.locator('#provider-filter').select_option('alibaba_cdn');expect(page.locator('.site')).to_have_count(1);page.locator('#provider-filter').select_option('');page.locator('#site-search').fill('API website');expect(page.locator('.site')).to_have_count(1);page.locator('#site-search').fill('');expect(page.locator('.site')).to_have_count(8);page.locator('h1').click();page.evaluate("document.querySelector('#toast').classList.remove('visible')")
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/'overview-desktop.png'),full_page=True)
         page.set_viewport_size({'width':390,'height':844});assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
