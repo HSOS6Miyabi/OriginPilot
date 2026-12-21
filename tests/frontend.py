@@ -15,7 +15,7 @@ def main():
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
-    history_fixture=[];history_queries=[]
+    history_fixture=[];history_queries=[];report_requests=[]
     smtp_has_password=False
     def smtp_response():
         return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
@@ -75,6 +75,7 @@ def main():
             rows.sort(key=lambda e:(-e['ts'],e['id']))
             res={'window':{'from':start,'until':end},'rows':rows,'total':len(rows),'next':None}
         elif '/report?' in path:
+            report_requests.append(path)
             now=int(time.time());hours=int(path.split('hours=')[-1]);interval=hours*30;start=(now-hours*3600)//interval*interval;buckets=[]
             site=next(s for s in sites if s['id']==path.split('/')[2]);
             for j,o in enumerate([{'id':'@public'},*site['config']['origins']]):
@@ -97,6 +98,28 @@ def main():
         page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/name))
     def capture_page(page,name):
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/name),full_page=True)
+    def verify_report_chart_resize(page):
+        chart=page.locator('#history svg.chart')
+        statistics=page.locator('#history .statistics-table').text_content()
+        before=len(report_requests)
+        page.locator('#history').evaluate("el=>{el.dataset.resizeFixture='retained'}")
+        expect(chart).to_have_attribute('viewBox','0 0 960 240')
+        expect(chart.locator('text')).to_have_count(10)
+        for width,viewbox,ticks in [(390,'0 0 326 210',8),(320,'0 0 280 210',8),(1440,'0 0 960 240',10)]:
+            page.set_viewport_size({'width':width,'height':1000 if width>1000 else 844})
+            expect(chart).to_have_attribute('viewBox',viewbox)
+            expect(chart.locator('text')).to_have_count(ticks)
+            assert chart.locator('text').first.evaluate("el=>parseFloat(getComputedStyle(el).fontSize)*el.getScreenCTM().a")>=9
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+            expect(page.locator('#history')).to_have_attribute('data-resize-fixture','retained')
+            assert page.locator('#history .statistics-table').text_content()==statistics
+            if screenshot_dir:
+                panel=page.locator('#history .panel').nth(1)
+                panel.evaluate("el=>el.scrollIntoView({block:'center'})")
+                panel.screenshot(path=str(pathlib.Path(screenshot_dir)/f'chart-resize-{width}.png'))
+            assert len(report_requests)==before, 'viewport resize must not fetch reports'
+        page.locator('#history').evaluate("el=>{delete el.dataset.resizeFixture}")
+
     def history_kind_flow(page,site_id,width):
         # Synthetic history only. The real UI must carry the chosen kind to the
         # fixture, map new labels, and preserve unknown historical values.
@@ -237,12 +260,54 @@ def main():
             const row=view.querySelectorAll('.statistics-table tbody tr')[1];
             return Array.from(row.cells).slice(1).map(td=>td.textContent);
         }""")==['60.00%','5','3','1','1','24 ms']
+        # Render the real timeline using local report data with distinct long labels.
+        # Resizing is CSS-only: names, cells and their original gradients must survive.
+        names=['Primary cluster / Production backend north-eastern region 1',
+               'Primary cluster / Production backend north-eastern region 2',
+               '备用源站组 / 东京区域备用节点（长名称完整显示）ABCDEFGHIJKLMN']
+        page.evaluate("""names => {
+            const site=structuredClone(data.sites[0]);
+            site.config.public_url='';
+            site.config.origins.forEach((o,i)=>o.name=names[i]);
+            const report={since:0,until:90,bucket_seconds:30,events:[],
+                buckets:[{origin_id:site.config.origins[0].id,ts:0,total:4,passed:2,eligible:1,avg_ms:20,max_ms:30},
+                         {origin_id:site.config.origins[1].id,ts:30,total:1,passed:1,eligible:0,avg_ms:40,max_ms:40}]};
+            const holder=document.createElement('div');holder.id='heat-label-fixture';
+            holder.innerHTML=historyHtml(report,site);document.querySelector('#history').append(holder);
+        }""",names)
+        panel=page.locator('#heat-label-fixture .panel').first
+        report_requests=[]
+        def capture_timeline_request(req):
+            if '/report?' in req.url:report_requests.append(req.url)
+        page.on('request',capture_timeline_request)
+        cell_styles=panel.locator('.cell').evaluate_all('(cells)=>cells.map(c=>[c.getAttribute("style"),c.title])')
+        for width in [1440,390,320]:
+            page.set_viewport_size({'width':width,'height':1000})
+            assert panel.locator('.heat-label').all_text_contents()==names
+            dimensions=panel.locator('.heat-row').evaluate_all("""rows=>rows.map(row=>{
+                const label=row.querySelector('.heat-label'), bar=row.querySelector('.heat');
+                const l=label.getBoundingClientRect(),b=bar.getBoundingClientRect(),r=row.getBoundingClientRect();
+                return {text:label.textContent,unclipped:label.scrollWidth<=label.clientWidth+1 &&
+                    label.scrollHeight<=label.clientHeight+1,stacked:l.bottom<=b.top+1,
+                    beside:l.right<=b.left+1,labelWidth:l.width,barWidth:b.width,rowWidth:r.width};
+            })""")
+            assert len(dimensions)==3 and all(v['unclipped'] for v in dimensions),dimensions
+            if width<=560:assert all(v['stacked'] and abs(v['labelWidth']-v['rowWidth'])<=1 and abs(v['barWidth']-v['rowWidth'])<=1 for v in dimensions),dimensions
+            else:assert all(v['beside'] and v['barWidth']>200 for v in dimensions),dimensions
+            assert panel.locator('.cell').evaluate_all('(cells)=>cells.map(c=>[c.getAttribute("style"),c.title])')==cell_styles
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+            if screenshot_dir:panel.screenshot(path=str(pathlib.Path(screenshot_dir)/f'heat-labels-{width}.png'))
+        page.remove_listener('request',capture_timeline_request)
+        assert not report_requests,report_requests
+        page.evaluate("document.querySelector('#heat-label-fixture').remove()")
+        page.set_viewport_size({'width':1440,'height':1000})
         page.get_by_role('button',name='立即检查源站').click();expect(page.get_by_role('heading',name='独立源站检查结果')).to_be_visible();assert page.locator('#modal .origin-editor').count()==3;capture_modal(page,'independent-check.png');page.locator('#modal').get_by_role('button',name='关闭').click()
         with page.expect_download() as download:
             page.get_by_role('button',name='导出 CSV').click()
         csv=download.value.path().read_text(encoding='utf-8-sig');assert '切换条件未满足' in csv and '公网网站' in csv
         if os.getenv('SCREENSHOT_PATH'):
             page.evaluate("document.querySelector('#toast').classList.remove('visible')");page.screenshot(path=os.environ['SCREENSHOT_PATH'],full_page=True)
+        verify_report_chart_resize(page)
         history_kind_flow(page,sites[0]['id'],1440)
         history_kind_flow(page,sites[0]['id'],390)
         page.set_viewport_size({'width':1440,'height':1000})

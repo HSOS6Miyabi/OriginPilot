@@ -231,8 +231,14 @@ def run(binary,db_url):
                         with page.expect_response(lambda r:"/report?from=" in r.url and "until=" in r.url and r.ok):
                             history.get_by_role("button",name="应用时间范围").click()
                         expect(page.get_by_role("heading",name="可用性时间轴")).to_be_visible()
+                        chart=page.locator("#history svg.chart")
+                        expect(chart).to_have_attribute("viewBox","0 0 960 240")
+                        expect(chart.locator("text")).to_have_count(10)
                         if screenshots:page.screenshot(path=str(pathlib.Path(screenshots)/"live-group-report.png"),full_page=True)
                         page.set_viewport_size({"width":390,"height":844})
+                        expect(chart).to_have_attribute("viewBox","0 0 326 210")
+                        expect(chart.locator("text")).to_have_count(8)
+                        assert chart.locator("text").first.evaluate("el=>parseFloat(getComputedStyle(el).fontSize)*el.getScreenCTM().a")>=9
                         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
                         if screenshots:page.screenshot(path=str(pathlib.Path(screenshots)/"live-group-report-mobile.png"),full_page=True)
                         page.get_by_role("button",name="← 总览").click()
