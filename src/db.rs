@@ -158,7 +158,7 @@ pub fn require_postgres_url(url:&str)->Result<()> {
         "数据库连接地址必须使用 postgres: 或 postgresql:，并预装 TimescaleDB");
     Ok(())
 }
-const SCHEMA_VERSION:i64=9;
+const SCHEMA_VERSION:i64=10;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -232,6 +232,21 @@ async fn migrate(pool:&PgPool)->Result<()> {
         for statement in include_str!("migrations/009_dashboard_updates.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
+    }
+    if version<10 {
+        // Type changes rewrite the existing hypertable/chunks and affected
+        // indexes. Lock before scanning so a concurrent old writer cannot
+        // invalidate the proof; refuse unsupported compressed storage.
+        sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *tx).await?;
+        sqlx::query("LOCK TABLE public.op_checks IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await?;
+        let compressed:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM timescaledb_information.hypertables WHERE hypertable_schema='public' AND hypertable_name='op_checks' AND compression_enabled) OR EXISTS (SELECT 1 FROM timescaledb_information.chunks WHERE hypertable_schema='public' AND hypertable_name='op_checks' AND is_compressed)").fetch_one(&mut *tx).await?;
+        ensure!(!compressed,"op_checks has compression enabled or compressed chunks; scalar type migration requires explicit operator review");
+        let invalid:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.op_checks WHERE ok IS NULL OR eligible IS NULL OR latency IS NULL OR status_code IS NULL OR ok NOT IN (0,1) OR eligible NOT IN (0,1) OR latency NOT BETWEEN 0 AND 2147483647 OR status_code NOT BETWEEN 0 AND 999)").fetch_one(&mut *tx).await?;
+        ensure!(!invalid,"op_checks contains values outside the supported scalar ranges; no historical values were changed");
+        for statement in include_str!("migrations/010_check_scalar_types.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+        timescale_check_dimension(&mut tx).await?;
     }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -582,8 +597,10 @@ impl Db {
             let sql = format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING", placeholders(batch.len(), 8));
             let mut query = sqlx::query(&sql);
             for (origin, s) in batch {
-                query = query.bind(site).bind(origin).bind(s.ts).bind(i64::from(s.ok))
-                    .bind(i64::from(s.eligible)).bind(s.latency).bind(s.status_code).bind(&s.detail);
+                let latency=i32::try_from(s.latency).ok().filter(|v|*v>=0).ok_or_else(||anyhow!("probe latency outside 0..=i32::MAX"))?;
+                let status=i16::try_from(s.status_code).ok().filter(|v|(0..=999).contains(v)).ok_or_else(||anyhow!("probe status outside 0..=999"))?;
+                query = query.bind(site).bind(origin).bind(s.ts).bind(if s.ok{1i16}else{0i16})
+                    .bind(if s.eligible{1i16}else{0i16}).bind(latency).bind(status).bind(&s.detail);
             }
             query.execute(&mut *tx).await?;
         }
@@ -643,7 +660,7 @@ impl Db {
         let bucket_seconds=((exclusive_until-since-1)/120).max(30);
         let rows = sqlx::query("SELECT origin_id, CAST(ts / $1 AS BIGINT)*$1 AS bucket, COUNT(*) AS total, CAST(SUM(ok) AS BIGINT) AS passed, CAST(SUM(eligible) AS BIGINT) AS eligible, CAST(AVG(latency) AS BIGINT) AS avg_ms, MIN(latency) AS min_ms, MAX(latency) AS max_ms FROM op_checks WHERE site_id=$2 AND ts >= $3 AND ts <= $4 GROUP BY origin_id,bucket ORDER BY bucket,origin_id")
             .bind(bucket_seconds).bind(site).bind(since).bind(until).fetch_all(&self.pool).await?;
-        let buckets: Result<Vec<_>> = rows.iter().map(|r| Ok(Bucket { origin_id:r.try_get("origin_id")?, ts:r.try_get("bucket")?, total:r.try_get("total")?, passed:r.try_get("passed")?, eligible:r.try_get("eligible")?, avg_ms:r.try_get("avg_ms")?, min_ms:r.try_get("min_ms")?, max_ms:r.try_get("max_ms")? })).collect();
+        let buckets: Result<Vec<_>> = rows.iter().map(|r| Ok(Bucket { origin_id:r.try_get("origin_id")?, ts:r.try_get("bucket")?, total:r.try_get("total")?, passed:r.try_get("passed")?, eligible:r.try_get("eligible")?, avg_ms:r.try_get("avg_ms")?, min_ms:i64::from(r.try_get::<i32,_>("min_ms")?), max_ms:i64::from(r.try_get::<i32,_>("max_ms")?) })).collect();
         let events: Result<Vec<_>> = sqlx::query("SELECT id,site_id,ts,kind,message,from_origin,to_origin,request_id FROM op_events WHERE site_id=$1 AND ts >= $2 AND ts <= $3 ORDER BY ts DESC,id LIMIT 200")
             .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
             .iter().map(event_row).collect();
@@ -665,7 +682,7 @@ impl Db {
             sqlx::query("SELECT origin_id,ts,latency,status_code,detail FROM op_checks WHERE site_id=$1 AND ts >= $2 AND ts <= $3 AND ok=0 ORDER BY ts DESC,origin_id LIMIT 30")
                 .bind(site).bind(since).bind(until).fetch_all(&self.pool).await?
         };
-        let failures=failure_rows.iter().map(|r|Ok(FailedCheck{origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,latency:r.try_get("latency")?,status_code:r.try_get("status_code")?,detail:r.try_get("detail")?})).collect::<Result<Vec<_>>>()?;
+        let failures=failure_rows.iter().map(|r|Ok(FailedCheck{origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,latency:i64::from(r.try_get::<i32,_>("latency")?),status_code:i64::from(r.try_get::<i16,_>("status_code")?),detail:r.try_get("detail")?})).collect::<Result<Vec<_>>>()?;
         Ok(Report { failures,since,until,bucket_seconds,buckets:buckets?,events:events? })
     }
     pub async fn retention(&self) -> Result<i64> { Ok(sqlx::query_scalar("SELECT retention_days FROM op_settings WHERE id=1").fetch_one(&self.pool).await?) }
@@ -846,3 +863,10 @@ pub(crate) async fn test_db()->Db {
     let url=test_url().await;
     Db::connect(&url).await.unwrap()
 }
+
+#[cfg(test)]
+#[path="db_scalar_migration_tests.rs"]
+mod scalar_migration_tests;
+#[cfg(test)]
+#[path="../tests/native-ts-ci/narrow_product_ab.rs"]
+mod narrow_product_ab;

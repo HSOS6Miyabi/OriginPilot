@@ -150,12 +150,33 @@ def exercise(binary, url, root, copied_business):
         with sqlite3.connect(monitor) as src:
             schema(src,True)
             seed(src,"?")
-    before={p:fingerprint(p.read_bytes()) for p in (installation,monitor) if p.exists()}
     command=[sys.executable,str(REPO/"ops/postgres/import_sqlite_offline.py"),
              "--installation",str(installation),"--database-url-file",str(dsn),
              "--auth-schema",str(ROOT/"migrations/008_auth_pg.sql")]
     if copied_business:
         command.extend(["--monitor",str(monitor)])
+    # Both supported v7 paths refuse an out-of-range old scalar without
+    # truncating it or committing partial business/auth data.
+    invalid=(site,"invalid-scalar",instant-3,0,0,2147483648,1000,"keep original")
+    source_conn=sqlite3.connect(monitor) if copied_business else psycopg.connect(url)
+    placeholder="?" if copied_business else "%s"
+    with source_conn as bad:
+        bad.execute(f"INSERT INTO op_checks VALUES ({','.join([placeholder]*8)})",invalid)
+    source_conn.close()
+    before_bad={p:fingerprint(p.read_bytes()) for p in (installation,monitor) if p.exists()}
+    rejected=subprocess.run(command,capture_output=True,timeout=60)
+    assert rejected.returncode!=0 and b"invalid" in rejected.stderr and b"scalar" in rejected.stderr
+    assert before_bad=={p:fingerprint(p.read_bytes()) for p in before_bad}
+    with psycopg.connect(url) as pg:
+        assert pg.execute("SELECT version FROM op_schema_version").fetchone()==(7,)
+        assert pg.execute("SELECT to_regclass('public.op_auth_admin') IS NULL").fetchone()==(True,)
+        assert pg.execute("SELECT COUNT(*) FROM op_checks").fetchone()==(0 if copied_business else 4,)
+        if not copied_business:assert pg.execute("SELECT * FROM op_checks WHERE origin_id='invalid-scalar'").fetchone()==invalid
+    source_conn=sqlite3.connect(monitor) if copied_business else psycopg.connect(url)
+    with source_conn as bad:
+        bad.execute(f"DELETE FROM op_checks WHERE origin_id={placeholder}",("invalid-scalar",))
+    source_conn.close()
+    before={p:fingerprint(p.read_bytes()) for p in (installation,monitor) if p.exists()}
     first=subprocess.run(command,check=True,capture_output=True,timeout=60)
     repeat=subprocess.run(command,capture_output=True,timeout=60)
     assert first.stdout and repeat.returncode!=0
@@ -189,10 +210,15 @@ def exercise(binary, url, root, copied_business):
     start(binary,root,url,session,passwords,site,legacy_id)
     start(binary,root,url,session,passwords,site,legacy_id)
     with psycopg.connect(url) as pg:
+        assert pg.execute("SELECT version FROM op_schema_version").fetchone()==(10,)
         assert pg.execute("SELECT * FROM op_sites WHERE id=%s",(legacy_id,)).fetchone()==legacy_values
+        assert pg.execute("SELECT * FROM op_checks WHERE site_id=%s ORDER BY ts",(site,)).fetchall()==checks
         assert pg.execute("SELECT * FROM op_checks WHERE site_id=%s",(legacy_id,)).fetchone()==legacy_check
+        assert pg.execute("SELECT * FROM op_events WHERE id=%s",(event_values[0],)).fetchone()==event_values
         assert pg.execute("SELECT * FROM op_events WHERE id=%s",(legacy_event[0],)).fetchone()==legacy_event
         assert pg.execute("SELECT username FROM op_site_owners WHERE site_id=%s",(legacy_id,)).fetchone()==(user,)
+        assert pg.execute("SELECT DISTINCT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='op_checks' AND column_name IN ('ok','eligible','status_code')").fetchall()==[("smallint",)]
+        assert pg.execute("SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='op_checks' AND column_name='latency'").fetchone()==("integer",)
     assert before=={p:fingerprint(p.read_bytes()) for p in before}
 
 if __name__=="__main__":

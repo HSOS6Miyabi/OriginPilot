@@ -50,6 +50,13 @@ def transfer(cur, source, old, new, columns, bool_indexes=(), json_type=None):
     with cur.copy(f"COPY public.{new}({names}) FROM STDIN") as copy:
         for item in source.execute(f"SELECT {names} FROM {old}"):
             seq = list(item)
+            if new == "op_checks":
+                # Validate the legacy source exactly; the v7 target still uses
+                # BIGINT, but the supported v10 scalar migration must not truncate.
+                require(all(type(seq[i]) is int for i in (3, 4, 5, 6))
+                        and seq[3] in (0, 1) and seq[4] in (0, 1)
+                        and 0 <= seq[5] <= 2147483647 and 0 <= seq[6] <= 999,
+                        "invalid persisted probe scalar; import rejected without coercion")
             for index in bool_indexes:
                 require(type(seq[index]) is int and seq[index] in (0, 1), "invalid persisted Boolean")
                 seq[index] = bool(seq[index])
@@ -97,6 +104,11 @@ def execute(source, monitor, cur, auth_sql, json_type):
             cur.execute(f"DELETE FROM public.{name} WHERE id=1")
             totals[name]=transfer(cur,monitor,name,name,cols)
             require(totals[name]==1,"invalid singleton: "+name)
+    require(cur.execute("SELECT NOT EXISTS (SELECT 1 FROM public.op_checks WHERE "
+                        "ok IS NULL OR eligible IS NULL OR latency IS NULL OR status_code IS NULL "
+                        "OR ok NOT IN (0,1) OR eligible NOT IN (0,1) "
+                        "OR latency NOT BETWEEN 0 AND 2147483647 OR status_code NOT BETWEEN 0 AND 999)").fetchone()[0],
+            "invalid historical probe scalar; import rejected without coercion")
     for statement in auth_sql.split("-- op:statement"):
         if statement.strip():
             cur.execute(statement)

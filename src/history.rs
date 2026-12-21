@@ -192,9 +192,9 @@ pub async fn checks(State(a):State<Arc<App>>,h:HeaderMap,Path(site):Path<String>
     }else{None};
     let rows=if let Some(ref mut tx)=snapshot{query.build().fetch_all(&mut **tx).await?}else{query.build().fetch_all(&db.pool).await?};
     let rows:Result<Vec<_>,sqlx::Error>=rows.into_iter().map(|r|Ok(CheckRow{
-        origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,ok:r.try_get::<i64,_>("ok")?==1,
-        eligible:r.try_get::<i64,_>("eligible")?==1,latency:r.try_get("latency")?,
-        status_code:r.try_get("status_code")?,detail:r.try_get("detail")?,
+        origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,ok:r.try_get::<i16,_>("ok")?==1,
+        eligible:r.try_get::<i16,_>("eligible")?==1,latency:i64::from(r.try_get::<i32,_>("latency")?),
+        status_code:i64::from(r.try_get::<i16,_>("status_code")?),detail:r.try_get("detail")?,
     })).collect();
     let total=if let Some(mut tx)=snapshot {
         let mut count=QueryBuilder::<Postgres>::new("SELECT COUNT(*)");

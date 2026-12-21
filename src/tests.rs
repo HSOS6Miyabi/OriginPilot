@@ -390,14 +390,29 @@ fn explicit_record_type_and_provider_specific_ports(){
 #[tokio::test]
 async fn cloudflare_record_identity_migration_preserves_existing_site(){
     let url=crate::db::test_url().await;
-    let db=Db::connect(&url).await.unwrap();
+    // Seed genuine v6 DDL and an explicitly converted empty Timescale
+    // hypertable. Do not downgrade a current v10 version marker while
+    // leaving its view, new scalar columns or constraints behind.
+    let old=sqlx::PgPool::connect(&url).await.unwrap();
+    for source in [include_str!("schema.sql"),include_str!("migrations/002_report_index.sql"),
+        include_str!("migrations/003_notifications.sql"),include_str!("migrations/004_public_metrics_index.sql"),
+        include_str!("migrations/005_public_metrics_covering_index.sql"),include_str!("migrations/006_site_owners.sql")] {
+        sqlx::raw_sql(source).execute(&old).await.unwrap();
+    }
+    sqlx::query("SELECT create_hypertable('public.op_checks'::regclass,by_range('ts',86400::bigint),create_default_indexes=>FALSE)::text").execute(&old).await.unwrap();
+    sqlx::raw_sql("CREATE TABLE op_schema_version(id BIGINT PRIMARY KEY CHECK(id=1),version BIGINT NOT NULL);INSERT INTO op_schema_version VALUES(1,6);").execute(&old).await.unwrap();
     let mut c=config();c.provider=Provider::CloudflareDns;c.zone_id="a".repeat(32);c.record_id="b".repeat(32);
     let site=Site{id:id(),config:c.clone(),runtime:Runtime::default(),has_credentials:false};
-    db.create(&site,"").await.unwrap();
-    sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(format!("cloudflare:{}:{}",c.zone_id,c.domain)).bind(&site.id).execute(&db.pool).await.unwrap();
-    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
-    db.pool.close().await;
+    sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,'',$4,$5)")
+        .bind(&site.id).bind(format!("cloudflare:{}:{}",c.zone_id,c.domain)).bind(serde_json::to_string(&site.config).unwrap())
+        .bind(serde_json::to_string(&site.runtime).unwrap()).bind(now()).execute(&old).await.unwrap();
+    sqlx::query("INSERT INTO op_site_owners(site_id,username) VALUES($1,'admin')").bind(&site.id).execute(&old).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&old).await.unwrap(),6);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT to_regclass('public.op_checks_readable') IS NULL").fetch_one(&old).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT data_type::text FROM information_schema.columns WHERE table_schema='public' AND table_name='op_checks' AND column_name='latency'").fetch_one(&old).await.unwrap(),"bigint");
+    old.close().await;
     let db=Db::connect(&url).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap(),10);
     let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&site.id).fetch_one(&db.pool).await.unwrap();
     assert_eq!(key,c.resource_key());
     c.mode=Mode::Ddns;c.ddns=Some(crate::ddns::Settings{family:crate::ddns::Family::Ipv6,..Default::default()});c.origins.clear();c.record_id="c".repeat(32);
