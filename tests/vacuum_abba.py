@@ -57,14 +57,14 @@ def native(dsn):
         return psycopg.connect(dsn,hostaddr=addr,connect_timeout=5,autocommit=True,options='-c statement_timeout=30000 -c lock_timeout=5000')
     def q(s,t):return sql.Identifier(s,t)
     def execute(c,stmt,params=()):
-        return c.execute(stmt,params)
+        return c.execute(stmt,params) if params else c.execute(stmt)
     with connect() as c:
         db,autovacuum,major=execute(c,"SELECT current_database(),current_setting('autovacuum'),current_setting('server_version_num')::int/10000").fetchone()
         if (db,autovacuum,major)!=(DB,"on",18):raise RuntimeError("requires the isolated PG18 database and enabled autovacuum")
         ext=dict(execute(c,"SELECT extname,extversion FROM pg_extension WHERE extname IN ('timescaledb','pg_stat_statements')").fetchall())
         if set(ext)!={"timescaledb","pg_stat_statements"}:raise RuntimeError("fixture extensions are required")
         execute(c,"SELECT count(*) FROM pg_stat_statements").fetchone()  # ensures preload is functional
-        if execute(c,"SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname LIKE 'op_abba_%')").fetchone()[0]:
+        if execute(c,"SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE starts_with(nspname,'op_abba_'))").fetchone()[0]:
             raise RuntimeError("fixture already contains ABBA schemas; use a fresh disposable database")
         print(json.dumps({"fixture_db":db,"pg_major":major,"extensions":ext,"autovacuum":autovacuum,"block_size":execute(c,"SHOW block_size").fetchone()[0]}))
 
@@ -90,7 +90,7 @@ def native(dsn):
             execute(c,sql.SQL("INSERT INTO {} SELECT 's'||i,'r'||i,'{{}}','','{{}}',%s FROM generate_series(1,%s) i").format(site),(CUTOFF,SITES))
             execute(c,sql.SQL("INSERT INTO {} SELECT id,'alice' FROM {}").format(owners,site))
             # Three retained, well-separated chunks (including exact cutoff). Expired cohort crosses older chunks.
-            insert=sql.SQL("INSERT INTO {} SELECT id,o,%s+d*86400+i*10,(i%17<>0)::int,(i%17=0)::int,15+i%70,CASE WHEN i%17=0 THEN 502 ELSE 200 END,'synthetic HTTP' FROM {} CROSS JOIN unnest(%s::text[]) o CROSS JOIN generate_series(%s,%s) d CROSS JOIN generate_series(0,%s-1) i").format(checks,site)
+            insert=sql.SQL("INSERT INTO {} SELECT id,o,%s+d*86400+i*10,(i%%17<>0)::int,(i%%17=0)::int,15+i%%70,CASE WHEN i%%17=0 THEN 502 ELSE 200 END,'synthetic HTTP' FROM {} CROSS JOIN unnest(%s::text[]) o CROSS JOIN generate_series(%s,%s) d CROSS JOIN generate_series(0,%s-1) i").format(checks,site)
             execute(c,insert,(CUTOFF,list(ORIGINS),0,DAYS-1,POINTS))
             # Irrelevant old chunks and exact cutoff/future rows remain comparable between each ABBA arm.
             if expired:
