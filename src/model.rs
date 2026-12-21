@@ -36,6 +36,16 @@ fn one()->usize{1}
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionMode { #[default] Direct, Independent }
 
+// CloudFront custom-origin connectivity is independent of viewer IPv6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudfrontIpAddressType { Ipv4, Ipv6, Dualstack }
+impl CloudfrontIpAddressType {
+    pub fn as_str(self)->&'static str{
+        match self{Self::Ipv4=>"ipv4",Self::Ipv6=>"ipv6",Self::Dualstack=>"dualstack"}
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamPorts {
@@ -52,6 +62,7 @@ pub struct Origin {
     pub name: String,
     pub target: String,
     #[serde(default,skip_serializing_if="UpstreamPorts::is_empty")] pub upstream_ports: UpstreamPorts,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub cloudfront_ip_address_type: Option<CloudfrontIpAddressType>,
     #[serde(default)] pub health_url: String,
     #[serde(default)] pub members: Vec<Origin>,
     #[serde(default = "one")] pub min_healthy: usize,
@@ -283,7 +294,7 @@ impl Config {
             &&self.public_url==format!("https://{}/",self.domain)
             &&self.origins.iter().all(|o|o.target==self.domain&&o.health_url==self.public_url
                 &&o.connect_mode==ConnectionMode::Direct&&o.connect_ip.is_empty()&&o.host_header.is_empty()
-                &&o.members.is_empty()&&o.upstream_ports.is_empty()&&o.priority.is_none())
+                &&o.members.is_empty()&&o.upstream_ports.is_empty()&&o.cloudfront_ip_address_type.is_none()&&o.priority.is_none())
     }
     pub fn validate(&mut self, credentials: &Credentials) -> Result<()> {
         self.name = self.name.trim().to_owned();
@@ -297,6 +308,9 @@ impl Config {
             self.record_id.is_empty() && !self.allow_overwrite;
         self.dns_record_type=self.dns_record_type.trim().to_ascii_uppercase();
         if !self.provider.dns_only(){self.dns_record_type.clear();self.allow_overwrite=false;}
+        ensure!(self.provider==Provider::Cloudfront||self.origins.iter().all(|o|
+            o.cloudfront_ip_address_type.is_none()&&o.members.iter().all(|m|m.cloudfront_ip_address_type.is_none())),
+            "回源 IP 协议选项仅适用于 CloudFront");
         if self.mode==Mode::Ddns{
             ensure!(self.provider.dns_only(),"DDNS 仅支持普通 DNS 供应商");
             let ddns=self.ddns.as_mut().ok_or_else(||anyhow::anyhow!("请配置 DDNS 地址来源"))?;
@@ -396,6 +410,8 @@ impl Config {
         let mut targets = HashSet::new();
         let mut checks = HashSet::new();
         if self.origin_mode.grouped() {
+            ensure!(self.origins.iter().all(|g|g.cloudfront_ip_address_type.is_none()),
+                "回源 IP 协议须配置在实际源站上");
             let local=self.origin_mode==OriginMode::LocalGroup;
             let mut group_ids=HashSet::new();
             let mut member_count=0usize;

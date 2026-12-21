@@ -217,6 +217,10 @@ def run(binary,db_url):
                         # The default end is exclusive and may equal the latest event's second.
                         # Use the observed real events to construct an unambiguous test window.
                         end_field=page.evaluate("(ts) => {const d=new Date(ts*1000); return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,19)}",event_until)
+                        # datetime-local canonicalizes zero seconds away; Playwright
+                        # requires its input to equal the browser-normalized value.
+                        if end_field.endswith(":00"):
+                            end_field=end_field[:16]
                         history.locator('[name=until]').fill(end_field)
                         with page.expect_response(lambda r:"/history/events?" in r.url and "kind=switch_simulated" in r.url and r.ok) as event_response:
                             history.get_by_role("button",name="查询",exact=True).click()

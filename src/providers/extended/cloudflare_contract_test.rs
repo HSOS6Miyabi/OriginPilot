@@ -21,13 +21,14 @@ const AUTH: &str = "Bearer localhost-contract-test";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Case {
     Ordinary, MixedGray, MixedOrange, ExactGrayLb, LbDenied, IncompleteOwner,
-    BadPagination, Create, ChangedTtl, ProxiedLegacy,
+    BadPagination, Create, ChangedTtl, ProxiedLegacy, CnameLifecycle,
 }
 #[derive(Default)]
 struct Seen {
     owner_get: usize,
     balancers_get: usize,
     writes: Vec<&'static str>,
+    cname_target: Option<&'static str>,
 }
 #[derive(Clone)]
 struct Fixture {case:Case, seen:Arc<Mutex<Seen>>}
@@ -61,7 +62,9 @@ async fn owner(State(f):State<Fixture>,Path(zone):Path<String>,uri:Uri,headers:H
     assert_eq!(q,expected,"owner scope must include both families without type/proxy filters");
     f.seen.lock().unwrap().owner_get+=1;
     let mut rows=Vec::new();
-    if f.case!=Case::Create {rows.push(record(RECORD,"A",OLD,f.case==Case::ProxiedLegacy,1));}
+    if f.case==Case::CnameLifecycle {
+        if let Some(target)=f.seen.lock().unwrap().cname_target {rows.push(record(RECORD,"CNAME",target,false,600));}
+    } else if f.case!=Case::Create {rows.push(record(RECORD,"A",OLD,f.case==Case::ProxiedLegacy,1));}
     if matches!(f.case,Case::MixedGray|Case::MixedOrange){
         rows.push(record(OTHER,"AAAA","2001:db8::33",f.case==Case::MixedOrange,120));
     }
@@ -91,6 +94,14 @@ async fn balances(State(f):State<Fixture>,Path(zone):Path<String>,uri:Uri,header
 }
 async fn create(State(f):State<Fixture>,Path(zone):Path<String>,headers:HeaderMap,Json(body):Json<Value>)->(StatusCode,Json<Value>){
     check_auth(&zone,&headers);check_json(&headers);
+    if f.case==Case::CnameLifecycle {
+        assert_eq!(body,json!({"name":NAME,"type":"CNAME","content":"primary.fixture.example","ttl":600,"proxied":false}));
+        let mut seen=f.seen.lock().unwrap();
+        assert!(seen.owner_get>0&&seen.balancers_get>0&&seen.writes.is_empty());
+        assert!(seen.cname_target.is_none());
+        seen.writes.push("POST"); seen.cname_target=Some("primary.fixture.example");
+        return (StatusCode::OK,Json(response(record(RECORD,"CNAME","primary.fixture.example",false,600))));
+    }
     assert_eq!(f.case,Case::Create);
     assert_eq!(body,json!({"name":NAME,"type":"A","content":NEW,"ttl":600,"proxied":false}));
     let mut seen=f.seen.lock().unwrap();
@@ -103,6 +114,14 @@ async fn patch(State(f):State<Fixture>,Path((zone,id)):Path<(String,String)>,uri
     check_auth(&zone,&headers);check_json(&headers);
     assert_eq!(id,RECORD,"PATCH must retain the selected record id");
     assert_eq!(uri.query(),Some("include_shadow_metadata=true"));
+    if f.case==Case::CnameLifecycle {
+        assert_eq!(body,json!({"content":"backup.fixture.example"}));
+        let mut seen=f.seen.lock().unwrap();
+        assert_eq!(seen.cname_target,Some("primary.fixture.example"));
+        assert_eq!(seen.writes,["POST"]);
+        seen.writes.push("PATCH"); seen.cname_target=Some("backup.fixture.example");
+        return Json(response(record(RECORD,"CNAME","backup.fixture.example",false,600)));
+    }
     assert_eq!(body,json!({"content":NEW}),"content-only; never send a new TTL or sibling attributes");
     let mut seen=f.seen.lock().unwrap();
     assert!(seen.owner_get>0&&seen.balancers_get>0&&seen.writes.is_empty());
@@ -177,4 +196,30 @@ async fn cloudflare_contract_legacy_proxied_path_keeps_its_scope() {
     }).await;
     let seen=f.seen.lock().unwrap();assert_eq!((seen.owner_get,seen.balancers_get),(1,0));
     assert!(seen.writes.is_empty());h.abort();
+}
+
+#[tokio::test]
+async fn cloudflare_cname_provision_reread_and_replace_preserves_type_and_identity() {
+    let (base,f,h)=serve(Case::CnameLifecycle).await;
+    let mut c=config(); c.record_id.clear(); c.dns_record_type="CNAME".into();
+    let old="primary.fixture.example"; let new="backup.fixture.example";
+    c.origins.truncate(2); c.origins[0].target=old.into();c.origins[1].target=new.into();
+    let client=client(); let creds=creds();
+    crate::providers::with_test_provider_endpoint(base,async {
+        assert!(matches!(lookup_dns(&client,&c,&creds,"CNAME").await.unwrap(),DnsLookup::Absent));
+        let created=create_dns(&client,&c,&creds,"CNAME",old).await.unwrap();
+        assert_eq!(created.record_id,RECORD); c.record_id=created.record_id;
+        let before=cloudflare_read(&client,&c,&creds).await.unwrap();
+        assert_eq!((before.target.as_str(),before.record_type.as_str()),(old,"CNAME"));
+        cloudflare_write(&client,&c,&creds,new,&before).await.unwrap();
+        for _ in 0..2 {
+            let after=cloudflare_read(&client,&c,&creds).await.unwrap();
+            assert_eq!((after.target.as_str(),after.record_type.as_str()),(new,"CNAME"));
+            assert_eq!(after.metadata["ttl"],600);
+        }
+    }).await;
+    let seen=f.seen.lock().unwrap();
+    assert_eq!(seen.writes,["POST","PATCH"]);
+    assert_eq!(seen.cname_target,Some(new));
+    h.abort();
 }
