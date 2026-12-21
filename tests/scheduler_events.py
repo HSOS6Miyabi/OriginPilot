@@ -152,6 +152,25 @@ def run(binary,dsn):
             after_member=member_samples()
             time.sleep(5.5)
             assert member_samples()==after_member and hit_count()==after_admin, 'member site continued probing after confirmed owner disable'
+            # Deliberately break only snapshot reads on this disposable DB, while
+            # keeping the LISTEN connection alive. Restore without another NOTIFY:
+            # the previous two-failure permanent block could not recover here.
+            before_error=(root/'app.log').read_text(errors='replace').count('cannot read sites')
+            healthy_listener=listener()
+            before_retry=hit_count()
+            try:
+                with observer.transaction():
+                    observer.execute("UPDATE op_sites SET config=jsonb_set(config::jsonb,'{enabled}','true'::jsonb)::text WHERE id=%s",(site,))
+                    observer.execute("ALTER TABLE op_site_owners RENAME TO op_site_owners_fixture_unavailable")
+                    observer.execute("SELECT pg_notify('originpilot_schedule_change','')")
+                wait(lambda: (root/'app.log').read_text(errors='replace').count('cannot read sites')>=before_error+2,12)
+                assert listener()==healthy_listener and hit_count()==before_retry
+            finally:
+                observer.execute("ALTER TABLE IF EXISTS op_site_owners_fixture_unavailable RENAME TO op_site_owners")
+            wait(lambda:hit_count()>before_retry,22)
+            assert listener()==healthy_listener
+            api('/sites/'+site+'/enable','PUT',{'enabled':False})
+            print('scheduler transient snapshot failure: at least two failed loads, recovered after restoration without new NOTIFY or listener reconnect',flush=True)
             print(f'scheduler native: 63s idle schedule scans=0, account scans=0, probes=0; committed independent writer enabled actual probe; listener PID changed and fresh snapshot resumed; confirmed site and owner disable quiet. writes via separate process, one scheduler.',flush=True)
 
 
