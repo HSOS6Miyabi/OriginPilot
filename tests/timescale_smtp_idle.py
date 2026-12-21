@@ -86,10 +86,12 @@ def verify(binary, control, url, root):
                 assert required,"application pool missing"
                 watermark=stats.execute("SELECT clock_timestamp()").fetchone()[0]+timedelta(seconds=1)
                 proved=set()
-                while time.monotonic()<deadline:
+                requests=0
+                while time.monotonic()<deadline and requests<24:
                     if stats.execute("SELECT clock_timestamp()").fetchone()[0]<watermark:
                         time.sleep(.05)
                         continue
+                    requests+=1
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status",timeout=2) as fd:
                         status=json.load(fd)
                         assert status["initialized"] and status["features"]["registration"]
@@ -101,8 +103,8 @@ def verify(binary, control, url, root):
                             proved.add(pid)
                     if proved==required and all(row[0]=="idle" for row in current.values()):
                         return len(proved)
-                    time.sleep(.05)
-                raise AssertionError(f"application statistics flush not proved for all pool PIDs: {len(proved)}/{len(required)}")
+                    time.sleep(.1)
+                raise AssertionError(f"application statistics flush not proved for all pool PIDs: {len(proved)}/{len(required)}, status_requests={requests}")
 
             with psycopg.connect(url,autocommit=True) as observer:
                 observer.execute("SET stats_fetch_consistency=none")
@@ -112,7 +114,8 @@ def verify(binary, control, url, root):
                 # not a new baseline. A flat partial baseline is insufficient.
                 expected_startup={"op_notification_settings":3,"op_notification_outbox":3}
                 settle_deadline=time.monotonic()+35
-                while time.monotonic()<settle_deadline:
+                for _ in range(3):
+                    if time.monotonic()>=settle_deadline:raise AssertionError("startup flush deadline exceeded")
                     startup_pool=prove_pool_flush(settle_deadline)
                     candidate=scans(observer)
                     assert set(candidate)==set(expected_startup)
