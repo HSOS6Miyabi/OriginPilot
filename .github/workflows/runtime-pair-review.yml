@@ -1,0 +1,49 @@
+name: OriginPilot paired runtime write cost (isolated review only)
+on:
+  push:
+    branches: [review/op-runtime-pair-native-20261221]
+    paths:
+      - '.github/workflows/runtime-pair-review.yml'
+      - 'tests/runtime-pair/**'
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: github.repository == 'HSOS6Miyabi/OriginPilot' && github.ref == 'refs/heads/review/op-runtime-pair-native-20261221'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exact actual Serde pairs and isolated PostgreSQL runtime-write comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="op-runtime-pair-review:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          context="$(mktemp -d "$RUNNER_TEMP/op-runtime-pair-context.XXXXXXXX")"
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf -- "$context"' EXIT
+          git archive HEAD src/schema.sql src/migrations tests/runtime-pair | tar -x -C "$context"
+          docker build --platform linux/amd64 --tag "$tag" --file - "$context" <<'DOCKERFILE'
+          FROM rust:1.100.1-trixie AS serializer
+          WORKDIR /src
+          COPY tests/runtime-pair/serializer/Cargo.toml tests/runtime-pair/serializer/Cargo.lock ./
+          COPY tests/runtime-pair/serializer/src ./src
+          RUN cargo fetch --locked
+          RUN --network=none mkdir /out && cargo run --offline --locked --release -- /out/healthy.json /out/prior-failure.json \
+           && echo '7349a4f2a5e982bed8ea636d95e7d8e7da89cd1f53571c3e8baeba0819dfdf56  /out/healthy.json' | sha256sum -c - \
+           && echo '2c9bab94b0e84f4cb458f17685fadcc0469999bbef55b021540be74af7c28f0e  /out/prior-failure.json' | sha256sum -c -
+          FROM timescale/timescaledb:2.29.1-pg18@sha256:373eb0fee9c0f8e0b4b0d4e74c7d0dd463dce05de6b49982701c4b540e94cba0
+          USER root
+          RUN apk add --no-cache python3
+          COPY src /fixture/src
+          COPY tests/runtime-pair/op_runtime_pair_pg.py /fixture/pair.py
+          COPY --from=serializer /out /fixture/payload
+          DOCKERFILE
+          for case in healthy prior-failure; do
+            echo "Synthetic scenario: $case"
+            docker run --rm --pull=never --network=none --user postgres --read-only \
+              --cap-drop=ALL --security-opt=no-new-privileges --cpus 4 --memory 4g --shm-size=128m \
+              --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=2g --env HOME=/tmp --env TMPDIR=/tmp \
+              --entrypoint /usr/bin/python3 "$tag" -I /fixture/pair.py --source /fixture --fixture "/fixture/payload/$case.json" --lanes 4 --arms ABBABAAB
+          done
