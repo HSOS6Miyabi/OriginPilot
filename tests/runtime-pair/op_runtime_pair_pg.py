@@ -95,7 +95,11 @@ def run(source,fixture,lanes,arms):
                 sql(db,"CREATE EXTENSION timescaledb; CREATE EXTENSION pg_stat_statements;")
                 for f in FILES:sql(db,(source/"src"/f).read_text(encoding="utf-8"))
                 sql(db,"SELECT create_hypertable('public.op_checks'::regclass, by_range('ts',86400::bigint), create_default_indexes=>FALSE, migrate_data=>FALSE);")
-                for f in LATER:sql(db,(source/"src"/f).read_text(encoding="utf-8"))
+                for f in LATER:
+                    # Match Db::migrate v8/v9's exact statement delimiter.
+                    for statement in (source/"src"/f).read_text(encoding="utf-8").split("-- op:statement"):
+                        statement=statement.strip()
+                        if statement:sql(db,statement.rstrip(";")+";")
                 for i in range(lanes):
                     site=f"synthetic_site_{i}"
                     sql(db,"INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES("+",".join([literal(site),literal(site),literal("{}"),literal(""),literal(fixture[variant+"_initial"]),"0"])+"); INSERT INTO op_site_owners(site_id,username) VALUES("+literal(site)+",'admin');")
