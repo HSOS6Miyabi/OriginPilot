@@ -266,8 +266,18 @@ async fn run_scenario(scenario:Scenario) {
             next.runtime.last_switch=now()-60;
             db.commit(&site_id,&next.runtime,&[],&[]).await.unwrap();
             primary_healthy.store(true,std::sync::atomic::Ordering::SeqCst);
+            // Health.observe intentionally ignores same-second samples. Wait
+            // for a real fresh sample boundary, not an artificial health reset.
+            let previous=next.runtime.health.values().filter_map(|h|h.last.as_ref().map(|s|s.ts)).max().unwrap();
+            tokio::time::timeout(Duration::from_secs(3),async{
+                while now()<=previous {tokio::time::sleep(Duration::from_millis(20)).await;}
+            }).await.expect("real health clock must advance beyond prior observations");
             cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
             let (mut pending,_)=db.get(&site_id).await.unwrap().unwrap();
+            let primary=&pending.runtime.health[&pending.config.origins[0].id];
+            let backup=&pending.runtime.health[&pending.config.origins[1].id];
+            assert!(primary.last.as_ref().is_some_and(|s|s.ts>previous&&s.ok));
+            assert!(backup.last.as_ref().is_some_and(|s|s.ts>previous&&!s.ok&&s.eligible));
             assert!(pending.runtime.pending.is_some());
             assert_eq!(pending.runtime.dns_record_id.as_deref(),Some("77"));
             pending.runtime.last_cloud_attempt=now()-6;
@@ -282,8 +292,13 @@ async fn run_scenario(scenario:Scenario) {
             stable.runtime.last_attempt=now()-60;
             stable.runtime.last_cloud_attempt=now()-60;
             db.commit(&site_id,&stable.runtime,&[],&[]).await.unwrap();
+            let previous=stable.runtime.health.values().filter_map(|h|h.last.as_ref().map(|s|s.ts)).max().unwrap();
+            tokio::time::timeout(Duration::from_secs(3),async{
+                while now()<=previous {tokio::time::sleep(Duration::from_millis(20)).await;}
+            }).await.expect("real stable sample clock must advance");
             cycle(app.clone(),db.clone(),site_id.clone(),"admin".into(),CycleKind::Health,None).await.unwrap();
             let (stable,_)=db.get(&site_id).await.unwrap().unwrap();
+            assert!(stable.runtime.health[&stable.config.origins[0].id].last.as_ref().is_some_and(|s|s.ts>previous&&s.ok));
             assert!(stable.runtime.pending.is_none());
             assert_eq!(stable.runtime.observed_target,scenario.primary());
             let server=fixture.provider.lock().await;
