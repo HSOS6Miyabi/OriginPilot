@@ -512,10 +512,14 @@ fn cloudfront_origin_ip_protocol_is_optional_typed_and_provider_scoped(){
     let mut invalid=old;
     invalid["cloudfront_ip_address_type"]=serde_json::json!("unknown");
     assert!(serde_json::from_value::<Origin>(invalid).is_err());
+    for (i,o) in c.origins.iter_mut().enumerate(){
+        o.target=format!("origin{i}.example.net");
+        o.health_url=format!("https://origin{i}.example.net/health");
+    }
+    c.validate(&Credentials::default()).unwrap();
     c.origins[0].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Ipv6);
-    assert!(c.validate(&Credentials::default()).is_err());
+    assert!(c.validate(&Credentials::default()).unwrap_err().to_string().contains("CloudFront"));
     c.provider=Provider::Cloudfront;c.zone_id="E123ABC".into();
-    for (i,o) in c.origins.iter_mut().enumerate(){o.target=format!("origin{i}.example.net");}
     c.origins[1].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Ipv4);
     c.origins[2].cloudfront_ip_address_type=Some(CloudfrontIpAddressType::Dualstack);
     c.validate(&Credentials::default()).unwrap();
