@@ -422,9 +422,17 @@ def main():
         expect(form.locator('[data-origin="0"] > .fields [name=target]')).to_have_count(0)
         first=form.locator('[data-group-drag]').first.get_attribute('data-group-drag')
         second=form.locator('[data-group-drag]').nth(1).get_attribute('data-group-drag')
-        form.locator(f'[data-group-drag="{second}"]').drag_to(form.locator('[data-drop-before="1"]'))
+        def drag_visible(source,target):
+            # The real editor now scrolls independently with a sticky header
+            # and save bar. Scroll the target into view before pointer-down so
+            # native dragging is not cancelled by Playwright scrolling mid-drag.
+            target.scroll_into_view_if_needed()
+            hits=page.evaluate("""([a,b])=>[a,b].map(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})""",[source.element_handle(),target.element_handle()])
+            assert hits==[True,True],hits
+            source.drag_to(target)
+        drag_visible(form.locator(f'[data-group-drag="{second}"]'),form.locator('[data-drop-before="1"]'))
         expect(form.locator('[data-group-drag]').first).to_have_attribute('data-group-drag',second)
-        form.locator(f'[data-group-drag="{first}"]').drag_to(form.locator('[data-drop-same="1"]'))
+        drag_visible(form.locator(f'[data-group-drag="{first}"]'),form.locator('[data-drop-same="1"]'))
         expect(form.locator('[data-priority-value]').first).to_have_value('1')
         expect(form.locator('[data-priority-value]').nth(1)).to_have_value('1')
         capture_modal(page,'local-group-priority.png')
