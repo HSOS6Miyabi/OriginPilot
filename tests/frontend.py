@@ -2,6 +2,7 @@
 """Browser tests with a deterministic API fixture; no real cloud configuration is changed."""
 import json, threading, http.server, pathlib, time, os, uuid, math
 from playwright.sync_api import sync_playwright, expect
+from urllib.parse import parse_qs, urlsplit
 from theme_frontend import verify_theme
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -14,6 +15,7 @@ def main():
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
+    history_fixture=[];history_queries=[]
     smtp_has_password=False
     def smtp_response():
         return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
@@ -62,6 +64,16 @@ def main():
             site=next(s for s in sites if s['id']==path.split('/')[2]);site['config']=req.post_data_json;saved.append(req.post_data_json);res={'id':site['id']}
         elif path.endswith('/probe') and method=='POST':
             site=next(s for s in sites if s['id']==path.split('/')[2]);res={'origins':[{'id':o['id'],'name':o['name'],'sample':site['runtime']['health'][o['id']]['last']} for o in site['config']['origins']]}
+        elif path.startswith('/history/events?'):
+            params=parse_qs(urlsplit(path).query)
+            query={key:values[0] for key,values in params.items()}
+            history_queries.append(query)
+            start,end=int(query['from']),int(query['until'])
+            rows=[e for e in history_fixture if start<=e['ts']<end and
+                  (not query.get('site') or e['site_id']==query['site']) and
+                  (not query.get('kind') or e['kind']==query['kind'])]
+            rows.sort(key=lambda e:(-e['ts'],e['id']))
+            res={'window':{'from':start,'until':end},'rows':rows,'total':len(rows),'next':None}
         elif '/report?' in path:
             now=int(time.time());hours=int(path.split('hours=')[-1]);interval=hours*30;start=(now-hours*3600)//interval*interval;buckets=[]
             site=next(s for s in sites if s['id']==path.split('/')[2]);
@@ -85,6 +97,53 @@ def main():
         page.locator('#modal').screenshot(path=str(pathlib.Path(screenshot_dir)/name))
     def capture_page(page,name):
         if screenshot_dir:page.screenshot(path=str(pathlib.Path(screenshot_dir)/name),full_page=True)
+    def history_kind_flow(page,site_id,width):
+        # Synthetic history only. The real UI must carry the chosen kind to the
+        # fixture, map new labels, and preserve unknown historical values.
+        stamp=int(time.time())-60
+        history_fixture[:]=[
+            {'id':'fixture-deferred','site_id':site_id,'ts':stamp,'kind':'switch_deferred',
+             'message':'合成记录：切换暂缓，未发出修改请求','from_origin':'','to_origin':'','request_id':''},
+            {'id':'fixture-legacy','site_id':site_id,'ts':stamp-1,'kind':'legacy_fixture',
+             'message':'合成记录：历史未知事件','from_origin':'','to_origin':'','request_id':''},
+            {'id':'fixture-raw','site_id':site_id,'ts':stamp-2,'kind':'constructor',
+             'message':'合成记录：原样保留的历史类型','from_origin':'','to_origin':'','request_id':''},
+        ]
+        page.set_viewport_size({'width':width,'height':1000 if width>1000 else 844})
+        page.get_by_role('button',name='筛选事件',exact=True).click()
+        history=page.locator('#modal')
+        expect(history.get_by_role('heading',name='站点事件历史')).to_be_visible()
+        kinds=history.locator('[name=kind]')
+        expect(kinds.locator('option[value="switch_deferred"]')).to_have_text('切换延后')
+        expect(kinds.locator('option')).to_have_count(21)
+        history.get_by_role('button',name='查询',exact=True).click()
+        expect(history.locator('.history-summary')).to_contain_text('符合条件 3 条')
+        rows=history.locator('.history-table tbody tr')
+        expect(rows).to_have_count(3)
+        expect(rows.nth(0).get_by_text('切换延后',exact=True)).to_be_visible()
+        expect(rows.nth(1).get_by_text('legacy_fixture',exact=True)).to_be_visible()
+        expect(rows.nth(2).get_by_text('constructor',exact=True)).to_be_visible()
+        assert history_queries[-1]['site']==site_id and 'kind' not in history_queries[-1]
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+        assert kinds.evaluate('el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1}')
+        capture_modal(page,f'history-event-kinds-{width}.png')
+        if width<700:capture_modal(page,f'history-event-kinds-{width}-rows.png',100000)
+        with page.expect_download() as downloaded:
+            history.get_by_role('button',name='导出本页').click()
+        exported=downloaded.value.path().read_text(encoding='utf-8-sig')
+        assert '"切换延后"' in exported and '"legacy_fixture"' in exported and '"constructor"' in exported
+        kinds.select_option('switch_deferred')
+        history.get_by_role('button',name='查询',exact=True).click()
+        expect(history.locator('.history-summary')).to_contain_text('符合条件 1 条')
+        expect(rows).to_have_count(1)
+        expect(rows.first.get_by_text('切换延后',exact=True)).to_be_visible()
+        assert history_queries[-1]['kind']=='switch_deferred'
+        capture_modal(page,f'history-event-filtered-{width}.png')
+        if width<700:capture_modal(page,f'history-event-filtered-{width}-rows.png',100000)
+        history.get_by_role('button',name='关闭',exact=True).click()
+        expect(history).not_to_be_visible()
+        history_fixture.clear()
+
     def smtp_flow(page):
         page.get_by_role('button',name='设置',exact=True).click();expect(page.get_by_role('heading',name='SMTP 邮件通知')).to_be_visible();mail=page.locator('#smtp-form')
         retention=page.locator('#settings [name=days]');feature=page.locator('#feature-form [name=feature][value=manual_checks]')
@@ -184,6 +243,9 @@ def main():
         csv=download.value.path().read_text(encoding='utf-8-sig');assert '切换条件未满足' in csv and '公网网站' in csv
         if os.getenv('SCREENSHOT_PATH'):
             page.evaluate("document.querySelector('#toast').classList.remove('visible')");page.screenshot(path=os.environ['SCREENSHOT_PATH'],full_page=True)
+        history_kind_flow(page,sites[0]['id'],1440)
+        history_kind_flow(page,sites[0]['id'],390)
+        page.set_viewport_size({'width':1440,'height':1000})
         page.get_by_role('button',name='← 总览').click();expect(page.get_by_role('heading',name='源站运行总览')).to_be_visible()
         for provider,name,website in [('tencent_cdn','Tencent CDN · web','Production website'),('alibaba_cdn','Alibaba CDN · web','Production website'),('edgeone','EdgeOne · API','API website'),('cloudflare','Cloudflare · web','Production website'),('cloudfront','CloudFront · web','Production website'),('huawei_cdn','Huawei CDN · web','Production website'),('bunny','bunny.net · web','Production website')]:
             page.get_by_role('button',name='＋ 添加同站点加速实例').first.click();form=page.locator('#editor');form.locator('[name=provider]').select_option(provider);form.locator('input[name=name]').first.fill(name);form.locator('input[name=website]').fill(website)
