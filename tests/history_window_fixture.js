@@ -6,7 +6,7 @@
   const ordinary={id:'ordinary',config:base,has_credentials:false,runtime:{status:'monitoring',active:origin.id,health:{},last_cycle:clock,last_switch:0,public:null}};
   const ddns={id:'ddns',config:{...base,domain:'ddns.fixture.invalid',name:'合成动态DNS',provider:'cloudflare_dns',mode:'ddns',origins:[],public_url:'',dns_record_type:'A',ddns:{family:'ipv4',source:'interface',interface:'fixture'}},runtime:{status:'ddns_synced',health:{},last_cycle:clock,last_switch:clock,observed_target:'192.0.2.10'}};
   const features=Object.fromEntries('monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split(' ').map(k=>[k,true]));
-  const state={reports:[],histories:[],unexpected:[],exports:[],deferNextReport:false,releaseDeferredReport:null,failNextReport:false};
+  const state={reports:[],histories:[],unexpected:[],exports:[],deferNextReport:false,releaseDeferredReport:null,failNextReport:false,exerciseEditedFilters:false,hold:false,release:null,signals:[]};
   const originalClick=HTMLAnchorElement.prototype.click;
   HTMLAnchorElement.prototype.click=function(){
     if(this.href.startsWith('blob:')&&this.download.startsWith('originpilot-')){state.exports.push(this.download);return;}
@@ -30,8 +30,9 @@
     }
     if(path==='/api/history/events'||path==='/api/sites/ordinary/history/checks'){
       const from=+q.from,until=+q.until;state.histories.push({path,q});
-      const site=q.site||'ordinary',rows=path.endsWith('/checks')?[{origin_id:origin.id,ts:from,ok:false,eligible:true,status_code:503,latency:50,detail:'合成检查'}]:[event(site,from,'left','合成范围起点'),event(site,until-1,'right','合成范围末秒')];
-      return response({window:{from,until},rows,total:rows.length,next:null});
+      if(state.exerciseEditedFilters){state.signals.push(options.signal);if(state.hold){state.hold=false;await new Promise(r=>state.release=r);state.release=null;}}
+      const site=q.site||'ordinary',rows=path.endsWith('/checks')?[{origin_id:origin.id,ts:from,ok:false,eligible:true,status_code:503,latency:50,detail:'合成检查'}]:[event(site,from,'left',state.exerciseEditedFilters?'window-'+from:'合成范围起点'),event(site,until-1,'right','合成范围末秒')];
+      return response({window:{from,until},rows,total:rows.length,next:state.exerciseEditedFilters?{ts:until-1,key:'next'}:null});
     }
     state.unexpected.push({path,method});throw Error('unexpected synthetic route');
   };
@@ -61,6 +62,32 @@
     assert(button&&button.disabled,'unloaded report export remained enabled');
     button.click();await new Promise(r=>setTimeout(r,50));
     assert(state.reports.length===before&&state.exports.length===downloads,'unloaded report exported');
+  };
+  window.runHistoryEditedFiltersAcceptance=async()=>{
+    close();click('[data-action=back]');
+    await wait(()=>document.querySelector('[data-action=history-events]'),'overview missing after history');
+    state.exerciseEditedFilters=true; state.histories.length=0; state.exports.length=0;
+    await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');
+    const ck=()=>click('#modal form button.primary'),f=()=>document.querySelector('#modal form'),n=()=>f().querySelector('.history-next'),e=()=>f().querySelector('.history-export'),err=()=>f().querySelector('.error').textContent,summary=()=>document.querySelector('#modal .history-summary').textContent,table=()=>document.querySelector('#modal .history-table').textContent;
+    const load=async()=>{const prior=state.histories.length;ck();await wait(()=>state.histories.length===prior+1&&summary().includes('本页'),'query not restored');};
+    const edit=(field,value)=>{const el=f().elements.namedItem(field);el.value=value;el.dispatchEvent(new Event('input',{bubbles:true}))};
+    openHistory('history-events');select('#modal [name=site]','ordinary');edit('from','2025-01-01T00:00:00');edit('until','2025-01-02T00:00:00');await load();
+    const original=state.histories.at(-1).q;assert(!n().disabled&&!e().disabled,'initial controls');
+    const old=state.histories.length,downloads=state.exports.length;
+    edit('from','2025-01-03T00:00:00');
+    assert(n().disabled&&e().disabled&&summary().includes('旧结果'),'EDIT_STALE_CONTROLS');
+    n().onclick();e().onclick();assert(state.histories.length===old&&state.exports.length===downloads,'stale direct handlers');
+    ck();assert(err().includes('请选择有效')&&n().disabled&&e().disabled,'invalid error/control');
+    n().click();e().click();assert(state.histories.length===old&&state.exports.length===downloads&&err().includes('请选择有效'),'invalid controls');
+    edit('from','2025-01-02T12:00:00');edit('until','2025-01-04T00:00:00');select('#modal [name=kind]','origin_down');select('#modal [name=order]','oldest');await load();
+    let q=state.histories.at(-1).q;assert(q.site==='ordinary'&&q.kind==='origin_down'&&q.order==='oldest'&&q.count==='true'&&!q.cursor_ts,'new compound query');
+    e().click();assert(state.exports.length===downloads+1,'export recovered');n().click();await wait(()=>summary().includes('本页'),'new next');let nextQ=state.histories.at(-1).q;assert(nextQ.from===q.from&&nextQ.until===q.until&&nextQ.cursor_key==='next'&&!nextQ.count,'next cursor range');
+    state.hold=true;n().click();await wait(()=>state.release,'deferred history missing');const signal=state.signals.at(-1);
+    edit('from','2025-01-01T00:00:00');edit('until','2025-01-02T00:00:00');assert(signal.aborted&&n().disabled&&e().disabled,'edit did not abort');
+    await load();let newest=state.histories.at(-1).q;assert(newest.from===original.from&&newest.until===original.until&&newest.count==='true'&&!newest.cursor_ts,'manual reset lost range');
+    const finalTable=table(),finalSummary=summary();state.release();await new Promise(r=>setTimeout(r,100));assert(table()===finalTable&&summary()===finalSummary&&!n().disabled&&!e().disabled,'late response overwrote new results');
+    assert(state.unexpected.length===0,'unexpected network/write');
+    return {checks:10,requests:state.histories.length,downloads:state.exports.length,unexpected:state.unexpected.length};
   };
   window.runHistoryWindowAcceptance=async()=>{
     await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');
