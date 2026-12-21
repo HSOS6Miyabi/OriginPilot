@@ -12,7 +12,7 @@ import xml.etree.ElementTree as E
 ZONE = "Z7EXAMPLEFIXTURE"
 ROOT = f"/2013-04-01/hostedzone/{ZONE}/rrset"
 NS = "https://route53.amazonaws.com/doc/2013-04-01/"
-CASES = ("simple", "missing", "late-create", "late-edit", "weighted", "alias", "multivalue")
+CASES = ("simple", "missing", "late-create", "late-edit", "weighted", "alias", "multivalue", "cname-missing")
 NAME = "origin.fixture.example."
 A0 = "192.0.2.20"
 A1 = "192.0.2.21"
@@ -127,6 +127,8 @@ class Zone:
         self.raced = False
         initial = [rec(typ="AAAA",ttl=319,values=(V6,)),
                    rec(host="z-origin.fixture.example.",ttl=251,values=("198.51.100.20",))]
+        if case == "cname-missing":
+            initial = [r for r in initial if r["host"] != NAME]
         if case in ("simple","late-edit"):
             initial += [rec()]
         elif case == "weighted":

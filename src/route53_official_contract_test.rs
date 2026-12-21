@@ -168,3 +168,34 @@ async fn official_route53_special_rrsets_are_not_absence_and_cursor_is_complete(
         }
     }
 }
+
+#[tokio::test]
+async fn official_route53_cname_provision_reread_and_replace_preserves_type_and_ttl() {
+    let mut f=Fixture::run("cname-missing");
+    let old="primary.fixture.example";
+    let new="backup.fixture.example";
+    f.cfg.record_id="CNAME".into(); f.cfg.dns_record_type="CNAME".into();
+    f.cfg.origins[0].target=old.into(); f.cfg.origins[1].target=new.into();
+    providers::with_test_provider_endpoint(f.url.clone(),async {
+        assert!(matches!(providers::lookup_dns(&f.http,&f.cfg,&f.creds).await.unwrap(),DnsLookup::Absent));
+        let created=providers::create_dns(&f.http,&f.cfg,&f.creds,old).await.unwrap();
+        assert_eq!(created.record_id,"CNAME");
+        let before=providers::read(&f.http,&f.cfg,&f.creds).await.unwrap();
+        assert_eq!((before.target.as_str(),before.record_type.as_str()),(old,"CNAME"));
+        providers::write(&f.http,&f.cfg,&f.creds,new,&before).await.unwrap();
+        for _ in 0..2 {
+            let after=providers::read(&f.http,&f.cfg,&f.creds).await.unwrap();
+            assert_eq!((after.target.as_str(),after.record_type.as_str()),(new,"CNAME"));
+        }
+    }).await;
+    let state=f.state().await;
+    let posts:Vec<_>=state["requests"].as_array().unwrap().iter().filter(|r|r["method"]=="POST").collect();
+    assert_eq!(posts.len(),2);
+    assert_eq!(posts[0]["changes"][0][0],"CREATE");
+    assert_eq!(posts[1]["changes"][0][0],"DELETE");
+    assert_eq!(posts[1]["changes"][1][0],"CREATE");
+    assert_eq!(posts[1]["changes"][0][1]["values"],json!([format!("{old}.")]));
+    assert_eq!(row(&state,"CNAME")["values"],json!([format!("{new}.")]));
+    assert_eq!(row(&state,"CNAME")["ttl"],providers::NEW_DNS_TTL_SECONDS);
+    assert_eq!(state["writes"],2);
+}
