@@ -291,6 +291,15 @@ fn record_error(site: &str, cfg: &Config, rt: &mut Runtime, events: &mut Vec<Eve
     }
 }
 
+// Final persistence no longer performs provider I/O. Keep the caller's
+// site/DNS resource guards and await its authoritative commit, but free the
+// shared provider slot for another unrelated record. The intent save before
+// sending a mutation deliberately retains the same permit.
+async fn persist_terminal(io: &impl CycleIo, permit: tokio::sync::SemaphorePermit<'_>, rt: &Runtime, events: &[Event]) -> Result<()> {
+    drop(permit);
+    io.persist(rt,events).await
+}
+
 async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime, update: bool) -> Result<()> {
     let update=update && cfg.enabled;
     if !update && rt.pending.is_none() { return Ok(()); }
@@ -320,10 +329,10 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
 
     // Keep the same permit from the fresh provider read through persistence and write.
     // Do not queue a stale, previously verified record behind unrelated writes.
-    let _permit=io.cloud_permits().acquire().await?;
+    let permit=io.cloud_permits().acquire().await?;
     if desired.is_some_and(|(_,started)| !source_fresh(started,io.monotonic())) {
         record_error(site,cfg,rt,&mut events,"DDNS 获取的地址已过期；等待重新检测".into(),io.now());
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
     let mut selected=cfg.clone();
     // A runtime ID pins a name-based policy but does not grant explicit
@@ -348,7 +357,7 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
             rt.dns_missing=false;
             if rt.dns_creation_target.is_some() {rt.observed_target.clear();}
             record_error(site,cfg,rt,&mut events,e.to_string(),io.now());
-            return io.persist(rt,&events).await;
+            return persist_terminal(io,permit,rt,&events).await;
         }
     };
     let now=io.now();
@@ -387,14 +396,14 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
                 record_error(site,cfg,rt,&mut events,message.into(),now);
             }
         }
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
     if let Some(original_ttl)=rt.pending_dns_ttl {
         if found.as_ref().and_then(|(_,observed,_)|cloudflare_ttl(cfg,observed))!=Some(original_ttl) {
             rt.dns_missing=false;
             record_error(site,cfg,rt,&mut events,
                 "DDNS 无法核实 Cloudflare 原有 TTL；保留确认保护，不自动改 TTL 或重试写入".into(),now);
-            return io.persist(rt,&events).await;
+            return persist_terminal(io,permit,rt,&events).await;
         }
         if rt.pending.is_none() {
             // A timed-out update can release its metadata protection once a
@@ -403,7 +412,7 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
             rt.pending_dns_ttl=None;
             rt.cloud_error.clear();
             rt.status=if cfg.enabled {"ddns_waiting"} else {"paused"}.into();
-            return io.persist(rt,&events).await;
+            return persist_terminal(io,permit,rt,&events).await;
         }
     }
     if let Some(p)=rt.pending.clone() {
@@ -427,12 +436,12 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
         } else {
             rt.status="ddns_pending".into();
         }
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
     let (target,started)=desired.ok_or_else(|| anyhow!("DDNS 目标地址缺失"))?;
     if !source_fresh(started,io.monotonic()) {
         record_error(site,cfg,rt,&mut events,"DDNS 获取的地址已过期；等待重新检测".into(),now);
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
     if let Some((record_id,_,_))=&found {
         // A name-scoped, unique ordinary record may be pinned on first read.
@@ -444,17 +453,17 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
     rt.cloud_error.clear();
     if found.as_ref().is_some_and(|(_,_,current)|target==*current) {
         rt.status="ddns_synced".into();
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
     if rt.last_attempt>0 && now.saturating_sub(rt.last_attempt)<cfg.retry_seconds as i64 {
         rt.status="ddns_waiting".into();
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
 
     if found.is_none() {
         if let Err(e)=io.ensure_can_create(cfg).await {
             record_error(site,cfg,rt,&mut events,e.to_string(),io.now());
-            return io.persist(rt,&events).await;
+            return persist_terminal(io,permit,rt,&events).await;
         }
     }
     // Only an explicit Absent can enter the create branch. An empty from value
@@ -480,7 +489,7 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
         rt.dns_creation_target=None;
         rt.pending_dns_ttl=None;
         record_error(site,cfg,rt,&mut events,"DDNS 查证在保存更新请求时过期；未发送修改".into(),io.now());
-        return io.persist(rt,&events).await;
+        return persist_terminal(io,permit,rt,&events).await;
     }
     // Persist the true write launch time in the normal outcome. If interrupted
     // during the provider call, the already durable intent still prevents replay.
@@ -512,7 +521,7 @@ async fn reconcile(io: &impl CycleIo, site: &str, cfg: &Config, rt: &mut Runtime
             rt.cloud_error=message;
         }
     }
-    io.persist(rt,&events).await
+    persist_terminal(io,permit,rt,&events).await
 }
 
 pub(crate) fn retained_dns_attempt_on_edit(previous:&Config, next:&Config, rt:&Runtime)->i64 {
