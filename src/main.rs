@@ -109,7 +109,8 @@ async fn setup(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Setup>)->Result
 async fn overview(State(a):State<Arc<App>>,h:HeaderMap)->Api {
     let (user,_account)=authorize(&a,&h).await?;let d=a.database().await?;
     let as_of=now();
-    Ok(Json(json!({"sites":d.list_owned(&user).await?,"as_of":as_of,"metrics":d.metrics_owned_since(&user,as_of-86400).await?,"events":d.events_owned(&user,as_of-86400,50).await?,"database":"postgresql","environment_database":true,"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin","features":features::snapshot()})))
+    let inventory=d.inventory_owned(&user).await?;
+    Ok(Json(json!({"sites":inventory.sites,"unavailable_sites":inventory.unavailable,"as_of":as_of,"metrics":d.metrics_owned_since(&user,as_of-86400).await?,"events":d.events_owned(&user,as_of-86400,50).await?,"database":"postgresql","environment_database":true,"retention_days":d.retention().await?,"username":user,"is_admin":user=="admin","features":features::snapshot()})))
 }
 async fn ddns_interfaces(State(a): State<Arc<App>>, h: HeaderMap) -> Result<Response, ApiError> {
     require_admin(&a, &h).await?;

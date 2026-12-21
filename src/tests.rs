@@ -501,3 +501,80 @@ async fn dns_scope_serializes_name_claim_and_preserves_distinct_explicit_ids() {
     cfg.dns_record_type="AAAA".into();
     db.create(&site(cfg),"fixture").await.unwrap();
 }
+
+#[tokio::test]
+async fn legacy_unknown_provider_isolated_without_rebinding_or_losing_history(){
+    let db=crate::db::test_db().await;
+    let now=now();
+    sqlx::query("INSERT INTO op_auth_accounts(username,password_hash) VALUES('alice','synthetic-a'),('bob','synthetic-b')").execute(&db.pool).await.unwrap();
+    let a=Site{id:id(),config:config(),runtime:Runtime{last_cycle:now,..Default::default()},has_credentials:false};
+    let mut other=config();other.zone_id="zone-other".into();
+    let a2=Site{id:id(),config:other,runtime:Runtime::default(),has_credentials:false};
+    let b=Site{id:id(),config:config(),runtime:Runtime::default(),has_credentials:false};
+    db.create_owned(&a,"","alice").await.unwrap();
+    db.create_owned(&a2,"","alice").await.unwrap();
+    db.create_owned(&b,"","bob").await.unwrap();
+    let mut unknown_ids=Vec::new();
+    for (i,mode) in ["monitor","automatic"].into_iter().enumerate(){
+        let id=id();
+        let mut old=serde_json::to_value(config()).unwrap();
+        old["provider"]=serde_json::json!("standalone");
+        old["mode"]=serde_json::json!(mode);
+        old["name"]=serde_json::json!(format!("Legacy fixture {i}"));
+        old["historical_unknown_field"]=serde_json::json!("keep exactly");
+        let raw=serde_json::to_string_pretty(&old).unwrap();
+        let runtime=serde_json::to_string(&Runtime{last_cycle:now-30,status:"legacy_unknown".into(),..Default::default()}).unwrap();
+        sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(&id).bind(format!("standalone:fixture-{i}")).bind(raw).bind(if i==1{"synthetic-envelope-not-a-real-secret"}else{""}).bind(runtime).bind(now-100)
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO op_site_owners VALUES($1,'alice')").bind(&id).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO op_checks VALUES($1,'@public',$2,1,0,19,200,'historic literal')").bind(&id).bind(now-20).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO op_events VALUES($1,$2,$3,'legacy_event','historic literal','','','')").bind(format!("legacy-event-{i}")).bind(&id).bind(now-20).execute(&db.pool).await.unwrap();
+        unknown_ids.push(id);
+    }
+    let preserved:Vec<String>=sqlx::query_scalar("SELECT ROW(s.id,s.config,s.secret,s.runtime,s.resource_key,s.updated_at,o.username)::text FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.resource_key LIKE 'standalone:fixture-%' ORDER BY s.id").fetch_all(&db.pool).await.unwrap();
+    let a_inventory=db.inventory_owned("alice").await.unwrap();
+    assert_eq!(a_inventory.sites.len(),2);
+    assert_eq!(a_inventory.unavailable.len(),2);
+    assert!(a_inventory.unavailable.iter().all(|s|unknown_ids.contains(&s.id)&&s.reason=="unknown_provider"&&s.provider.as_deref()==Some("standalone")));
+    let json=serde_json::to_string(&a_inventory.unavailable).unwrap();
+    assert!(!json.contains("synthetic-envelope")&&!json.contains("historical_unknown_field")&&!json.contains("legacy_unknown"));
+    let other=db.inventory_owned("bob").await.unwrap();
+    assert_eq!(other.sites.len(),1);assert_eq!(other.sites[0].id,b.id);assert!(other.unavailable.is_empty());
+    let admin=db.inventory_owned("admin").await.unwrap();assert!(admin.sites.is_empty()&&admin.unavailable.is_empty());
+    assert_eq!(db.count_owned("alice").await.unwrap(),4);
+    for id in &unknown_ids {
+        assert!(db.get_owned(id,"alice").await.is_err());
+        assert!(db.get_owned(id,"bob").await.unwrap().is_none());
+        let r=db.report_between(id,now-60,now+1).await.unwrap();
+        assert_eq!(r.buckets.iter().map(|x|x.total).sum::<i64>(),1);
+        assert_eq!(r.events[0].message,"historic literal");
+    }
+    assert_eq!(db.metrics_owned_since("alice",now-60).await.unwrap().len(),2);
+    assert_eq!(db.events_owned("alice",now-60,20).await.unwrap().len(),2);
+    assert!(db.events_owned("bob",now-60,20).await.unwrap().is_empty());
+
+    let listener_db=db.clone();
+    let listener=tokio::spawn(async move{listener_db.listen_schedules().await});
+    let schedules=tokio::time::timeout(std::time::Duration::from_secs(5),async{
+        loop{if let Some(s)=db.schedules().await.unwrap(){break s}tokio::time::sleep(std::time::Duration::from_millis(20)).await;}
+    }).await.unwrap();
+    assert_eq!(schedules.len(),3);
+    assert!(schedules.iter().all(|s|!unknown_ids.contains(&s.id)));
+    assert!(schedules.iter().any(|s|s.id==a.id&&s.owner=="alice"&&s.owner_enabled));
+    // Usual startup/runtime-reset and account reset must progress on valid
+    // records without changing the unknown originals or their ownership.
+    db.reset_runtime().await.unwrap();
+    db.reset_owned_runtime("alice").await.unwrap();
+    assert_eq!(db.get_owned(&a.id,"alice").await.unwrap().unwrap().0.runtime.last_cycle,0);
+    let sample=Sample{ts:now,ok:true,status_code:200,latency:12,detail:"normal business sample".into(),..Default::default()};
+    db.commit(&a.id,&Runtime{last_cycle:now,..Default::default()},&[("@public".into(),sample)],&[]).await.unwrap();
+    assert_eq!(db.get_owned(&a.id,"alice").await.unwrap().unwrap().0.runtime.last_cycle,now);
+    let mut dns=config();dns.provider=Provider::CloudflareDns;dns.mode=Mode::Automatic;dns.zone_id="a".repeat(32);dns.dns_record_type="A".into();
+    assert!(dns.dns_write_scope().is_some());
+    assert!(db.ensure_dns_can_provision(&a.id,&dns).await.is_err(),"an unreadable prior configuration must not relax DNS ownership proof");
+    assert_eq!(preserved,sqlx::query_scalar::<_,String>("SELECT ROW(s.id,s.config,s.secret,s.runtime,s.resource_key,s.updated_at,o.username)::text FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE s.resource_key LIKE 'standalone:fixture-%' ORDER BY s.id").fetch_all(&db.pool).await.unwrap());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM op_checks c JOIN op_sites s ON s.id=c.site_id WHERE s.resource_key LIKE 'standalone:fixture-%'").fetch_one(&db.pool).await.unwrap(),2);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM op_events e JOIN op_sites s ON s.id=e.site_id WHERE s.resource_key LIKE 'standalone:fixture-%'").fetch_one(&db.pool).await.unwrap(),2);
+    listener.abort();
+}

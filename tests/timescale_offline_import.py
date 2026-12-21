@@ -35,7 +35,7 @@ def schema(con, sqlite):
 def fingerprint(v):
     return hashlib.sha256(v).digest()
 
-def start(binary,root,url,session,passwords):
+def start(binary,root,url,session,passwords,site,legacy_id):
     with socket.socket() as lease:
         lease.bind(("127.0.0.1",0))
         port=lease.getsockname()[1]
@@ -54,6 +54,14 @@ def start(binary,root,url,session,passwords):
                     with urllib.request.urlopen(req,timeout=2) as fd:
                         info=json.load(fd)
                     assert info["authenticated"] and info["username"]=="memberone"
+                    overview=urllib.request.Request(f"http://127.0.0.1:{port}/api/overview",headers={"Cookie":"op_session="+session})
+                    with urllib.request.urlopen(overview,timeout=3) as fd:
+                        data=json.load(fd)
+                    assert [s["id"] for s in data["sites"]]==[site]
+                    assert len(data["unavailable_sites"])==1
+                    diag=data["unavailable_sites"][0]
+                    assert (diag["id"],diag["provider"],diag["reason"])==(legacy_id,"standalone","unknown_provider")
+                    assert "legacy-envelope-not-real" not in json.dumps(diag) and "fixture_unknown_extra" not in json.dumps(diag)
                     endpoint=f"http://127.0.0.1:{port}/api/login"
                     for username,password,wanted in passwords:
                         req=urllib.request.Request(endpoint,json.dumps({
@@ -117,9 +125,18 @@ def exercise(binary, url, root, copied_business):
     site_values=(site,'r:fixture',config,wrapped,runtime,instant)
     checks=[(site,"@public",instant-6,1,0,19,200,""),(site,"α",instant-5,0,1,37,502,"失败\n502")]
     event_values=("fixture-event",site,instant-4,"fixture","保留内容","α","β","req-fixture")
+    # Existing offline importer has always copied config TEXT without a
+    # provider mapping. Prove an already-invalid value remains unchanged and
+    # cannot hide the adjacent legal site after actual app startup/restart.
+    legacy_id="fixture-legacy"
+    legacy=json.loads(config);legacy["provider"]="standalone";legacy["name"]="旧配置保留";legacy["fixture_unknown_extra"]="keep original"
+    legacy_values=(legacy_id,"standalone:fixture",json.dumps(legacy,ensure_ascii=False,indent=2),
+                   "legacy-envelope-not-real",'{"status":"legacy_raw","last_cycle":123}',instant-1)
+    legacy_check=(legacy_id,"@public",instant-7,1,0,13,200,"legacy history")
+    legacy_event=("fixture-legacy-event",legacy_id,instant-6,"legacy_kind","legacy event","","","")
     def seed(conn, sqlmark):
-        for table,rows in (("op_sites",[site_values]),("op_site_owners",[(site,user)]),
-                           ("op_checks",checks),("op_events",[event_values]),
+        for table,rows in (("op_sites",[site_values,legacy_values]),("op_site_owners",[(site,user),(legacy_id,user)]),
+                           ("op_checks",checks+[legacy_check]),("op_events",[event_values,legacy_event]),
                            ("op_notification_outbox",[("fixture-event",instant,"fixture",'{"n":1}')])):
             for row in rows:
                 conn.execute(f"INSERT INTO {table} VALUES ({','.join([sqlmark]*len(row))})",row)
@@ -146,14 +163,17 @@ def exercise(binary, url, root, copied_business):
     assert before=={p:fingerprint(p.read_bytes()) for p in before}
     with psycopg.connect(url) as pg:
         assert pg.execute("SELECT version FROM op_schema_version").fetchone()==(8,)
-        row=pg.execute("SELECT * FROM op_sites").fetchone()
+        row=pg.execute("SELECT * FROM op_sites WHERE id=%s",(site,)).fetchone()
         assert row[:3]==site_values[:3] and row[4:]==site_values[4:]
         assert fingerprint(bytes.fromhex(row[3]))==fingerprint(bytes.fromhex(wrapped))
         box=bytes.fromhex(row[3])
         assert fingerprint(AESGCM(key).decrypt(box[:12],box[12:],site.encode()))==fingerprint(fixture_value)
-        assert pg.execute("SELECT * FROM op_checks ORDER BY ts").fetchall()==checks
-        assert pg.execute("SELECT * FROM op_events").fetchone()==event_values
-        assert pg.execute("SELECT * FROM op_site_owners").fetchone()==(site,user)
+        assert pg.execute("SELECT * FROM op_sites WHERE id=%s",(legacy_id,)).fetchone()==legacy_values
+        assert pg.execute("SELECT * FROM op_checks WHERE site_id=%s ORDER BY ts",(site,)).fetchall()==checks
+        assert pg.execute("SELECT * FROM op_checks WHERE site_id=%s",(legacy_id,)).fetchone()==legacy_check
+        assert pg.execute("SELECT * FROM op_events WHERE id=%s",(event_values[0],)).fetchone()==event_values
+        assert pg.execute("SELECT * FROM op_events WHERE id=%s",(legacy_event[0],)).fetchone()==legacy_event
+        assert pg.execute("SELECT * FROM op_site_owners ORDER BY site_id").fetchall()==sorted([(site,user),(legacy_id,user)])
         assert pg.execute("SELECT retention_days FROM op_settings").fetchone()==(20,)
         assert pg.execute("SELECT failures FROM op_notification_settings").fetchone()==(2,)
         assert pg.execute("SELECT event_id,kind,payload FROM op_notification_outbox").fetchone()==("fixture-event","fixture",'{"n":1}')
@@ -166,8 +186,13 @@ def exercise(binary, url, root, copied_business):
         assert ids[0]==42 and fingerprint(ids[1])==fingerprint(digest) and ids[2:]==(user,instant+3600)
         assert pg.execute("INSERT INTO op_auth_sessions(token_digest,username,expires_at) VALUES(%s,'admin',%s) RETURNING id",
                           (bytes(32),instant+120)).fetchone()==(43,)
-    start(binary,root,url,session,passwords)
-    start(binary,root,url,session,passwords)
+    start(binary,root,url,session,passwords,site,legacy_id)
+    start(binary,root,url,session,passwords,site,legacy_id)
+    with psycopg.connect(url) as pg:
+        assert pg.execute("SELECT * FROM op_sites WHERE id=%s",(legacy_id,)).fetchone()==legacy_values
+        assert pg.execute("SELECT * FROM op_checks WHERE site_id=%s",(legacy_id,)).fetchone()==legacy_check
+        assert pg.execute("SELECT * FROM op_events WHERE id=%s",(legacy_event[0],)).fetchone()==legacy_event
+        assert pg.execute("SELECT username FROM op_site_owners WHERE site_id=%s",(legacy_id,)).fetchone()==(user,)
     assert before=={p:fingerprint(p.read_bytes()) for p in before}
 
 if __name__=="__main__":

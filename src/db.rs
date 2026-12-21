@@ -100,9 +100,36 @@ pub struct Metric { pub site_id: String, pub total: i64, pub passed: i64, pub av
 #[derive(Serialize)]
 pub struct Report { pub since: i64, pub until: i64, pub bucket_seconds: i64, pub buckets: Vec<Bucket>, pub events: Vec<Event> }
 
+// Persisted rows are not reinterpreted or repaired by reading. A row
+// with a configuration the current binary cannot decode is isolated from
+// execution; valid neighbors retain their normal owner-scoped operation.
+#[derive(Serialize)]
+pub struct UnavailableSite { pub id:String, pub name:String, pub provider:Option<String>, pub reason:&'static str }
+pub struct OwnedSiteInventory { pub sites:Vec<Site>, pub unavailable:Vec<UnavailableSite> }
+fn decode_persisted(config:&str,runtime:&str)->std::result::Result<(Config,Runtime),&'static str>{
+    let config:Config=serde_json::from_str(config).map_err(|_|{
+        let raw=serde_json::from_str::<serde_json::Value>(config).ok();
+        if raw.as_ref().and_then(|v|v.get("provider")).and_then(|v|v.as_str())
+            .is_some_and(|p|serde_json::from_value::<Provider>(serde_json::Value::String(p.to_owned())).is_err()) {
+            "unknown_provider"
+        }else{"invalid_config"}
+    })?;
+    let runtime=serde_json::from_str(runtime).map_err(|_|"invalid_runtime")?;
+    Ok((config,runtime))
+}
+fn unavailable_site(id:String,config:&str,reason:&'static str)->UnavailableSite{
+    let raw=serde_json::from_str::<serde_json::Value>(config).ok();
+    let name=raw.as_ref().and_then(|v|v.get("name")).and_then(|v|v.as_str())
+        .map(|s|s.chars().filter(|c|!c.is_control()).take(100).collect::<String>())
+        .filter(|s|!s.trim().is_empty()).unwrap_or_else(||id.clone());
+    let provider=raw.as_ref().and_then(|v|v.get("provider")).and_then(|v|v.as_str())
+        .filter(|p|!p.is_empty()&&p.len()<=64&&p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'))
+        .map(str::to_owned);
+    UnavailableSite{id,name,provider,reason}
+}
 fn decode_site(row: &PgRow) -> Result<(Site, String)> {
-    let config: Config = serde_json::from_str(&row.try_get::<String, _>("config")?)?;
-    let runtime: Runtime = serde_json::from_str(&row.try_get::<String, _>("runtime")?)?;
+    let (config,runtime)=decode_persisted(row.try_get("config")?,row.try_get("runtime")?)
+        .map_err(|reason|anyhow!("站点已隔离，原配置保留: {reason}"))?;
     let secret: String = row.try_get("secret")?;
     Ok((Site { id: row.try_get("id")?, config, runtime, has_credentials: !secret.is_empty() }, secret))
 }
@@ -233,10 +260,10 @@ impl Db {
     }
     pub async fn reset_runtime(&self)->Result<()> {
         let mut tx=self.pool.begin().await?;
-        let rows=sqlx::query("SELECT id,runtime FROM op_sites").fetch_all(&mut *tx).await?;
+        let rows=sqlx::query("SELECT id,config,runtime FROM op_sites").fetch_all(&mut *tx).await?;
         for row in rows {
             let id:String=row.try_get("id")?;
-            let mut rt:Runtime=serde_json::from_str(&row.try_get::<String,_>("runtime")?)?;
+            let Ok((_,mut rt))=decode_persisted(row.try_get("config")?,row.try_get("runtime")?) else{continue};
             rt.reset_observations();
             sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(&rt)?).bind(id).execute(&mut *tx).await?;
         }
@@ -305,12 +332,8 @@ impl Db {
                 if let Some(s)=state.sites.as_ref(){return Ok(Some(s.values().cloned().collect()));}
                 state.epoch
             };
-            #[derive(serde::Deserialize)]
-            struct Timing { enabled:bool, interval:u64, mode:Mode, #[serde(default)] origin_mode:OriginMode }
-            #[derive(Default,serde::Deserialize)]
-            #[serde(default)]
-            struct Progress { last_cycle:i64,last_cloud_attempt:i64,pending:Option<serde::de::IgnoredAny> }
-
+            // Decode each cached configuration once at snapshot reload. A
+            // corrupt/unknown row is not a database-wide scheduler failure.
             // One PostgreSQL MVCC snapshot reads site configuration, runtime, owner and authorization.
             let result:Result<HashMap<String,Schedule>>=async{
             let rows=sqlx::query("SELECT s.id,s.updated_at,s.config,s.runtime,o.username,
@@ -320,8 +343,7 @@ impl Db {
             let mut sites=HashMap::with_capacity(rows.len());
             for r in rows {
                 let id:String=r.try_get("id")?;
-                let cfg:Timing=serde_json::from_str(r.try_get("config")?)?;
-                let rt:Progress=serde_json::from_str(r.try_get("runtime")?)?;
+                let Ok((cfg,rt))=decode_persisted(r.try_get("config")?,r.try_get("runtime")?) else{continue};
                 sites.insert(id.clone(),Schedule {
                     id,owner:r.try_get("username")?,owner_enabled:r.try_get("owner_enabled")?,
                     updated_at:r.try_get("updated_at")?,enabled:cfg.enabled,interval:cfg.interval,mode:cfg.mode,origin_mode:cfg.origin_mode,
@@ -351,10 +373,23 @@ impl Db {
     pub async fn get(&self, id: &str) -> Result<Option<(Site,String)>> {
         sqlx::query("SELECT id,config,secret,runtime FROM op_sites WHERE id=$1").bind(id).fetch_optional(&self.pool).await?.as_ref().map(decode_site).transpose()
     }
-    pub async fn list_owned(&self, username:&str) -> Result<Vec<Site>> {
-        let rows=sqlx::query("SELECT s.id,s.config,s.secret,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE o.username=$1 ORDER BY s.updated_at DESC,s.id").bind(username).fetch_all(&self.pool).await?;
-        rows.iter().map(|r|decode_site(r).map(|(s,_)|s)).collect()
+    pub async fn inventory_owned(&self, username:&str) -> Result<OwnedSiteInventory> {
+        // Only the owner's rows, and only the presence of credentials, not
+        // their sealed bytes, is needed to render the inventory.
+        let rows=sqlx::query("SELECT s.id,s.config,(s.secret<>'') AS has_credentials,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE o.username=$1 ORDER BY s.updated_at DESC,s.id").bind(username).fetch_all(&self.pool).await?;
+        let mut inventory=OwnedSiteInventory{sites:Vec::with_capacity(rows.len()),unavailable:Vec::new()};
+        for row in &rows {
+            let id:String=row.try_get("id")?;
+            let raw:&str=row.try_get("config")?;
+            match decode_persisted(raw,row.try_get("runtime")?) {
+                Ok((config,runtime))=>inventory.sites.push(Site{id,config,runtime,has_credentials:row.try_get("has_credentials")?}),
+                Err(reason)=>inventory.unavailable.push(unavailable_site(id,raw,reason)),
+            }
+        }
+        Ok(inventory)
     }
+    #[cfg(test)]
+    pub async fn list_owned(&self,username:&str)->Result<Vec<Site>>{Ok(self.inventory_owned(username).await?.sites)}
     pub async fn owner(&self,id:&str)->Result<Option<String>> {
         Ok(sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(id).fetch_optional(&self.pool).await?)
     }
@@ -370,8 +405,7 @@ impl Db {
         let rows=sqlx::query("SELECT s.id,s.config,s.runtime FROM op_sites s JOIN op_site_owners o ON o.site_id=s.id WHERE o.username=$1").bind(username).fetch_all(&mut *tx).await?;
         for row in rows{
             let id:String=row.try_get("id")?;
-            let cfg:Config=serde_json::from_str(&row.try_get::<String,_>("config")?)?;
-            let mut rt:Runtime=serde_json::from_str(&row.try_get::<String,_>("runtime")?)?;
+            let Ok((cfg,mut rt))=decode_persisted(row.try_get("config")?,row.try_get("runtime")?) else{continue};
             rt.reset_observations();
             if !cfg.enabled&&rt.pending.is_none(){rt.status="paused".into();}
             sqlx::query("UPDATE op_sites SET runtime=$1,updated_at=$2 WHERE id=$3").bind(serde_json::to_string(&rt)?).bind(now()).bind(id).execute(&mut *tx).await?;

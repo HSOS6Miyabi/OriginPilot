@@ -12,7 +12,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 def main():
     smtp_only=os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')=='1'
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
-    base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
+    base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];unavailable=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
     history_fixture=[];history_queries=[];report_requests=[]
@@ -53,7 +53,7 @@ def main():
             elif not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
         elif path=='/overview/updates':return route.fulfill(status=200, content_type='text/event-stream', body=': offline fixture\n\n')
-        elif path=='/overview':res={'sites':sites,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
+        elif path=='/overview':res={'sites':sites,'unavailable_sites':unavailable,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
         elif path=='/sites' and method=='POST':
             cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'] if cfg['origins'] else None;health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
             for i,o in enumerate(cfg['origins']):health[o['id']]={'status':'suppressed' if i==0 else 'healthy','successes':0 if i==0 else 3,'failures':0,'last':{'ok':i!=0,'eligible':False,'conditions':[True,False] if i==0 else [False],'latency':54,'detail':'HTTP 503；切换条件未全部满足' if i==0 else 'HTTP 200','ts':now}}
@@ -244,6 +244,22 @@ def main():
         expect(form.locator(':scope > .error')).to_have_text('站点配置无效')
         expect(form.locator('#discover-feedback')).to_have_text('')
         o=form.locator('[data-origin="0"]');o.locator('[data-condition="0"] [data-field=kind]').select_option('http_status_or_transport');o.get_by_role('button',name='＋ 添加 AND 条件').click();o.locator('[data-condition="1"] [data-field=kind]').select_option('header_not_equals_or_no_response');o.locator('[data-condition="1"] [data-field=name]').fill('X-Maintenance');o.locator('[data-condition="1"] [data-field=value]').fill('true');capture_modal(page,'editor-esa.png');form.get_by_role('button',name='保存配置').click();expect(page.get_by_role('heading',name='Production web',exact=True)).to_be_visible();assert len(saved[-1]['origins'])==3 and saved[-1]['provider']=='esa';assert saved[-1]['origins'][0]['failure_conditions'][1]['name']=='X-Maintenance';assert saved[-1]['origins'][0]['connect_mode']=='direct';assert saved[-1]['origins'][1]['connect_mode']=='independent' and saved[-1]['origins'][1]['connect_ip']=='';assert saved[-1]['origins'][2]['connect_ip']=='192.0.2.43'
+        unavailable.extend([{'id':'legacy-fixture-1','name':'旧站点一 / Legacy fixture','provider':'standalone','reason':'unknown_provider'},
+                            {'id':'legacy-fixture-2','name':'旧站点二','provider':'future-provider','reason':'unknown_provider'}])
+        page.get_by_role('button',name='刷新统计').click()
+        isolated=page.locator('.unavailable-sites')
+        expect(isolated.get_by_role('heading',name='需要人工确认的站点（2）')).to_be_visible()
+        expect(isolated).to_contain_text('原供应商：standalone')
+        expect(isolated).to_contain_text('旧站点一 / Legacy fixture')
+        assert isolated.locator('button,a,input,select').count()==0
+        expect(page.get_by_role('heading',name='Production web',exact=True)).to_be_visible()
+        page.evaluate("document.querySelector('#toast').classList.remove('visible')")
+        for width in [1440,390,320]:
+            page.set_viewport_size({'width':width,'height':1000})
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1')
+            if screenshot_dir:isolated.screenshot(path=str(pathlib.Path(screenshot_dir)/f'legacy-isolated-{width}.png'))
+        page.set_viewport_size({'width':1440,'height':1000})
+        unavailable.clear();page.get_by_role('button',name='刷新统计').click();expect(isolated).to_have_count(0)
         page.get_by_role('button',name='暂停',exact=True).click();expect(page.get_by_role('button',name='启用',exact=True)).to_be_visible();assert not sites[0]['config']['enabled']
         page.get_by_role('button',name='启用',exact=True).click();expect(page.get_by_role('button',name='暂停',exact=True)).to_be_visible();assert sites[0]['config']['enabled']
         page.get_by_role('button',name='监控报告').click();expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible();expect(page.get_by_role('heading',name='响应时间趋势 (ms)')).to_be_visible();expect(page.get_by_text('● 不可用，切换条件未满足',exact=True)).to_be_visible();assert page.locator('.cell').count()>0
