@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify SMTP aggregation and durable notification delivery using a local test relay."""
 import copy, email, email.policy, http.server, http.cookiejar, json, os, pathlib, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, uuid
+from html import unescape
 
 class Relay(socketserver.StreamRequestHandler):
     def handle(self):
@@ -68,7 +69,7 @@ def run(binary,kind,url=""):
                 test_msg=email.message_from_bytes(relay.messages[0],policy=email.policy.default)
                 assert test_msg.get_content_type()=="multipart/alternative"
                 assert "SMTP 服务已受理" in test_msg.get_body(preferencelist=("plain",)).get_content()
-                assert "SMTP 服务已受理" in test_msg.get_body(preferencelist=("html",)).get_content()
+                assert "SMTP 服务已受理" in unescape(test_msg.get_body(preferencelist=("html",)).get_content())
                 site_ids=[]
                 for index in range(2):
                     domain=f"notify-{index}.example.com"
@@ -89,7 +90,7 @@ def run(binary,kind,url=""):
                 assert str(msg["Subject"])=="notify-0.example.com、notify-1.example.com 源站故障"
                 assert msg.get_content_type()=="multipart/alternative"
                 assert msg["From"].addresses[0].display_name=="OriginPilot"
-                html=msg.get_body(preferencelist=("html",)).get_content()
+                html=unescape(msg.get_body(preferencelist=("html",)).get_content())
                 assert "2 个实例 · 2 条事件" in html
                 assert "异常 2 · 恢复 0 · 切换与更新 0 · 其他 0" in body
                 assert body.count(" UTC [")==2
