@@ -78,6 +78,11 @@ def main():
             report_requests.append(path)
             now=int(time.time());hours=int(path.split('hours=')[-1]);interval=hours*30;start=(now-hours*3600)//interval*interval;buckets=[]
             site=next(s for s in sites if s['id']==path.split('/')[2]);
+            if site['id'] in ('paused-ui-old','paused-ui-empty'):
+                origin=site['config']['origins'][0]['id'];ts=(now-600)//interval*interval
+                data=[] if site['id']=='paused-ui-empty' or ts<start else [{'origin_id':origin,'ts':ts,'total':2,'passed':1,'eligible':1,'avg_ms':30,'min_ms':10,'max_ms':50}]
+                failures=[] if not data else [{'origin_id':origin,'ts':ts,'latency':50,'status_code':503,'detail':'HTTP 503'}]
+                return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':now-hours*3600,'until':now,'bucket_seconds':interval,'buckets':data,'events':[],'failures':failures}))
             for j,o in enumerate([{'id':'@public'},*site['config']['origins']]):
                 for k in range(120):
                     ts=start+k*interval;n=30;bad=0;supp=0
@@ -632,6 +637,71 @@ def main():
         expect(page.locator('#modal')).not_to_be_visible()
         expect(page.locator('.site').filter(has_text='Home IPv6')).not_to_contain_text('功能已禁用')
 
+        # Historical samples and configured enabled sites must not imply active
+        # monitoring when the relevant global modes are shut off. The fixture
+        # changes only its own mock snapshot; no real feature settings are written.
+        original_sites=sites[:];original_events=events[:];original_config=configured.copy()
+        sites.clear();events.clear()
+        for name,provider,mode in [('old','standalone','monitor'),('empty','edgeone','automatic')]:
+            cfg=page.evaluate('newConfig()')
+            cfg.update(name='Paused '+name,domain=f'paused-{name}.example.com',website='Paused fixture',provider=provider,mode=mode,enabled=True,public_url=f'https://paused-{name}.example.com/')
+            if provider=='standalone':
+                cfg['origins']=cfg['origins'][:1]
+                cfg['origins'][0].update(target=cfg['domain'],health_url=cfg['public_url'])
+            else:
+                for i,o in enumerate(cfg['origins']):o.update(target=f'192.0.2.{i+1}',health_url=cfg['public_url'])
+            sample={'ts':int(time.time())-600,'ok':False,'eligible':True,'latency':50,'status_code':503,'detail':'HTTP 503','conditions':[True]} if name=='old' else None
+            rt={'status':'waiting','last_cycle':0,'active':None,'health':{},'public':sample,'last_public_failure':sample}
+            sites.append({'id':'paused-ui-'+name,'config':cfg,'runtime':rt,'has_credentials':False})
+        for feature in ('monitor','simulation','automatic','public_monitor'):
+            configured[feature]=False
+        page.evaluate("refresh()")
+        for width,height in [(320,720),(390,844),(1440,1000)]:
+            page.set_viewport_size({'width':width,'height':height})
+            expect(page.locator('.monitoring-notice').get_by_text('全局监测已停用',exact=True)).to_be_visible()
+            expect(page.locator('.site').filter(has_text='Paused old')).to_contain_text('源站监视已关闭')
+            capture_page(page,f'global-monitor-paused-overview-{width}.png')
+            page.locator('a[href="#wall"]').click()
+            expect(page.locator('.monitoring-notice').get_by_text('全局监测已停用',exact=True)).to_be_visible()
+            expect(page.get_by_text('监测未运行，无法判断当前异常。',exact=True)).to_be_visible()
+            expect(page.get_by_text('暂无异常',exact=True)).to_have_count(0)
+            capture_page(page,f'global-monitor-paused-wall-{width}.png')
+            page.locator('a[href="#overview"]').click()
+            page.locator('.site').filter(has_text='Paused old').get_by_role('button',name='监控报告',exact=True).click()
+            expect(page.locator('.monitoring-notice').get_by_text('全局监测已停用',exact=True)).to_be_visible()
+            expect(page.get_by_text('上次公网结果',exact=True)).to_be_visible()
+            expect(page.get_by_text('网站上次监测记录',exact=True)).to_be_visible()
+            if width<700:assert '上次切换条件' in page.locator('.detail-table td:nth-child(5)').first.evaluate("el=>getComputedStyle(el,'::before').content")
+            expect(page.get_by_text('历史监控报告 · 停用期间无新检查',exact=True)).to_be_visible()
+            expect(page.get_by_role('heading',name='最近失败的检查 · 最多 30 条')).to_be_visible()
+            capture_page(page,f'global-monitor-paused-old-report-{width}.png')
+            page.locator('button[data-action="back"]').click()
+            page.locator('.site').filter(has_text='Paused empty').get_by_role('button',name='监控报告',exact=True).click()
+            expect(page.locator('.monitoring-notice').get_by_text('全局监测已停用',exact=True)).to_be_visible()
+            expect(page.get_by_text('公网监测已禁用 · 无历史样本',exact=True)).to_be_visible()
+            expect(page.get_by_role('heading',name='可用性时间轴')).to_be_visible()
+            capture_page(page,f'global-monitor-paused-empty-report-{width}.png')
+            page.locator('button[data-action="back"]').click()
+        configured['automatic']=True
+        page.evaluate("refresh()")
+        expect(page.get_by_text('1 个实例已启用',exact=False)).to_be_visible()
+        expect(page.locator('.monitoring-notice')).to_have_count(0)
+        expect(page.locator('.site').filter(has_text='Paused old')).to_contain_text('功能已禁用')
+        expect(page.locator('.site').filter(has_text='Paused empty')).not_to_contain_text('功能已禁用')
+        configured['monitor']=True;configured['simulation']=True;configured['public_monitor']=True
+        page.evaluate("refresh()")
+        expect(page.get_by_text('2 个实例已启用',exact=False)).to_be_visible()
+        expect(page.locator('.monitoring-notice')).to_have_count(0)
+        page.locator('.site').filter(has_text='Paused old').get_by_role('button',name='监控报告',exact=True).click()
+        expect(page.get_by_text('公网最新状态',exact=True)).to_be_visible()
+        expect(page.get_by_text('网站实时监测',exact=True)).to_be_visible()
+        page.set_viewport_size({'width':390,'height':844})
+        assert '本次切换条件' in page.locator('.detail-table td:nth-child(5)').first.evaluate("el=>getComputedStyle(el,'::before').content")
+        page.locator('button[data-action="back"]').click()
+        page.set_viewport_size({'width':1440,'height':1000})
+        sites[:]=original_sites;events[:]=original_events;configured.clear();configured.update(original_config)
+        page.evaluate("refresh()")
+        print('Monitoring disabled display: full/partial/all enabled, old and empty history, three viewport widths passed',flush=True)
         page.get_by_role('button',name='退出',exact=True).click();expect(page.get_by_role('heading',name='用户登录')).to_be_visible();assert not page.locator('#toast').evaluate("el=>el.classList.contains('visible')");assert page.evaluate("document.body.getBoundingClientRect().height>=innerHeight");capture_page(page,'login-desktop.png');page.set_viewport_size({'width':390,'height':844});capture_page(page,'login-mobile.png');assert not errors,errors;browser.close()
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':
