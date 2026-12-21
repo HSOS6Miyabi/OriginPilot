@@ -631,8 +631,10 @@ function renderWall(){
  const counts=wallLabels.map((_,i)=>rows.filter(e=>e.state===i).length);
  const unique=rs=>[...new Set(rs.map(e=>e.s))];
  const primary=rows.filter(e=>e.rank===Math.min(...e.s.config.origins.map(priorityOf))),backup=rows.filter(e=>!primary.includes(e));
- const ratio=r=>r.filter(e=>e.state===2).length+' / '+r.length;
- const stats=[['监控实例',unique(rows).length,'共 '+rows.length+' 个源站配置'],['首选正常',ratio(primary),'首选源站'],['备用正常',ratio(backup),'备用源站'],['检查通过率',pct(sum('ok'),sum('n')),sum('n').toLocaleString()+' 次检查'],['检查失败',sum('n')?sum('n')-sum('ok'):'—','最近 '+wallHours+' 小时'],['平均响应时间',sum('count')?Math.round(sum('ms')/sum('count'))+' ms':'—','按成员检查次数加权']];
+ const pausedCount=r=>r.filter(e=>e.state===3).length;
+ const ratio=r=>r.length&&pausedCount(r)===r.length?'— / '+r.length:r.filter(e=>e.state===2).length+' / '+r.length;
+ const ratioDetail=(name,r)=>name+(pausedCount(r)?' · '+pausedCount(r)+' 停用':'');
+ const stats=[['监控实例',unique(rows).length,'共 '+rows.length+' 个源站配置'],['首选正常',ratio(primary),ratioDetail('首选源站',primary)],['备用正常',ratio(backup),ratioDetail('备用源站',backup)],['检查通过率',pct(sum('ok'),sum('n')),sum('n').toLocaleString()+' 次检查'],['检查失败',sum('n')?sum('n')-sum('ok'):'—','最近 '+wallHours+' 小时'],['平均响应时间',sum('count')?Math.round(sum('ms')/sum('count'))+' ms':'—','按成员检查次数加权']];
  const picker=(id,label,items,val)=>'<select id="wall-'+id+'" aria-label="'+label+'">'+items.map(([k,v])=>'<option value="'+esc(k)+'" '+(k===val?'selected':'')+'>'+esc(v)+'</option>').join('')+'</select>';
  let a=0;
  const ring=counts.map((n,i)=>{const start=a;a+=n*360/(rows.length||1);return wallColors[i]+' '+start+'deg '+a+'deg'}).join(',');
@@ -664,8 +666,8 @@ function renderWall(){
  ${chart('源站检查通过率',false)}${chart('成员平均响应时间 · ms',true)}</div>
  <div class="wall-middle"><article><h2>源站组对比</h2>
  ${[...groups].map(([k,name])=>{const group=all.filter(e=>e.group===k&&(!wallSite||e.s.id===wallSite));if(!group.length)return '';
- const ok=group.filter(e=>e.state===2).length;
- return wallButton('group',k,'<span>'+esc(name)+'</span><b>'+ok+' / '+group.length+' 正常</b><div>'+group.map(e=>'<i style="background:'+wallColors[e.state]+'"></i>').join('')+'</div>','wall-group','aria-pressed="'+(k===wallGroup)+'"')}).join('')}
+ const paused=pausedCount(group);
+ return wallButton('group',k,'<span>'+esc(name)+'</span><b>'+ratio(group)+(paused===group.length?' · 停用':' 正常'+(paused?' · '+paused+' 停用':''))+'</b><div>'+group.map(e=>'<i style="background:'+wallColors[e.state]+'"></i>').join('')+'</div>','wall-group','aria-pressed="'+(k===wallGroup)+'"')}).join('')}
  <div class="wall-codes">${[...codes].map(([k,n])=>'<span>'+k+' <b>'+n+'</b></span>').join('')}</div></article>
  <article><h2>响应时间排行 <small>最新一次 · ms</small></h2>
  ${bars.map(e=>siteButton(e,'<span>'+esc(e.s.config.domain)+' · P'+e.rank+'</span><i style="width:'+Math.max(2,e.ms/Math.max(1,bars[0].ms)*100)+'%"></i><b>'+e.ms+'</b>','wall-bar')).join('')||'暂无数据'}</article>
