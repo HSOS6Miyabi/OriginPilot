@@ -751,3 +751,5 @@ if __name__=='__main__':
     if os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')!='1':
         from ddns_frontend import main as test_ddns_frontend
         test_ddns_frontend()
+        from history_window_frontend import main as test_history_windows
+        test_history_windows()

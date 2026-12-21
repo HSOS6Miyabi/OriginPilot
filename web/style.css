@@ -272,3 +272,7 @@ dialog.standalone-dialog{max-width:min(620px,calc(100vw - 16px));overflow-x:hidd
 @media(max-width:420px){dialog.standalone-dialog{box-sizing:border-box;width:calc(100vw - 16px)}.standalone-dialog .fields{grid-template-columns:minmax(0,1fr)}}
 
 .monitoring-notice{display:grid;gap:4px;margin:0 0 16px;padding:12px 14px;border:1px solid var(--border);border-left:4px solid var(--amber);border-radius:10px;background:var(--surface);color:var(--text);overflow-wrap:anywhere}.monitoring-notice span{color:var(--muted)}
+
+/* Keep the empty error slot from adding a large gap in history filters. */
+.history-query .filterbar{margin:0}
+.history-query .error:empty{display:none}

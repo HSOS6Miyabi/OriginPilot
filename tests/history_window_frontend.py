@@ -1,0 +1,49 @@
+"""Focused Chromium acceptance: report windows, exact historical drill-down and DDNS UI."""
+import os
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+HTML = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div><dialog id="modal"></dialog><div id="toast"></div></body></html>'
+
+
+def main():
+    screenshots = os.getenv('SCREENSHOT_DIR')
+    if screenshots:
+        Path(screenshots).mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        exe = os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if Path('/usr/bin/chromium').exists() else None)
+        browser = p.chromium.launch(executable_path=exe, headless=True, args=['--no-sandbox'])
+        try:
+            for width in (320, 390, 1440):
+                for theme in ('light', 'dark'):
+                    context = browser.new_context(viewport={'width': width, 'height': 1000 if width > 700 else 844},
+                                                  color_scheme=theme, timezone_id='America/New_York', locale='zh-CN')
+                    external, errors = [], []
+                    def block(route):
+                        external.append(route.request.resource_type)
+                        route.abort()
+                    context.route('**/*', block)
+                    page = context.new_page()
+                    page.on('pageerror', lambda error: errors.append(str(error)))
+                    try:
+                        page.set_content(HTML)
+                        page.add_script_tag(content=(ROOT/'web/theme.js').read_text(encoding='utf-8'))
+                        page.add_style_tag(content=(ROOT/'web/style.css').read_text(encoding='utf-8'))
+                        page.add_script_tag(content=(ROOT/'tests/history_window_fixture.js').read_text(encoding='utf-8'))
+                        page.add_script_tag(content=(ROOT/'web/app.js').read_text(encoding='utf-8'))
+                        result = page.evaluate('()=>window.runHistoryWindowAcceptance()')
+                        assert result == {'checks': 7, 'reports': 6, 'historyQueries': 6, 'unexpected': 0}, result
+                        assert not external and not errors, (external, errors)
+                        assert page.locator('html').get_attribute('data-theme') == theme
+                        if screenshots:
+                            page.locator('#modal').screenshot(path=str(Path(screenshots)/f'history-window-{width}-{theme}.png'))
+                    finally:
+                        context.close()
+        finally:
+            browser.close()
+    print('History windows: exact preset/custom/DST seconds, compound filters, global independence, DDNS accessible range, six Chromium layouts passed', flush=True)
+
+
+if __name__ == '__main__':
+    main()

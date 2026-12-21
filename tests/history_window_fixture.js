@@ -1,0 +1,72 @@
+/* Read-only synthetic API and real browser DOM acceptance. No network fallback. */
+(() => {
+  const clock=Date.UTC(2025,10,2,6,45)/1000; // the second 01:45 in America/New_York
+  const origin={id:'origin-fixture',name:'合成源站',target:'source.fixture.invalid',members:[],upstream_ports:{},failure_conditions:[{kind:'unavailable'}]};
+  const base={domain:'ordinary.fixture.invalid',name:'合成普通监视',website:'合成网站',provider:'edgeone',mode:'monitor',enabled:true,origin_mode:'direct',public_url:'https://ordinary.fixture.invalid/',origins:[origin],failure_count:3,recovery_count:3};
+  const ordinary={id:'ordinary',config:base,has_credentials:false,runtime:{status:'monitoring',active:origin.id,health:{},last_cycle:clock,last_switch:0,public:null}};
+  const ddns={id:'ddns',config:{...base,domain:'ddns.fixture.invalid',name:'合成动态DNS',provider:'cloudflare_dns',mode:'ddns',origins:[],public_url:'',dns_record_type:'A',ddns:{family:'ipv4',source:'interface',interface:'fixture'}},runtime:{status:'ddns_synced',health:{},last_cycle:clock,last_switch:clock,observed_target:'192.0.2.10'}};
+  const features=Object.fromEntries('monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split(' ').map(k=>[k,true]));
+  const state={reports:[],histories:[],unexpected:[]};
+  const event=(site,ts,id,message)=>({id,site_id:site,ts,kind:'origin_down',message,from_origin:'',to_origin:'',request_id:''});
+  const response=obj=>new Response(JSON.stringify(obj),{headers:{'content-type':'application/json'}});
+  window.fetch=async(input,options={})=>{
+    const u=new URL(typeof input==='string'?input:input.url,'https://fixture.invalid');
+    const path=u.pathname,q=Object.fromEntries(u.searchParams),method=options.method||'GET';
+    if(method!=='GET'){state.unexpected.push({path,method});throw Error('unexpected synthetic write')}
+    if(path==='/api/status')return response({initialized:true,authenticated:true,version:'fixture'});
+    if(path==='/api/overview')return response({sites:[ordinary,ddns],metrics:[],events:[],features,database:'postgresql',username:'fixture',is_admin:false});
+    if(path==='/api/overview/updates')return new Response(new ReadableStream({start(c){options.signal?.addEventListener('abort',()=>{try{c.close()}catch{}},{once:true})}}),{headers:{'content-type':'text/event-stream'}});
+    if(/^\/api\/sites\/(ordinary|ddns)\/report$/.test(path)){
+      const site=path.split('/')[3],from=q.from?+q.from:clock-(+q.hours)*3600,until=q.until?+q.until:clock+1;
+      const tag='fixture-report-'+site+'-'+(q.hours||'custom');state.reports.push({site,from,until,q,tag});
+      return response({since:from,until:until-1,bucket_seconds:Math.max(1,Math.ceil((until-from)/120)),buckets:[],failures:[],events:[event(site,from,'report',tag)]});
+    }
+    if(path==='/api/history/events'||path==='/api/sites/ordinary/history/checks'){
+      const from=+q.from,until=+q.until;state.histories.push({path,q});
+      const site=q.site||'ordinary',rows=path.endsWith('/checks')?[{origin_id:origin.id,ts:from,ok:false,eligible:true,status_code:503,latency:50,detail:'合成检查'}]:[event(site,from,'left','合成范围起点'),event(site,until-1,'right','合成范围末秒')];
+      return response({window:{from,until},rows,total:rows.length,next:null});
+    }
+    state.unexpected.push({path,method});throw Error('unexpected synthetic route');
+  };
+  const assert=(x,msg)=>{if(!x)throw Error(msg)};
+  const wait=async(f,msg)=>{for(let i=0;i<150;i++){if(f())return;await new Promise(r=>setTimeout(r,20))}throw Error(msg)};
+  const waitReport=async(site,range)=>{const tag='fixture-report-'+site+'-'+range;await wait(()=>document.querySelector('#history')?.textContent.includes(tag),'report not rendered: '+tag);const r=state.reports.at(-1);assert(r.site===site&&r.tag===tag,'wrong report fixture');return r};
+  const click=selector=>{const el=document.querySelector(selector);assert(el,'missing '+selector);el.click()};
+  const select=(selector,value)=>{const el=document.querySelector(selector);assert(el&&Array.from(el.options).some(o=>o.value===value),'option missing '+selector+' '+value);el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}))};
+  const openHistory=action=>click('[data-action='+action+']');
+  const query=async(expected,path,filters={})=>{
+    const before=state.histories.length;click('#modal button[type=submit],#modal form button.primary');
+    await wait(()=>state.histories.length===before+1&&document.querySelector('#modal .history-summary')?.textContent.includes('本页'),'history did not render');
+    const h=state.histories.at(-1);assert(h.path===path,'wrong history path');assert(+h.q.from===expected.from&&+h.q.until===expected.until,'lost exact selected window '+JSON.stringify(h.q));
+    assert(!('hours' in h.q)&&h.q.count==='true','history must use fixed range and count');for(const [k,v] of Object.entries(filters))assert(h.q[k]===v,'missing filter '+k);
+    return h.q;
+  };
+  const close=()=>click('#modal [data-action=close]');
+  window.runHistoryWindowAcceptance=async()=>{
+    await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');
+    click('[data-action=view][data-id=ordinary]');await waitReport('ordinary','24');
+    select('#range','2160');let r=await waitReport('ordinary','2160');openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary',order:'newest'});close();
+    assert(r.until-r.from===90*86400+1,'90 day inclusive final second');
+    // The second local 01:45 must not round-trip to the first occurrence.
+    select('#range','1');r=await waitReport('ordinary','1');openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary'});close();
+    select('#range','6');r=await waitReport('ordinary','6');openHistory('history-probes');
+    select('#modal [name=origin]','origin-fixture');select('#modal [name=result]','eligible_failure');select('#modal [name=order]','oldest');
+    await query(r,'/api/sites/ordinary/history/checks',{origin:'origin-fixture',result:'eligible_failure',order:'oldest'});close();
+    click('[data-action=report-dates]');const f=document.querySelector('#modal form');assert(+f.elements.from.dataset.epoch===r.from&&+f.elements.until.dataset.epoch===r.until,'custom picker did not inherit selected report');
+    f.elements.from.value='2025-10-31T02:00:00';f.elements.until.value='2025-10-31T05:00:00';
+    const custom={from:Math.floor(Date.parse(f.elements.from.value)/1000),until:Math.floor(Date.parse(f.elements.until.value)/1000)};
+    click('#modal form button.primary');r=await waitReport('ordinary','custom');assert(r.from===custom.from&&r.until===custom.until,'custom edits ignored');
+    openHistory('history-site-events');select('#modal [name=kind]','origin_down');await query(r,'/api/history/events',{site:'ordinary',kind:'origin_down'});close();
+    click('[data-action=back]');await wait(()=>document.querySelector('[data-action=history-events]'),'overview return missing');openHistory('history-events');
+    const globalFrom=Math.floor(Date.now()/1000)-86400;select('#modal [name=site]','ordinary');select('#modal [name=provider]','edgeone');select('#modal [name=kind]','origin_down');
+    const before=state.histories.length;click('#modal form button.primary');await wait(()=>state.histories.length===before+1,'global history missing');const g=state.histories.at(-1).q;
+    assert(+g.until-+g.from===86400&&Math.abs(+g.from-globalFrom)<=2&&+g.from!==custom.from&&g.site==='ordinary'&&g.provider==='edgeone'&&g.kind==='origin_down','global range or filters leaked');close();
+    click('[data-action=view][data-id=ddns]');r=await waitReport('ddns','6');const combo=document.querySelector('#range');assert(combo.value==='6'&&combo.getAttribute('aria-label')==='历史时间范围'&&Array.from(combo.options).some(o=>o.value==='2160'),'DDNS preset/name mismatch');
+    openHistory('history-site-events');await query(r,'/api/history/events',{site:'ddns'});
+    assert(document.documentElement.scrollWidth<=innerWidth+1,'document overflow');
+    const bar=document.querySelector('#modal .filterbar').getBoundingClientRect(),button=document.querySelector('#modal form button.primary').getBoundingClientRect();assert(button.top-bar.bottom<=26,'unnecessary empty history filter gap');
+    for(const el of document.querySelectorAll('#modal input,#modal select,#modal button')){const b=el.getBoundingClientRect();if(b.width)assert(b.left>=-1&&b.right<=innerWidth+1,'history control overflow')}
+    assert(state.unexpected.length===0,'unexpected network/write');
+    return {checks:7,reports:state.reports.length,historyQueries:state.histories.length,unexpected:state.unexpected.length};
+  };
+})();
