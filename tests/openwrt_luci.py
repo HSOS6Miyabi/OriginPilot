@@ -32,7 +32,17 @@ class LuCIContract(unittest.TestCase):
             for name in files:
                 self.assertEqual((dst / name).read_bytes(), (PACKAGE / "files" / name).read_bytes())
                 self.assertEqual((dst / name).stat().st_mode & 0o777, 0o644)
+            preserved = {
+                "etc/config/originpilot": "option enabled '0'\n",
+                "etc/originpilot/sentinel": "synthetic application data",
+            }
+            for name, value in preserved.items():
+                p = dst / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(value)
             subprocess.run(scripts + [tmp], check=True)
+            for name, value in preserved.items():
+                self.assertEqual((dst / name).read_text(), value)
 
     def test_rpc_and_luci_use_only_scoped_static_methods(self):
         acl_name = next(name for name in MANIFEST if "acl.d" in name)
@@ -105,6 +115,12 @@ for (let method in obj) assert(length(obj[method].args) === 0);
 state('stopped');
 bus_result = { originpilot: { instances: { a: { running: false } } } };
 state('waiting');
+bus_result.originpilot.instances.a.exit_code = '1';
+state('waiting');
+bus_result.originpilot.instances.a.exit_code = 0;
+state('waiting');
+bus_result.originpilot.instances.a.exit_code = 1;
+state('failed');
 bus_result.originpilot.instances.b = { running: true, command: [ 'do not expose' ] };
 state('running');
 bus_up = false;

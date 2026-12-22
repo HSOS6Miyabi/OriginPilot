@@ -2,13 +2,18 @@
 
 发行包包含静态链接的 Linux musl 程序，适用于 x86-64、AArch64 和 ARMv7 hard-float（需要相应 CPU 与内核支持）。MIPS 暂不提供发行包。请选择与设备实际架构相符的压缩包，确认设备有足够的持久存储与内存。
 
-在解压后的目录中，以管理员身份执行：
+首次安装时，在解压目录中以管理员身份复制文件；不要用本节覆盖正在使用的二进制或 init 脚本，已有安装按下面的升级流程操作：
 
 ```sh
 cp originpilot /usr/sbin/originpilot
 cp openwrt/originpilot.init /etc/init.d/originpilot
 chmod 0755 /usr/sbin/originpilot /etc/init.d/originpilot
 [ -e /etc/config/originpilot ] || cp openwrt/originpilot.config /etc/config/originpilot
+```
+
+确认 TimescaleDB 连接配置就绪后，仅在你要启用服务并设置开机启动时执行以下命令。已有配置原先停用时，不要为升级执行这些命令。
+
+```sh
 uci set originpilot.main.enabled=1
 uci commit originpilot
 /etc/init.d/originpilot enable
@@ -19,7 +24,7 @@ uci commit originpilot
 
 默认启用 DDNS、手动地址获取、云端查询、资源发现和历史报告，关闭其他运行模式、多用户和邮件通知。可编辑 disable_features，以英文逗号分隔需禁用的功能。网卡模式使用运行程序所在网络命名空间的网卡名称（如 pppoe-wan），不使用 UCI 逻辑接口名称。IPv4、IPv6 分别配置 A、AAAA 记录。
 
-升级时先停止服务、备份数据目录、替换二进制文件，再启动服务；保留已有 UCI 配置。低存储设备可将数据目录配置到持久挂载的外部存储。
+升级时先停止服务、备份数据目录、替换二进制文件，仅在升级前服务确实运行时再启动；保留原有 UCI 启用值和开机启动设置。不重跑首次启用命令，也不因安装、升级或卸载 LuCI 扩展而改变服务状态。低存储设备可将数据目录配置到持久挂载的外部存储。
 
 
 ## 可选：LuCI 服务页

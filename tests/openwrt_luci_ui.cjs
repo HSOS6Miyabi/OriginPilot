@@ -91,3 +91,23 @@ test('transport error, failed action, and disabled config are distinguishable', 
     assert.equal(s.button('Stop').disabled,false);
     assert.equal(s.button('Restart').disabled,true);
 });
+
+test('abnormal prior exit is a separate status and preserves ordinary recovery actions', async () => {
+    let state = 'failed', configured = true;
+    const s = await render({
+        write:true,
+        current:async()=>({state,configured}),
+        action:async name=>{assert.equal(name,'restart'); state='running'; return {ok:true};}
+    });
+    assert.equal(s.state(),'failed');
+    assert.equal(s.button('Start').disabled,true);
+    assert.equal(s.button('Stop').disabled,false);
+    assert.equal(s.button('Restart').disabled,false);
+    await s.button('Restart').attrs.click();
+    assert.equal(s.state(),'running');
+    configured = false;
+    state = 'failed';
+    await s.button('Refresh status').attrs.click();
+    assert.equal(s.button('Restart').disabled,true);
+    assert.equal(s.button('Stop').disabled,false);
+});
