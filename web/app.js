@@ -496,7 +496,19 @@ function applyReportDates(s){
     modal.innerHTML='<div class="dialog-head"><h2 id="modal-title">报告时间范围</h2><button type="button" data-action="close">关闭</button></div><form class="origin-editor"><div class="filterbar">'+dateFields(selectedReportWindow(s))+'</div><p class="muted">时间按浏览器时区显示；统计与 CSV 使用相同范围。</p><p class="error" role="alert"></p><button class="primary">应用时间范围</button></form>';
     const form=modal.querySelector('form');
     rememberDateFields(form);
-    form.onsubmit=e=>{e.preventDefault();try{reportDates={site:s.id,window:readHistoryWindow(form)};modal.close();renderReportShell(s);loadReport(s)}catch(error){setError(form,error)}};
+    form.onsubmit=e=>{
+        e.preventDefault();
+        try {
+            reportDates={site:s.id,window:readHistoryWindow(form)};
+            const restoreFocus=modal.contains(document.activeElement);
+            modal.close();renderReportShell(s);
+            // The native dialog restores the old opener, which this render replaces.
+            const opener=$('[data-action="report-dates"]');
+            if(restoreFocus&&document.activeElement===document.body&&current===s.id&&opener?.dataset.id===s.id)
+                opener.focus({preventScroll:true});
+            loadReport(s);
+        }catch(error){setError(form,error)}
+    };
     modal.showModal();
 }
 function historyCsv(name,rows){
@@ -598,7 +610,20 @@ function updateFeed(){
  const box=document.getElementById('event-feed');
  if(box)box.innerHTML=eventDigest(data.events);
 }
-function eventTable(events,all=false){return events.length?`<div class="table events-table"><table><thead><tr><th>时间</th>${all?'<th>站点</th>':''}<th>事件</th><th>说明</th><th>源站变更</th></tr></thead><tbody>${events.map(e=>{const s=data.sites.find(s=>s.id===e.site_id);return `<tr><td>${date(e.ts)}</td>${all?`<td>${esc(s?.config.name||e.site_id)}</td>`:''}<td>${esc(eventName(e.kind))}</td><td class="wrap">${esc(e.message)}${e.request_id?`<br><small>RequestId: ${esc(e.request_id)}</small>`:''}</td><td>${e.to_origin?`${esc(originName(s,e.from_origin))} → ${esc(originName(s,e.to_origin))}`:'—'}</td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">暂无事件</div>'}
+function eventTable(events,all=false){
+ if(!events.length)return '<div class="empty">暂无事件</div>';
+ const labels=['时间',...(all?['站点']:[]),'事件','说明','源站变更'];
+ const cell=(label,content,wrap=false)=>`<td${wrap?' class="wrap"':''}><span class="event-cell-label" aria-hidden="true">${label}</span>${content}</td>`;
+ const rows=events.map(e=>{
+    const s=data.sites.find(s=>s.id===e.site_id);
+    return '<tr>'+cell('时间',date(e.ts))+(all?cell('站点',esc(s?.config.name||e.site_id)):'')+
+      cell('事件','<span>'+esc(eventName(e.kind))+'</span>')+
+      cell('说明',esc(e.message)+(e.request_id?'<br><small>RequestId: '+esc(e.request_id)+'</small>':''),true)+
+      cell('源站变更',e.to_origin?esc(originName(s,e.from_origin))+' → '+esc(originName(s,e.to_origin)):'—')+'</tr>';
+ }).join('');
+ return '<div class="table events-table"><table><thead><tr>'+
+    labels.map(label=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
 function stat(label,val,detail,cls=''){return `<div class="stat"><small>${esc(label)}</small><div class="number ${cls}">${esc(val)}</div><small>${esc(detail)}</small></div>`}
 function unavailableSitesHtml(){const rows=Array.isArray(data.unavailable_sites)?data.unavailable_sites:[];if(!rows.length)return '';return `<section class="panel section unavailable-sites" role="status" aria-label="需要人工确认的站点"><h2>需要人工确认的站点（${rows.length}）</h2><p class="hint">以下站点的旧配置无法识别，已隔离检查与云端操作，原配置、归属及历史记录保留。其他站点仍正常运行；请联系管理员确认原供应商或配置。</p><div class="origins">${rows.map(s=>`<div class="origin" style="display:block"><strong>${esc(s.name||s.id)}</strong> <span class="tag neutral">已隔离</span><div class="target">${esc(s.provider?'原供应商：'+s.provider:'供应商未识别')} · ${esc(s.reason==='unknown_provider'?'当前版本不支持该供应商':s.reason==='invalid_runtime'?'历史运行状态格式无法解析':'站点配置格式无法解析')}</div><div class="target">站点 ID：${esc(s.id)}</div></div>`).join('')}</div></section>`}
 let wallAbort=null,wallDirty=true,wallWake=null;
@@ -733,7 +758,10 @@ function renderWall(){
  let a=0;
  const ring=counts.map((n,i)=>{const start=a;a+=n*360/(rows.length||1);return wallColors[i]+' '+start+'deg '+a+'deg'}).join(',');
  const bars=subset.filter(e=>e.ms!==null).sort((a,b)=>b.ms-a.ms).slice(0,7);
- const failures=rows.filter(e=>e.state===0),pausedScope=rows.length>0&&rows.every(e=>e.state===3);
+ const failures=rows.filter(e=>e.state===0),waiting=counts[1],paused=counts[3],assessed=failures.length+counts[2];
+ const notRunning=globalMonitoringPaused()||(rows.length>0&&paused===rows.length);
+ const alertSummary=notRunning?'监测未运行，无法判断当前异常。':!rows.length?'没有符合条件的监测源站。':!assessed?'暂无有效检查结果，无法判断当前异常。':waiting||paused?'已检查的源站暂无异常。':'暂无异常';
+ const unassessed=notRunning?[]:[waiting?waiting+' 个源站待检查或样本已过期':'',paused?paused+' 个源站已停用':''].filter(Boolean);
  const events=data.events.filter(e=>rows.some(r=>r.s.id===e.site_id)&&e.ts>=Date.now()/1000-wallHours*3600).slice(0,6);
  const pending=hasFeature('reports')?'正在读取历史记录…':'历史报告未启用';
  const heat=s=>{
@@ -765,8 +793,9 @@ function renderWall(){
  <div class="wall-codes">${[...codes].map(([k,n])=>'<span>'+k+' <b>'+n+'</b></span>').join('')}</div></article>
  <article><h2>响应时间排行 <small>最新一次 · ms</small></h2>
  ${bars.map(e=>siteButton(e,'<span>'+esc(e.s.config.domain)+' · P'+e.rank+'</span><i style="width:'+Math.max(2,e.ms/Math.max(1,bars[0].ms)*100)+'%"></i><b>'+e.ms+'</b>','wall-bar')).join('')||'暂无数据'}</article>
- <article><h2>当前异常 · ${pausedScope||globalMonitoringPaused()?'—':failures.length}</h2>
- ${failures.map(e=>siteButton(e,'<b>'+esc(e.s.config.domain)+'</b><span>'+esc(e.label)+' · '+(e.code?'HTTP '+e.code:'连接失败')+'</span>','wall-alert')).join('')||(pausedScope||globalMonitoringPaused()?'<p class="muted">监测未运行，无法判断当前异常。</p>':'<p class="muted">暂无异常</p>')}
+ <article><h2>当前异常 · ${notRunning||!assessed?'—':failures.length}</h2>
+ ${failures.map(e=>siteButton(e,'<b>'+esc(e.s.config.domain)+'</b><span>'+esc(e.label)+' · '+(e.code?'HTTP '+e.code:'连接失败')+'</span>','wall-alert')).join('')||'<p class="muted">'+alertSummary+'</p>'}
+ ${unassessed.length?'<small class="muted">'+unassessed.join('；')+'，未计入当前判断。</small>':''}
  <h2>最近事件</h2>${events.map(e=>wallButton('pick',e.site_id,wallTime(e.ts)+'　'+esc(data.sites.find(s=>s.id===e.site_id)?.config.domain)+'　'+esc(eventName(e.kind)),'wall-event')).join('')||'<small>所选时段暂无事件</small>'}</article></div>
  <div class="row between"><h2>网站健康历史 · ${unique(subset).length} ${wallFilter!==''?wallButton('filter','','清除筛选 · '+wallLabels[+wallFilter]):''}</h2><small>从左到右为最近 ${wallHours} 小时　绿色全部通过　黄色部分通过　红色全部失败　灰色无数据</small></div>
  <div class="wall-cards">${unique(subset).sort((a,b)=>Number(failures.some(e=>e.s===b))-Number(failures.some(e=>e.s===a))).map(s=>{
@@ -819,7 +848,12 @@ function scheduleHistoryChartResize(){
     });
 }
 window.addEventListener('resize',scheduleHistoryChartResize,{passive:true});
-function historyChart(report,ids,map,max){const mobile=window.innerWidth<=560,w=historyChartWidth(),h=mobile?210:240,l=mobile?38:50,r=18,t=14,b=30;let y=v=>t+(h-t-b)*(1-v/max),x=v=>l+(w-l-r)*(v-report.since)/(report.until-report.since);let grid=Array.from({length:5},(_,i)=>{let v=max*i/4;return `<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" stroke="var(--border)"/><text x="${l-8}" y="${y(v)+4}" text-anchor="end">${Math.round(v)}</text>`}).join('');let lines=ids.map((o,i)=>{let values=map.get(o.id),color=palette[i%palette.length],segments=[],segment=[];for(const v of values){if(segment.length&&v.ts-segment.at(-1).ts>report.bucket_seconds*1.5){segments.push(segment);segment=[]}segment.push(v)}if(segment.length)segments.push(segment);return segments.map(seg=>seg.length===1?`<circle cx="${x(Math.max(report.since,seg[0].ts))}" cy="${y(seg[0].avg_ms)}" r="3" fill="${color}"/>`:`<polyline fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" points="${seg.map(v=>`${x(Math.max(report.since,v.ts)).toFixed(2)},${y(v.avg_ms).toFixed(2)}`).join(' ')}"/>`).join('')}).join('');const tickCount=mobile?3:5;const time=Array.from({length:tickCount},(_,i)=>{const ts=report.since+(report.until-report.since)*i/(tickCount-1);return `<text x="${x(ts)}" y="${h-5}" text-anchor="${i===0?'start':i===tickCount-1?'end':'middle'}">${esc(new Date(ts*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}))}</text>`}).join('');return `<div class="chart-scroll"><svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="响应时间趋势，毫秒">${grid}${lines}${time}</svg></div><div class="legend">${ids.map((o,i)=>`<span><i class="dot" style="color:${palette[i%palette.length]}"></i> ${esc(o.name)}</span>`).join('')}</div>`}
+function historyChart(report,ids,map,max){const mobile=window.innerWidth<=560,w=historyChartWidth(),h=mobile?210:240,l=mobile?38:50,r=18,t=14,b=30,span=report.until-report.since,singleSecond=span===0;let y=v=>t+(h-t-b)*(1-v/max),x=v=>l+(w-l-r)*(singleSecond?0.5:(v-report.since)/span);let grid=Array.from({length:5},(_,i)=>{let v=max*i/4;return `<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" stroke="var(--border)"/><text x="${l-8}" y="${y(v)+4}" text-anchor="end">${Math.round(v)}</text>`}).join('');let lines=ids.map((o,i)=>{let values=map.get(o.id),color=palette[i%palette.length],segments=[],segment=[];for(const v of values){if(segment.length&&v.ts-segment.at(-1).ts>report.bucket_seconds*1.5){segments.push(segment);segment=[]}segment.push(v)}if(segment.length)segments.push(segment);return segments.map(seg=>seg.length===1?`<circle cx="${x(Math.max(report.since,seg[0].ts))}" cy="${y(seg[0].avg_ms)}" r="3" fill="${color}"/>`:`<polyline fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" points="${seg.map(v=>`${x(Math.max(report.since,v.ts)).toFixed(2)},${y(v.avg_ms).toFixed(2)}`).join(' ')}"/>`).join('')}).join('');const tickCount=singleSecond?1:mobile?3:5;
+ const labelTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',...(singleSecond?{second:'2-digit'}:{})});
+ const time=Array.from({length:tickCount},(_,i)=>{const ts=singleSecond?report.since:report.since+span*i/(tickCount-1);return `<text x="${x(ts)}" y="${h-5}" text-anchor="${singleSecond?'middle':i===0?'start':i===tickCount-1?'end':'middle'}">${esc(labelTime(ts))}</text>`}).join('');
+ const singleValues=singleSecond?ids.flatMap(o=>map.get(o.id).map(v=>o.name+' '+v.avg_ms+' 毫秒')).join('、'):'';
+ const chartLabel=singleSecond?'单秒响应时间 · '+labelTime(report.since)+(singleValues?' · '+singleValues:''):'响应时间趋势，毫秒';
+ return `<div class="chart-scroll"><svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(chartLabel)}">${grid}${lines}${time}</svg></div><div class="legend">${ids.map((o,i)=>`<span><i class="dot" style="color:${palette[i%palette.length]}"></i> ${esc(o.name)}</span>`).join('')}</div>`}
 function historyHtml(report,s,onChart){if(s.config.mode==='ddns')return eventTable(report.events||[],false);
     const ids=s.config.provider==='standalone'&&hasFeature('public_monitor')?[{id:'@public',name:'公网网站'}]:[...(!s.config.representative&&s.config.public_url?[{id:'@public',name:'公网网站'}]:[]),...reportOrigins(s.config)];
     const first=Math.floor(report.since/report.bucket_seconds)*report.bucket_seconds;
