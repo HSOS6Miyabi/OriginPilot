@@ -608,7 +608,15 @@ function eventDigest(events){
 }
 function updateFeed(){
  const box=document.getElementById('event-feed');
- if(box)box.innerHTML=eventDigest(data.events);
+ if(!box)return;
+ const active=document.activeElement;
+ const previous='[data-action="feed-prev"]',next='[data-action="feed-next"]',filter='#feed-kind';
+ const focused=box.contains(active)?[filter,previous,next].find(selector=>active.matches(selector)):null;
+ box.innerHTML=eventDigest(data.events);
+ if(focused){
+  const alternate=focused===previous?next:focused===next?previous:filter;
+  [focused,alternate,filter].map(selector=>box.querySelector(selector)).find(node=>node&&!node.disabled)?.focus({preventScroll:true});
+ }
 }
 function eventTable(events,all=false){
  if(!events.length)return '<div class="empty">暂无事件</div>';

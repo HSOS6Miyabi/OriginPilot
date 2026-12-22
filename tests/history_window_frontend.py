@@ -52,6 +52,58 @@ def keyboard_history_pagination(page, screenshot=None, width=None):
     print(f"{width}px keyboard history: focus retained through failure, retry, manual movement and last page", flush=True)
 
 
+def keyboard_recent_events(page, width):
+    page.locator('#modal').get_by_role('button', name='关闭', exact=True).click()
+    page.evaluate("""()=>{
+        const originalFetch=window.fetch;
+        window.recentEventsInteractionRequests=0;
+        window.fetch=(...args)=>{window.recentEventsInteractionRequests++;return originalFetch(...args)};
+        const now=Math.floor(Date.now()/1000);
+        data.events=Array.from({length:30},(_,i)=>({
+          id:'feed-'+i,site_id:'ordinary',ts:now-i-30,kind:i%2?'origin_up':'origin_down',
+          message:'Synthetic event '+i,from_origin:'',to_origin:'',request_id:''
+        }));
+        feedKind='';feedPage=0;updateFeed();
+    }""")
+    feed = page.locator('#event-feed')
+    kind = feed.locator('#feed-kind')
+    prev = feed.get_by_role('button', name='上一页', exact=True)
+    next_page = feed.get_by_role('button', name='下一页', exact=True)
+
+    def on_page(label, count):
+        feed.get_by_text(label, exact=True).wait_for()
+        assert feed.locator('.feed-item').count() == count
+
+    def focused(control):
+        assert control.evaluate('node=>document.activeElement===node'), f'{width}px recent events lost keyboard focus'
+
+    on_page('1 / 3', 12)
+    next_page.focus()
+    page.keyboard.press('Enter')
+    on_page('2 / 3', 12)
+    focused(next_page)
+    kind.focus()
+    page.keyboard.press('ArrowDown')
+    on_page('1 / 2', 12)
+    assert kind.input_value() == 'origin_down'
+    focused(kind)
+    next_page.focus()
+    page.keyboard.press('Enter')
+    on_page('2 / 2', 3)
+    assert next_page.is_disabled()
+    focused(prev)
+    page.keyboard.press('Enter')
+    on_page('1 / 2', 12)
+    assert prev.is_disabled()
+    focused(next_page)
+    unrelated = page.locator('#site-search')
+    unrelated.focus()
+    kind.evaluate("node=>{node.value='';node.dispatchEvent(new Event('change',{bubbles:true}))}")
+    on_page('1 / 3', 12)
+    focused(unrelated)
+    assert page.evaluate('window.recentEventsInteractionRequests') == 0
+
+
 def main():
     screenshots = os.getenv('SCREENSHOT_DIR')
     if screenshots:
@@ -89,6 +141,7 @@ def main():
                         assert gap == {'rejected': 4, 'validQueries': 2, 'emptyHistory': 1, 'unexpected': 0}, gap
                         retry_screenshot = Path(screenshots)/f'history-keyboard-retry-{width}-{theme}.png' if screenshots else None
                         keyboard_history_pagination(page, retry_screenshot, width)
+                        keyboard_recent_events(page, width)
                         assert not external and not errors, (external, errors)
                     finally:
                         context.close()
