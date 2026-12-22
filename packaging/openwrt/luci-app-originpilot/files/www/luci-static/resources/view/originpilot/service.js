@@ -12,6 +12,7 @@ const actions = {
 const messages = {
     running: _('Running (procd reports a live process).'),
     waiting: _('Registered with procd, but no process is running. It may be starting or restarting.'),
+    failed: _('The last OriginPilot process exited unsuccessfully. It may retry; check the system log.'),
     stopped: _('Stopped.'),
     disabled: _('Disabled in the OriginPilot configuration. Enable the service in UCI before starting it.'),
     uninstalled: _('OriginPilot binary or service script is not installed.'),
@@ -44,7 +45,7 @@ return view.extend({
         function draw(s) {
             const known = Object.hasOwn(messages, s?.state);
             const current = known ? s.state : 'unavailable';
-            const active = current === 'running' || current === 'waiting';
+            const active = current === 'running' || current === 'waiting' || current === 'failed';
             const configured = s?.configured === true;
             info.dataset.serviceState = current;
             info.textContent = messages[current] +

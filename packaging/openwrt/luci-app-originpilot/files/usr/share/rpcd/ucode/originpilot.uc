@@ -36,11 +36,15 @@ function service_status() {
 
     const instances = data.originpilot?.instances;
     if (type(instances) === 'object' && length(instances)) {
-        for (let instance in instances)
-            if (instances[instance]?.running === true)
+        let failed = false;
+        for (let instance in instances) {
+            const item = instances[instance];
+            if (item?.running === true)
                 return { state: 'running', configured: enabled };
-
-        return { state: 'waiting', configured: enabled };
+            if (type(item?.exit_code) === 'int' && item.exit_code > 0)
+                failed = true;
+        }
+        return { state: failed ? 'failed' : 'waiting', configured: enabled };
     }
     return { state: enabled ? 'stopped' : 'disabled', configured: enabled };
 }
