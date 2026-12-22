@@ -418,7 +418,7 @@ function publicTag(c,r){
  return statusTag(ok?'公网可用':'公网异常'+(r.public.status_code?' · HTTP '+r.public.status_code:''),ok?'good':'bad');
 }
 function setError(form,e){form.querySelector(':scope > .error').textContent=e?.message??String(e??'')}
-function clearSession(){modal.classList.remove('standalone-dialog');wallAbort?.abort();wallAbort=null;wallDirty=true;feedPage=0;feedKind="";feedOpen.clear();wallCache=null;wallLoading=null;wallGroup=wallFilter=wallSite='';pauseUpdates();dirtyDashboard=false;updateDelay=500;reportDates=null;shownReportWindow=null;reportExportReady=false;sessionEpoch++;sessionActive=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
+function clearSession(){modal.classList.remove('standalone-dialog');suspendWallHistory();wallDirty=true;feedPage=0;feedKind="";feedOpen.clear();wallCache=null;wallLoading=null;wallGroup=wallFilter=wallSite='';pauseUpdates();dirtyDashboard=false;updateDelay=500;reportDates=null;shownReportWindow=null;reportExportReady=false;sessionEpoch++;sessionActive=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
 async function start(){const s=await api('/status');if(!s.initialized||!s.authenticated){clearSession();renderAuth(!s.initialized,s.environment_database,s.registration_enabled);return;}sessionActive=true;startUpdates();await refresh();}
 function themeControl(){const choice=document.documentElement.dataset.themePreference||'system';return `<label class="theme-control"><span>外观</span><select data-theme-control>${[['system','跟随系统'],['light','浅色'],['dark','深色']].map(([value,label])=>`<option value="${value}" ${value===choice?'selected':''}>${label}</option>`).join('')}</select></label>`;}
 function renderAuth(setup,environmentDatabase,registrationEnabled=false,register=false){clearTimeout(toast.timer);$('#toast').classList.remove('visible');app.innerHTML=`<main class="panel auth"><div class="auth-heading">${brand()}${themeControl()}</div><h1>${setup?'初始化服务':register?'注册用户':'用户登录'}</h1><p class="muted">${setup?(environmentDatabase?'数据库已由环境变量配置，请设置管理员密码。初始化令牌位于服务启动日志。':'选择数据库，设置管理员密码。初始化令牌位于服务启动日志。'):'登录后管理源站、切换策略与监控报告。'}</p><form id="auth-form">${setup?input('初始化令牌','token','','password','required autocomplete="off"'):''}${setup?'':input('用户名','username','','text','required minlength="3" maxlength="32" autocomplete="username"')}${input(setup?'管理员密码':'密码','password','','password',`required maxlength="256" ${setup||register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"'}`)}${setup&&!environmentDatabase?select('数据库','db_kind',{sqlite:'SQLite · 内置数据库',postgresql:'TimescaleDB · PostgreSQL 外部数据库'},'sqlite')+'<div id="pg" hidden>'+input('TimescaleDB 连接地址','db_url','','password','placeholder="postgresql://user:password@host:5432/database"')+'</div>':''}${!setup&&!register?'<label class="checkline"><input name="remember" type="checkbox" aria-describedby="remember-hint"> 在此设备记住我（30 天）</label><p class="hint" id="remember-hint">仅在自己的设备上勾选。</p>':''}<button class="primary" type="submit">${setup?'初始化并登录':register?'注册并登录':'登录'}</button><div class="error"></div></form>${!setup&&registrationEnabled?`<button id="auth-toggle" type="button">${register?'返回登录':'注册新账户'}</button>`:''}</main>`;let f=$('#auth-form');const toggle=$('#auth-toggle');if(toggle)toggle.onclick=()=>renderAuth(false,environmentDatabase,registrationEnabled,!register);if(setup&&!environmentDatabase)f.db_kind.onchange=()=>{$('#pg').hidden=f.db_kind.value!=='postgresql'};f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('button');b.disabled=true;if(toggle)toggle.disabled=true;try{const payload=Object.fromEntries(new FormData(f));if(!setup&&!register)payload.remember=f.elements.remember.checked;await api(setup?'/setup':register?'/register':'/login','POST',payload);sessionEpoch++;sessionActive=true;startUpdates();await refresh()}catch(e){setError(f,e)}finally{b.disabled=false;if(toggle)toggle.disabled=false}};}
@@ -581,13 +581,14 @@ function updateFeed(){
 function eventTable(events,all=false){return events.length?`<div class="table events-table"><table><thead><tr><th>时间</th>${all?'<th>站点</th>':''}<th>事件</th><th>说明</th><th>源站变更</th></tr></thead><tbody>${events.map(e=>{const s=data.sites.find(s=>s.id===e.site_id);return `<tr><td>${date(e.ts)}</td>${all?`<td>${esc(s?.config.name||e.site_id)}</td>`:''}<td>${esc(eventName(e.kind))}</td><td class="wrap">${esc(e.message)}${e.request_id?`<br><small>RequestId: ${esc(e.request_id)}</small>`:''}</td><td>${e.to_origin?`${esc(originName(s,e.from_origin))} → ${esc(originName(s,e.to_origin))}`:'—'}</td></tr>`}).join('')}</tbody></table></div>`:'<div class="empty">暂无事件</div>'}
 function stat(label,val,detail,cls=''){return `<div class="stat"><small>${esc(label)}</small><div class="number ${cls}">${esc(val)}</div><small>${esc(detail)}</small></div>`}
 function unavailableSitesHtml(){const rows=Array.isArray(data.unavailable_sites)?data.unavailable_sites:[];if(!rows.length)return '';return `<section class="panel section unavailable-sites" role="status" aria-label="需要人工确认的站点"><h2>需要人工确认的站点（${rows.length}）</h2><p class="hint">以下站点的旧配置无法识别，已隔离检查与云端操作，原配置、归属及历史记录保留。其他站点仍正常运行；请联系管理员确认原供应商或配置。</p><div class="origins">${rows.map(s=>`<div class="origin" style="display:block"><strong>${esc(s.name||s.id)}</strong> <span class="tag neutral">已隔离</span><div class="target">${esc(s.provider?'原供应商：'+s.provider:'供应商未识别')} · ${esc(s.reason==='unknown_provider'?'当前版本不支持该供应商':s.reason==='invalid_runtime'?'历史运行状态格式无法解析':'站点配置格式无法解析')}</div><div class="target">站点 ID：${esc(s.id)}</div></div>`).join('')}</div></section>`}
-let wallAbort=null,wallDirty=true;
+let wallAbort=null,wallDirty=true,wallWake=null;
+const wallCacheMs=30000;
 let wallMode=location.hash==='#wall',wallSite='',wallGroup='',wallFilter='',wallHours=1,wallCache=null,wallLoading=null;
 function wallTabs(){
  return '<nav class="wall-tabs" aria-label="主导航"><a href="#overview">源站运行总览</a><a href="#wall">大屏总览</a></nav>';
 }
 function selectOverview(){
- wallMode=location.hash==='#wall';if(!wallMode){wallAbort?.abort();wallAbort=null;wallLoading=null;}current=null;reportGeneration++;
+ wallMode=location.hash==='#wall';if(!wallMode)suspendWallHistory();current=null;reportGeneration++;
  if(sessionActive&&!modal.open){renderOverview();window.scrollTo(0,0)}
 }
 const wallTime=t=>new Date(t*1000).toLocaleTimeString('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit'});
@@ -606,20 +607,40 @@ function wallRows(){
   return {s,o,group,label:o.members?.length?o.name:o.target,rank:priorityOf(o,i),last,state,code,ms};
  }));
 }
+function wallKey(sites){return JSON.stringify([sessionEpoch,wallHours,sites.map(s=>s.id)])}
+function wallHistoryVisible(){return sessionActive&&wallMode&&!current&&document.visibilityState==='visible'}
+function cancelWallWake(){if(wallWake!==null){clearTimeout(wallWake);wallWake=null}}
+function suspendWallHistory(){
+ cancelWallWake();
+ if(wallAbort)wallDirty=true;
+ wallAbort?.abort();wallAbort=null;wallLoading=null;
+}
+function resumeWallHistory(){
+ if(!wallDirty||!wallHistoryVisible()||modal.open||document.activeElement?.matches('input,select'))return;
+ const sites=data.sites.filter(s=>s.config.mode!=='ddns');
+ void wallHistory(sites,wallKey(sites));
+}
 async function wallHistory(sites,key){
- if(!hasFeature('reports')||wallLoading===key||!sites.length)return;
- if(wallCache?.key===key&&(!wallDirty||Date.now()-wallCache.time<30000))return;
- wallAbort?.abort();const controller=new AbortController();wallAbort=controller;wallDirty=false;wallLoading=key;
+ if(!wallHistoryVisible()||!hasFeature('reports')||wallLoading===key||!sites.length)return;
+ if(wallCache?.key===key){
+  if(!wallDirty)return;
+  const wait=wallCacheMs-(Date.now()-wallCache.time);
+  if(wait>0){
+   if(wallWake===null)wallWake=setTimeout(()=>{wallWake=null;resumeWallHistory()},wait);
+   return;
+  }
+ }
+ cancelWallWake();wallAbort?.abort();const controller=new AbortController();wallAbort=controller;wallDirty=false;wallLoading=key;
  const epoch=sessionEpoch,h=wallHours,reports=new Map(),queue=sites.slice();
  async function worker(){
-  while(queue.length&&!controller.signal.aborted&&epoch===sessionEpoch&&wallLoading===key){
+  while(queue.length&&wallHistoryVisible()&&!controller.signal.aborted&&epoch===sessionEpoch&&wallLoading===key){
    const s=queue.shift();
    try{reports.set(s.id,await api('/sites/'+s.id+'/report?hours='+h,'GET',undefined,controller.signal))}
    catch{reports.set(s.id,null)}
   }
  }
  await Promise.all(Array.from({length:Math.min(4,sites.length)},worker));
- if(controller.signal.aborted||epoch!==sessionEpoch||wallLoading!==key)return;
+ if(!wallHistoryVisible()||controller.signal.aborted||epoch!==sessionEpoch||wallLoading!==key)return;
  wallAbort=null;wallLoading=null;wallCache={key,reports,time:Date.now()};
  if(wallMode&&!current&&!modal.open&&sessionActive&&!document.querySelector('.wall :active,.wall select:focus'))renderWall();
 }
@@ -662,7 +683,7 @@ function renderWall(){
  if(!sites.some(s=>s.id===wallSite))wallSite='';
  const rows=all.filter(e=>(!wallSite||e.s.id===wallSite)&&(!wallGroup||e.group===wallGroup));
  const subset=rows.filter(e=>wallFilter===''||e.state===Number(wallFilter));
- const key=JSON.stringify([sessionEpoch,wallHours,sites.map(s=>s.id)]);
+ const key=wallKey(sites);
  const reports=wallCache?.key===key?wallCache.reports:null;
  const bins=reports?wallSeries(rows,reports):[];
  const sum=f=>bins.reduce((a,b)=>a+b[f],0);
@@ -1213,7 +1234,7 @@ case 'wall-group':wallGroup=wallGroup===b.dataset.val?'':b.dataset.val;wallSite=
 case 'wall-filter':wallFilter=wallFilter===b.dataset.val?'':b.dataset.val;renderWall();document.querySelector('.wall-cards')?.scrollIntoView({block:'nearest'});break;
 case 'wall-pick':wallSite=wallSite===b.dataset.val?'':b.dataset.val;wallFilter='';renderWall();window.scrollTo(0,0);break;
 case 'wall-full':if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();break;
-case 'new':if(canCreate())showEditor();break;case 'clone':if(s&&canCreate())cloneInstance(s);break;case 'export':if(s)await exportReport(s);break;case 'refresh-history':if(wallMode&&!current){wallDirty=true;wallCache=null;}await refresh();break;case 'history-events':showHistory(null);break;case 'history-site-events':if(s)showHistory(s);break;case 'history-probes':if(s)showHistory(s,true);break;case 'report-dates':if(s)applyReportDates(s);break;case 'edit':if(s)showEditor(s);break;case 'close':modal.close();editing=null;break;case 'view':if(s){current=s.id;await refresh()}break;case 'back':current=null;await refresh();break;case 'settings':await settings();break;case 'account':await accountSettings();break;case 'logout':await api('/logout','POST',{});clearSession();await start();break;case 'toggle':{if(s){b.disabled=true;try{await api('/sites/'+s.id+'/enable','PUT',{enabled:!s.config.enabled});toast(s.config.enabled?'已暂停监视':'已启用监视');await refresh()}finally{b.disabled=false}}break;}case 'probe':{if(!s)break;b.disabled=true;try{const result=await api('/sites/'+s.id+'/probe','POST',{});modal.innerHTML='<div class="dialog-head"><h2>独立源站检查结果</h2><button data-action="close">关闭</button></div><div class="hint">此次检查不会修改云端配置或连续检查次数。</div>'+result.origins.map(o=>'<div class="origin-editor"><div class="row between"><strong>'+esc(o.name)+'</strong>'+sampleTag(o.sample)+'</div><p>'+esc(o.sample.detail)+'</p><small>'+fmt(o.sample.latency)+'</small></div>').join('');modal.showModal()}finally{b.disabled=false}break;}case 'verify':{const v=await api('/sites/'+s.id+'/verify','POST',{});toast((dnsProvider(s.config)?'云端 DNS 记录 '+(v.record_type||dnsType(s.config))+'：':'云端源站：')+v.target+(v.managed?'（已配置）':'（未受管理）'));break;}case 'discover':{syncEditor();b.disabled=true;try{await loadDiscovery(discoveryScope(editing.config))}finally{b.disabled=false}break;}case 'discover-scope':{const scope=$('#discover-scope')?.value;if(scope)await loadDiscovery(scope);break;}case 'discover-more':{const d=validDiscovery();if(d?.next)await loadDiscovery(d.scope,d.next,true);break;}case 'discover-group-more':{const d=validDiscovery();if(d?.group_next)await loadDiscovery(d.scope,d.group_next,true);break;}case 'discover-use':useDiscoveredDomain();break;case 'discover-group-members':useDiscoveredGroup(false);break;case 'discover-group-add':useDiscoveredGroup(true);break;case 'remove':if(confirm('确认永久删除此站点及监控历史？')){await api('/sites/'+editing.id,'DELETE');modal.close();editing=null;current=null;await refresh()}break;default:if(!editing)break;syncEditor();let a=editing.config.origins,m=Number(b.closest('[data-member]')?.dataset.member),o=Number.isFinite(m)?a[i]?.members?.[m]:a[i];if(act==='origin-add'&&a.length<16){if(grouped(editing.config)){const g=newGroup(a.length);g.priority=Math.min(65535,Math.max(...a.map(priorityOf))+1);a.push(g);}else a.push(newOrigin(a.length));}if(act==='member-up'&&m>0)[a[i].members[m],a[i].members[m-1]]=[a[i].members[m-1],a[i].members[m]];if(act==='member-down'&&m<a[i].members.length-1)[a[i].members[m],a[i].members[m+1]]=[a[i].members[m+1],a[i].members[m]];if(act==='member-add'&&a[i].members.length<16)a[i].members.push(newOrigin(a[i].members.length));if(act==='member-remove'&&a[i].members.length>1&&Number.isFinite(m)){a[i].members.splice(m,1);a[i].min_healthy=Math.min(a[i].min_healthy,a[i].members.length);}if(act==='origin-remove'&&a.length>2)a.splice(i,1);if(act==='up'&&i>0)[a[i],a[i-1]]=[a[i-1],a[i]];if(act==='down'&&i<a.length-1)[a[i],a[i+1]]=[a[i+1],a[i]];if(act==='condition-add'&&o&&o.failure_conditions.length<16)o.failure_conditions.push(newCondition());if(act==='condition-remove'&&o&&o.failure_conditions.length>1)o.failure_conditions.splice(j,1);renderEditor()}}catch(err){toast(err.message)}});
+case 'new':if(canCreate())showEditor();break;case 'clone':if(s&&canCreate())cloneInstance(s);break;case 'export':if(s)await exportReport(s);break;case 'refresh-history':if(wallMode&&!current){wallDirty=true;wallCache=null;}await refresh();break;case 'history-events':showHistory(null);break;case 'history-site-events':if(s)showHistory(s);break;case 'history-probes':if(s)showHistory(s,true);break;case 'report-dates':if(s)applyReportDates(s);break;case 'edit':if(s)showEditor(s);break;case 'close':modal.close();editing=null;break;case 'view':if(s){suspendWallHistory();current=s.id;await refresh()}break;case 'back':current=null;await refresh();break;case 'settings':await settings();break;case 'account':await accountSettings();break;case 'logout':await api('/logout','POST',{});clearSession();await start();break;case 'toggle':{if(s){b.disabled=true;try{await api('/sites/'+s.id+'/enable','PUT',{enabled:!s.config.enabled});toast(s.config.enabled?'已暂停监视':'已启用监视');await refresh()}finally{b.disabled=false}}break;}case 'probe':{if(!s)break;b.disabled=true;try{const result=await api('/sites/'+s.id+'/probe','POST',{});modal.innerHTML='<div class="dialog-head"><h2>独立源站检查结果</h2><button data-action="close">关闭</button></div><div class="hint">此次检查不会修改云端配置或连续检查次数。</div>'+result.origins.map(o=>'<div class="origin-editor"><div class="row between"><strong>'+esc(o.name)+'</strong>'+sampleTag(o.sample)+'</div><p>'+esc(o.sample.detail)+'</p><small>'+fmt(o.sample.latency)+'</small></div>').join('');modal.showModal()}finally{b.disabled=false}break;}case 'verify':{const v=await api('/sites/'+s.id+'/verify','POST',{});toast((dnsProvider(s.config)?'云端 DNS 记录 '+(v.record_type||dnsType(s.config))+'：':'云端源站：')+v.target+(v.managed?'（已配置）':'（未受管理）'));break;}case 'discover':{syncEditor();b.disabled=true;try{await loadDiscovery(discoveryScope(editing.config))}finally{b.disabled=false}break;}case 'discover-scope':{const scope=$('#discover-scope')?.value;if(scope)await loadDiscovery(scope);break;}case 'discover-more':{const d=validDiscovery();if(d?.next)await loadDiscovery(d.scope,d.next,true);break;}case 'discover-group-more':{const d=validDiscovery();if(d?.group_next)await loadDiscovery(d.scope,d.group_next,true);break;}case 'discover-use':useDiscoveredDomain();break;case 'discover-group-members':useDiscoveredGroup(false);break;case 'discover-group-add':useDiscoveredGroup(true);break;case 'remove':if(confirm('确认永久删除此站点及监控历史？')){await api('/sites/'+editing.id,'DELETE');modal.close();editing=null;current=null;await refresh()}break;default:if(!editing)break;syncEditor();let a=editing.config.origins,m=Number(b.closest('[data-member]')?.dataset.member),o=Number.isFinite(m)?a[i]?.members?.[m]:a[i];if(act==='origin-add'&&a.length<16){if(grouped(editing.config)){const g=newGroup(a.length);g.priority=Math.min(65535,Math.max(...a.map(priorityOf))+1);a.push(g);}else a.push(newOrigin(a.length));}if(act==='member-up'&&m>0)[a[i].members[m],a[i].members[m-1]]=[a[i].members[m-1],a[i].members[m]];if(act==='member-down'&&m<a[i].members.length-1)[a[i].members[m],a[i].members[m+1]]=[a[i].members[m+1],a[i].members[m]];if(act==='member-add'&&a[i].members.length<16)a[i].members.push(newOrigin(a[i].members.length));if(act==='member-remove'&&a[i].members.length>1&&Number.isFinite(m)){a[i].members.splice(m,1);a[i].min_healthy=Math.min(a[i].min_healthy,a[i].members.length);}if(act==='origin-remove'&&a.length>2)a.splice(i,1);if(act==='up'&&i>0)[a[i],a[i-1]]=[a[i-1],a[i]];if(act==='down'&&i<a.length-1)[a[i],a[i+1]]=[a[i+1],a[i]];if(act==='condition-add'&&o&&o.failure_conditions.length<16)o.failure_conditions.push(newCondition());if(act==='condition-remove'&&o&&o.failure_conditions.length>1)o.failure_conditions.splice(j,1);renderEditor()}}catch(err){toast(err.message)}});
 modal.addEventListener('close',()=>{editing=null;modal.classList.remove('ddns-dialog');modal.removeAttribute('aria-labelledby')});
 start().catch(e=>{app.innerHTML=`<main class="panel auth">${brand()}<p class="error">${esc(e.message)}</p><button id="retry">重新连接</button></main>`;$('#retry').onclick=()=>location.reload()});
 let updateStream=null,updateTimer=null,updateDelay=500,dirtyDashboard=false;
@@ -1222,7 +1243,8 @@ function pauseUpdates(){
     clearTimeout(updateTimer);updateTimer=null;
 }
 function consumeDashboardChange(){
-    if(!dirtyDashboard||!sessionActive||document.visibilityState!=='visible'||modal.open||document.activeElement?.matches('input,select'))return;
+    if(!sessionActive||document.visibilityState!=='visible'||modal.open||document.activeElement?.matches('input,select'))return;
+    if(!dirtyDashboard){resumeWallHistory();return;}
     dirtyDashboard=false;if(wallMode&&!current)wallDirty=true;
     refresh().catch(e=>{if(sessionActive)toast(e.message)});
 }
@@ -1262,9 +1284,9 @@ function startUpdates(){
         updateDelay=Math.min(15000,2*updateDelay);
     });
 }
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){startUpdates();consumeDashboardChange();}else pauseUpdates();});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){startUpdates();consumeDashboardChange();}else{pauseUpdates();suspendWallHistory();}});
 document.addEventListener('focusout',()=>queueMicrotask(consumeDashboardChange));
 modal.addEventListener('close',consumeDashboardChange);
-window.addEventListener('pagehide',pauseUpdates);
-window.addEventListener('pageshow',startUpdates);
+window.addEventListener('pagehide',()=>{pauseUpdates();suspendWallHistory();});
+window.addEventListener('pageshow',()=>{startUpdates();resumeWallHistory();});
 
