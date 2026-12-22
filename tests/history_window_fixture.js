@@ -33,6 +33,7 @@
       if(state.exerciseEditedFilters){state.signals.push(options.signal);if(state.hold){state.hold=false;await new Promise(r=>state.release=r);state.release=null;}}
       if(state.failNextHistory){state.failNextHistory=false;return new Response(JSON.stringify({error:'fixture history continuation failed'}),{status:503,headers:{'content-type':'application/json'}});}
       const site=q.site||'ordinary',rows=path.endsWith('/checks')?[{origin_id:origin.id,ts:from,ok:false,eligible:true,status_code:503,latency:50,detail:'合成检查'}]:[event(site,from,'left',state.exerciseEditedFilters?'window-'+from:'合成范围起点'),event(site,until-1,'right','合成范围末秒')];
+      if(state.emptyHistory)return response({window:{from,until},rows:[],total:0,next:null});
       return response({window:{from,until},rows,total:rows.length,next:state.exerciseEditedFilters?{ts:until-1,key:'next'}:null});
     }
     state.unexpected.push({path,method});throw Error('unexpected synthetic route');
@@ -92,6 +93,39 @@
     const finalTable=table(),finalSummary=summary();state.release();await new Promise(r=>setTimeout(r,100));assert(table()===finalTable&&summary()===finalSummary&&!n().disabled&&!e().disabled,'late response overwrote new results');
     assert(state.unexpected.length===0,'unexpected network/write');
     return {checks:11,requests:state.histories.length,downloads:state.exports.length,unexpected:state.unexpected.length};
+  };
+  window.runHistoryLocalGapAcceptance=async()=>{
+    close();
+    state.exerciseEditedFilters=false;
+    state.emptyHistory=true;
+    const edit=(field,val)=>{const el=document.querySelector('#modal [name='+field+']');el.value=val;el.dispatchEvent(new Event('input',{bubbles:true}));};
+    const error=()=>document.querySelector('#modal .error').textContent;
+    const checkGap=(action,field,other,before)=>{
+      edit(field,'2025-03-09T02:15');
+      edit(other,field==='from'?'2025-03-09T04:00':'2025-03-09T01:00');
+      click('#modal form button.primary');
+      assert(error().includes((field==='from'?'开始':'结束')+'时间在浏览器时区不存在'),action+' shifted a nonexistent local time');
+      assert(state.histories.length===before.histories&&state.reports.length===before.reports,action+' issued a shifted request');
+    };
+    const counts=()=>({histories:state.histories.length,reports:state.reports.length});
+    openHistory('history-events');
+    select('#modal [name=site]','ordinary');select('#modal [name=provider]','edgeone');select('#modal [name=kind]','origin_down');select('#modal [name=order]','oldest');
+    let before=counts();checkGap('compound events','from','until',before);
+    edit('from','2025-03-09T03:15');
+    const q=await query({from:1741504500,until:1741507200},'/api/history/events',{site:'ordinary',provider:'edgeone',kind:'origin_down',order:'oldest'});
+    assert(q.count==='true'&&document.querySelector('#modal .history-summary').textContent.includes('符合条件 0 条')&&document.querySelector('#modal .history-table .empty'),'valid compound empty result missing');
+    assert(document.querySelector('#modal .history-export').disabled&&document.querySelector('#modal .history-next').disabled,'empty result must not page or export');
+    checkGap('compound events','until','from',counts());close();
+    click('[data-action=view][data-id=ordinary]');
+    await wait(()=>document.querySelector('[data-action=history-probes]')&&document.querySelector('#history')?.textContent.includes('fixture-report-ordinary'),'ordinary report missing');
+    openHistory('history-probes');checkGap('checks','from','until',counts());close();
+    openHistory('report-dates');checkGap('report','until','from',counts());
+    edit('from','2025-03-09T01:59:59');edit('until','2025-03-09T03:00:01');before=counts();
+    click('#modal form button.primary');
+    await wait(()=>state.reports.length===before.reports+1&&!document.querySelector('#modal').open,'corrected report not loaded');
+    const r=state.reports.at(-1);
+    assert(r.from===1741503599&&r.until===1741503601&&state.histories.length===before.histories,'valid seconds across clock change were altered');
+    return {rejected:4,validQueries:2,emptyHistory:1,unexpected:state.unexpected.length};
   };
   window.runHistoryWindowAcceptance=async()=>{
     await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');
