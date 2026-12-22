@@ -617,7 +617,7 @@ function eventTable(events,all=false){
  const rows=events.map(e=>{
     const s=data.sites.find(s=>s.id===e.site_id);
     return '<tr>'+cell('时间',date(e.ts))+(all?cell('站点',esc(s?.config.name||e.site_id)):'')+
-      cell('事件',esc(eventName(e.kind)))+
+      cell('事件','<span>'+esc(eventName(e.kind))+'</span>')+
       cell('说明',esc(e.message)+(e.request_id?'<br><small>RequestId: '+esc(e.request_id)+'</small>':''),true)+
       cell('源站变更',e.to_origin?esc(originName(s,e.from_origin))+' → '+esc(originName(s,e.to_origin)):'—')+'</tr>';
  }).join('');
