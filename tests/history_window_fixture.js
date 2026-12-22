@@ -6,7 +6,7 @@
   const ordinary={id:'ordinary',config:base,has_credentials:false,runtime:{status:'monitoring',active:origin.id,health:{},last_cycle:clock,last_switch:0,public:null}};
   const ddns={id:'ddns',config:{...base,domain:'ddns.fixture.invalid',name:'合成动态DNS',provider:'cloudflare_dns',mode:'ddns',origins:[],public_url:'',dns_record_type:'A',ddns:{family:'ipv4',source:'interface',interface:'fixture'}},runtime:{status:'ddns_synced',health:{},last_cycle:clock,last_switch:clock,observed_target:'192.0.2.10'}};
   const features=Object.fromEntries('monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split(' ').map(k=>[k,true]));
-  const state={reports:[],histories:[],unexpected:[],exports:[],deferNextReport:false,releaseDeferredReport:null,failNextReport:false,exerciseEditedFilters:false,hold:false,release:null,signals:[]};
+  const state={reports:[],histories:[],unexpected:[],exports:[],deferNextReport:false,releaseDeferredReport:null,failNextReport:false,exerciseEditedFilters:false,failNextHistory:false,hold:false,release:null,signals:[]};
   const originalClick=HTMLAnchorElement.prototype.click;
   HTMLAnchorElement.prototype.click=function(){
     if(this.href.startsWith('blob:')&&this.download.startsWith('originpilot-')){state.exports.push(this.download);return;}
@@ -31,6 +31,7 @@
     if(path==='/api/history/events'||path==='/api/sites/ordinary/history/checks'){
       const from=+q.from,until=+q.until;state.histories.push({path,q});
       if(state.exerciseEditedFilters){state.signals.push(options.signal);if(state.hold){state.hold=false;await new Promise(r=>state.release=r);state.release=null;}}
+      if(state.failNextHistory){state.failNextHistory=false;return new Response(JSON.stringify({error:'fixture history continuation failed'}),{status:503,headers:{'content-type':'application/json'}});}
       const site=q.site||'ordinary',rows=path.endsWith('/checks')?[{origin_id:origin.id,ts:from,ok:false,eligible:true,status_code:503,latency:50,detail:'合成检查'}]:[event(site,from,'left',state.exerciseEditedFilters?'window-'+from:'合成范围起点'),event(site,until-1,'right','合成范围末秒')];
       return response({window:{from,until},rows,total:rows.length,next:state.exerciseEditedFilters?{ts:until-1,key:'next'}:null});
     }
@@ -81,13 +82,16 @@
     n().click();e().click();assert(state.histories.length===old&&state.exports.length===downloads&&err().includes('请选择有效'),'invalid controls');
     edit('from','2025-01-02T12:00:00');edit('until','2025-01-04T00:00:00');select('#modal [name=kind]','origin_down');select('#modal [name=order]','oldest');await load();
     let q=state.histories.at(-1).q;assert(q.site==='ordinary'&&q.kind==='origin_down'&&q.order==='oldest'&&q.count==='true'&&!q.cursor_ts,'new compound query');
-    e().click();assert(state.exports.length===downloads+1,'export recovered');n().click();await wait(()=>summary().includes('本页'),'new next');let nextQ=state.histories.at(-1).q;assert(nextQ.from===q.from&&nextQ.until===q.until&&nextQ.cursor_key==='next'&&!nextQ.count,'next cursor range');
+    e().click();assert(state.exports.length===downloads+1,'export recovered');
+    const priorPage=table();state.failNextHistory=true;n().click();await wait(()=>err().includes('fixture history continuation failed'),'continuation failure missing');
+    const failedQ=state.histories.at(-1).q;assert(table()===priorPage&&summary().includes('仍显示本页')&&!n().disabled&&!e().disabled&&n().textContent==='重试下一页','failed continuation must preserve usable current page');
+    n().click();await wait(()=>!err()&&summary().includes('本页')&&n().textContent==='下一页','continuation retry missing');let nextQ=state.histories.at(-1).q;assert(JSON.stringify(nextQ)===JSON.stringify(failedQ)&&nextQ.from===q.from&&nextQ.until===q.until&&nextQ.cursor_key==='next'&&!nextQ.count,'retry must use the same cursor and range');
     state.hold=true;n().click();await wait(()=>state.release,'deferred history missing');const signal=state.signals.at(-1);
     edit('from','2025-01-01T00:00:00');edit('until','2025-01-02T00:00:00');assert(signal.aborted&&n().disabled&&e().disabled,'edit did not abort');
     await load();let newest=state.histories.at(-1).q;assert(newest.from===original.from&&newest.until===original.until&&newest.count==='true'&&!newest.cursor_ts,'manual reset lost range');
     const finalTable=table(),finalSummary=summary();state.release();await new Promise(r=>setTimeout(r,100));assert(table()===finalTable&&summary()===finalSummary&&!n().disabled&&!e().disabled,'late response overwrote new results');
     assert(state.unexpected.length===0,'unexpected network/write');
-    return {checks:10,requests:state.histories.length,downloads:state.exports.length,unexpected:state.unexpected.length};
+    return {checks:11,requests:state.histories.length,downloads:state.exports.length,unexpected:state.unexpected.length};
   };
   window.runHistoryWindowAcceptance=async()=>{
     await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');

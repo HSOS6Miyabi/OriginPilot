@@ -511,7 +511,7 @@ function showHistory(s,checks=false){
     let last=null,criteria=null,total=null,request=null;
     function invalidateHistoryCriteria(message){
         request?.abort();request=null;criteria=null;last=null;total=null;
-        next.disabled=true;exporter.disabled=true;setError(form,null);summary.textContent=message;
+        next.disabled=true;next.textContent='下一页';exporter.disabled=true;setError(form,null);summary.textContent=message;
     }
     const edited=()=>invalidateHistoryCriteria('筛选条件已调整，旧结果仅供参考，请重新查询');
     form.addEventListener('input',edited);form.addEventListener('change',edited);
@@ -524,6 +524,7 @@ function showHistory(s,checks=false){
         return '<div class="table"><table><thead><tr><th>时间</th><th>源站</th><th>结果</th><th>HTTP</th><th>耗时</th><th>说明</th></tr></thead><tbody>'+
           rows.map(r=>'<tr><td>'+date(r.ts)+'</td><td>'+esc(sourceNames[r.origin_id]||r.origin_id)+'</td><td>'+esc(resultLabel(r))+'</td><td>'+esc(r.status_code||'—')+'</td><td>'+fmt(r.latency)+'</td><td class="wrap">'+esc(r.detail)+'</td></tr>').join('')+'</tbody></table></div>';
     }
+    const pageSummary=result=>'符合条件 '+(total??'—')+' 条，本页 '+result.rows.length+' 条 · '+date(result.window.from)+' 至 '+date(result.window.until)+'（不含）';
     async function fetchPage(cursor){
         if(!criteria)return;
         request?.abort();const thisRequest=new AbortController();request=thisRequest;
@@ -536,10 +537,15 @@ function showHistory(s,checks=false){
             if(!modal.open||!form.isConnected||request!==thisRequest)return;
             last=result; if(result.total!==null)total=result.total;
             table.innerHTML=render(result.rows);
-            summary.textContent='符合条件 '+(total??'—')+' 条，本页 '+result.rows.length+' 条 · '+date(result.window.from)+' 至 '+date(result.window.until)+'（不含）';
-            next.disabled=!result.next;exporter.disabled=!result.rows.length;
+            summary.textContent=pageSummary(result);
+            next.textContent='下一页';next.disabled=!result.next;exporter.disabled=!result.rows.length;
         }catch(error){
-            if(error.name!=='AbortError'&&form.isConnected&&request===thisRequest){setError(form,error);summary.textContent='';table.replaceChildren();}
+            if(error.name==='AbortError'||!modal.open||!form.isConnected||request!==thisRequest)return;
+            setError(form,error);
+            if(cursor&&last?.next===cursor){
+                summary.textContent=pageSummary(last)+' · 下一页读取失败，仍显示本页';
+                next.textContent='重试下一页';next.disabled=false;exporter.disabled=!last.rows.length;
+            }else{summary.textContent='';table.replaceChildren();}
         }
     }
     form.onsubmit=e=>{e.preventDefault();invalidateHistoryCriteria('正在查询历史记录…');try{
