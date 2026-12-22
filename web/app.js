@@ -449,7 +449,15 @@ function localDateField(t){
 function readHistoryWindow(form){
     // Preserve the exact server epoch for unchanged inherited datetime-local values,
     // including the repeated local hour when daylight saving time ends.
-    const epoch=name=>{const field=form.elements.namedItem(name),initial=Number(field.dataset.epoch);return field.value===field.dataset.initial&&Number.isSafeInteger(initial)?initial:Math.floor(Date.parse(field.value)/1000)};
+    const epoch=name=>{
+        const field=form.elements.namedItem(name),value=field.value,initial=Number(field.dataset.epoch);
+        if(value===field.dataset.initial&&Number.isSafeInteger(initial))return initial;
+        const parsed=Date.parse(value);
+        const seconds=value.split('.')[0],local=seconds.length===16?seconds+':00':seconds;
+        // datetime-local allows values in a clock-forward gap; Date.parse silently shifts them.
+        if(Number.isFinite(parsed)&&localDateField(parsed)!==local)throw Error((name==='from'?'开始':'结束')+'时间在浏览器时区不存在（例如夏令时跳时），请选择其他时间');
+        return Math.floor(parsed/1000);
+    };
     const from=epoch('from'),until=epoch('until');
     if(!Number.isFinite(from)||!Number.isFinite(until)||until<=from||until-from>maxHistorySeconds)throw Error('请选择有效的起止时间，最长 90 天');
     return {from:String(from),until:String(until)};

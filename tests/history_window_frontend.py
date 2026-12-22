@@ -40,12 +40,14 @@ def main():
                             page.locator('#modal').screenshot(path=str(Path(screenshots)/f'history-window-{width}-{theme}.png'))
                         edits = page.evaluate('()=>window.runHistoryEditedFiltersAcceptance()')
                         assert edits == {'checks': 11, 'requests': 6, 'downloads': 1, 'unexpected': 0}, edits
+                        gap = page.evaluate('()=>window.runHistoryLocalGapAcceptance()')
+                        assert gap == {'rejected': 4, 'validQueries': 2, 'emptyHistory': 1, 'unexpected': 0}, gap
                         assert not external and not errors, (external, errors)
                     finally:
                         context.close()
         finally:
             browser.close()
-    print('History windows: exact preset/custom/DST seconds, compound filters, exact CSV/failed-load guards, global independence, DDNS accessible range, six Chromium layouts passed', flush=True)
+    print('History windows: exact preset/custom/DST seconds, nonexistent local times, compound filters and empty results, exact CSV/failed-load guards, global independence, DDNS accessible range, six Chromium layouts passed', flush=True)
 
 
 if __name__ == '__main__':
