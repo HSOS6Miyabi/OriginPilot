@@ -16,6 +16,7 @@ def main():
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
     history_fixture=[];history_queries=[];report_requests=[]
+    wall_anchor=None;wall_edges=[]
     smtp_has_password=False
     def smtp_response():
         return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
@@ -53,7 +54,9 @@ def main():
             elif not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
         elif path=='/overview/updates':return route.fulfill(status=200, content_type='text/event-stream', body=': offline fixture\n\n')
-        elif path=='/overview':res={'sites':sites,'unavailable_sites':unavailable,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
+        elif path=='/overview':
+            res={'sites':sites,'unavailable_sites':unavailable,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
+            if wall_anchor is not None:res['as_of']=wall_anchor
         elif path=='/sites' and method=='POST':
             cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'] if cfg['origins'] else None;health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
             for i,o in enumerate(cfg['origins']):health[o['id']]={'status':'suppressed' if i==0 else 'healthy','successes':0 if i==0 else 3,'failures':0,'last':{'ok':i!=0,'eligible':False,'conditions':[True,False] if i==0 else [False],'latency':54,'detail':'HTTP 503；切换条件未全部满足' if i==0 else 'HTTP 200','ts':now}}
@@ -77,6 +80,18 @@ def main():
         elif '/report?' in path:
             report_requests.append(path)
             params=parse_qs(urlsplit(path).query)
+            if wall_anchor is not None and path.startswith('/sites/wall-edge-'):
+                # The fifth report is handled after the first four-slot wave.
+                # Model its later server clock without sleeping in the CI route.
+                now=wall_anchor+(2 if len(wall_edges)>=4 else 0)
+                if set(params)=={'hours'}:since,until=now-int(params['hours'][0])*3600,now+1
+                else:
+                    assert set(params)=={'from','until'},params
+                    since,until=int(params['from'][0]),int(params['until'][0])
+                wall_edges.append((since,until))
+                edge=wall_anchor-3599
+                buckets=[{'origin_id':'@public','ts':edge,'total':1,'passed':1,'eligible':0,'avg_ms':30,'min_ms':30,'max_ms':30}] if since<=edge<until else []
+                return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':since,'until':until-1,'bucket_seconds':30,'buckets':buckets,'events':[],'failures':[]}))
             if set(params)=={'hours'}:
                 now=int(time.time());hours=int(params['hours'][0]);since=now-hours*3600
             elif set(params)=={'from','until'}:
@@ -751,6 +766,14 @@ def main():
         assert '本次切换条件' in page.locator('.detail-table td:nth-child(5)').first.evaluate("el=>getComputedStyle(el,'::before').content")
         page.locator('button[data-action="back"]').click()
         page.set_viewport_size({'width':1440,'height':1000})
+        boundary_site=json.dumps(sites[0]);wall_anchor=int(time.time());sites.clear()
+        for i in range(5):
+            s=json.loads(boundary_site);s['id']=f'wall-edge-{i}';s['config']['name']=f'Wall boundary {i}';sites.append(s)
+        page.evaluate('refresh()')
+        page.locator('a[href="#wall"]').click()
+        expect(page.locator('.wall-stats article').filter(has_text='检查通过率')).to_contain_text('5 次检查')
+        assert wall_edges==[(wall_anchor-3600,wall_anchor+1)]*5,wall_edges
+        page.locator('a[href="#overview"]').click();wall_anchor=None
         sites[:]=original_sites;events[:]=original_events;configured.clear();configured.update(original_config)
         page.evaluate("refresh()")
         print('Monitoring disabled display: full/partial/all enabled, old and empty history, three viewport widths passed',flush=True)

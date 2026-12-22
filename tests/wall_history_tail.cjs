@@ -5,17 +5,19 @@ const code=pick('let wallAbort=', 'function wallTabs(')+pick('function wallRows(
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function harness(ids=['alpha','beta']){
  const timers=new Map(),pending=[];let seq=0;
- const sites=ids.map(id=>({id,config:{mode:'monitor',provider:'example',interval:60,timeout:2,origins:[{id:id+'-o',target:id}]},runtime:{health:{[id+'-o']:{last:{ts:1000,ok:true,status_code:200,latency:20}}}}}));
+ const sites=ids.map(id=>({id,config:{mode:'monitor',provider:'example',interval:60,timeout:2,origins:[{id:id+'-o',target:id}]},runtime:{health:{[id+'-o']:{last:{ts:10000,ok:true,status_code:200,latency:20}}}}}));
  const c=vm.createContext({
-  Date:{now:()=>c.time},time:1000000,AbortController,hasFeature:()=>true,siteEnabled:()=>true,
+  Date:{now:()=>c.time},time:10000000,AbortController,URLSearchParams,hasFeature:()=>true,siteEnabled:()=>true,
   availableSample:x=>x.ok,priorityOf:()=>1,location:{hash:'#wall'},sessionEpoch:42,current:null,
   modal:{open:false},sessionActive:true,document:{visibilityState:'visible',querySelector:()=>null},renderWall:()=>{},
   setTimeout:(f,ms)=>{const n=++seq;timers.set(n,{f,due:c.time+ms});return n;},clearTimeout:n=>timers.delete(n),
-  requests:[],states:Object.fromEntries(ids.map(id=>[id,true])),data:{sites},defer:false,active:0,peak:0,
+  requests:[],states:Object.fromEntries(ids.map(id=>[id,true])),data:{sites,as_of:10000},defer:false,active:0,peak:0, serverNow:10000, differingReports:new Set(), noRecords:new Set(),
   api:(url,method,body,signal)=>{
    const id=/sites\/([^/]+)/.exec(url)[1];
-   c.requests.push({id,signal});c.active++;c.peak=Math.max(c.peak,c.active);
-   const done=()=>{c.active--;return {until:1000,buckets:[{ts:1000,origin_id:id+'-o',total:1,passed:c.states[id]?1:0,avg_ms:20}]};};
+   const q=new URLSearchParams(url.split('?')[1]),serverNow=c.serverNow;
+   const from=q.has('from')?Number(q.get('from')):serverNow-Number(q.get('hours'))*3600,until=q.has('until')?Number(q.get('until')):serverNow+1;
+   c.requests.push({id,signal,from,until,relative:q.has('hours')});c.active++;c.peak=Math.max(c.peak,c.active);
+   const done=()=>{c.active--;return {since:from+(c.differingReports.has(id)?1:0),until:until-1,buckets:c.noRecords.has(id)?[]:[{ts:until-1,origin_id:id+'-o',total:1,passed:c.states[id]?1:0,avg_ms:20}]};};
    // Deliberately let an old request resolve after abort. It must not update the wall or start another request.
    if(c.defer)return new Promise(resolve=>pending.push(()=>resolve(done())));
    return Promise.resolve(done());
@@ -36,7 +38,7 @@ test('one terminal invalidation refreshes both histories once without changing t
  const h=harness();await h.history();assert.equal(h.c.requests.length,2);
  await h.elapsed(5000);
  h.c.states.alpha=false;
- h.c.data.sites[0].runtime.health['alpha-o'].last={ts:1005,ok:false,status_code:500,latency:20};
+ h.c.data.sites[0].runtime.health['alpha-o'].last={ts:10005,ok:false,status_code:500,latency:20};
  await h.invalidated();
  assert.equal(h.run("wallRows().map(x=>x.state).join(',')"),'0,2');
  assert.equal(h.c.requests.length,2);assert.equal(h.timers.size,1);
@@ -79,4 +81,56 @@ test('four active reads are bounded; old slow responses after suspend cannot ins
  const newCache=h.run('wallCache');assert.equal(newCache.reports.size,6);assert.equal(h.c.requests.length,10);
  for(const resolve of h.pending.splice(0))resolve();
  await old;await flush();assert.equal(h.c.requests.length,10);assert.equal(h.run('wallCache'),newCache);
+});
+
+test('all batches use exactly one server-derived interval despite a changing server time',async()=>{
+ const h=harness(['alpha','beta','gamma','delta','epsilon']);
+ h.c.defer=true;
+ const batch=h.history();assert.equal(h.c.requests.length,4);
+ h.c.serverNow+=3;h.c.defer=false;
+ for(const resolve of h.pending.splice(0))resolve();
+ await batch;assert.equal(h.c.requests.length,5);
+ assert.ok(h.c.requests.every(r=>r.from===6400&&r.until===10001&&!r.relative));
+ assert.equal(h.run('wallSeries(wallRows(),wallCache.reports).at(-1).ok'),5);
+ h.c.differingReports.add('beta');await h.elapsed(31000);await h.invalidated();
+ assert.equal(h.run("wallCache.reports.get('beta')"),null);
+ assert.equal(h.run('wallSeries(wallRows(),wallCache.reports).at(-1).ok'),4);
+});
+test('older overview without server time anchors to one returned report without duplicate reads',async()=>{
+ const h=harness(['alpha','beta','gamma']);delete h.c.data.as_of;
+ await h.history();
+ assert.deepEqual(h.c.requests.map(r=>[r.id,r.relative,r.from,r.until]),[
+  ['alpha',true,6400,10001],['beta',false,6400,10001],['gamma',false,6400,10001]
+ ]);
+});
+
+test('one, six and twenty-four hours stay relative to the same authoritative inclusive end',async()=>{
+ const h=harness(['alpha']);
+ h.c.data.as_of=100000;
+ for(const hours of [1,6,24]){
+  h.run('wallHours='+hours);
+  await h.history();
+  const last=h.c.requests.at(-1);
+  assert.equal(last.from,100000-hours*3600);
+  assert.equal(last.until,100001);
+ }
+ h.c.data.sites=[];
+ const before=h.c.requests.length;
+ await h.history();assert.equal(h.c.requests.length,before);
+});
+
+test('changed site-key aborts the previous batch and a valid empty report stays empty',async()=>{
+ const h=harness(['alpha','beta','gamma','delta','epsilon']);
+ h.c.defer=true;
+ const old=h.history();assert.equal(h.c.requests.length,4);
+ h.c.data.sites=h.c.data.sites.filter(s=>['beta','gamma'].includes(s.id));
+ h.c.noRecords.add('beta');h.c.defer=false;await h.history();
+ const fresh=h.run('wallCache');
+ assert.deepEqual(Array.from(fresh.reports.keys()).sort(),['beta','gamma']);
+ assert.deepEqual(fresh.reports.get('beta').buckets,[]);
+ assert.ok(h.c.requests.slice(0,4).every(r=>r.signal.aborted));
+ for(const resolve of h.pending.splice(0))resolve();
+ await old;
+ assert.equal(h.run('wallCache'),fresh);
+ assert.equal(h.c.requests.length,6);
 });

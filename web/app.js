@@ -632,14 +632,29 @@ async function wallHistory(sites,key){
  }
  cancelWallWake();wallAbort?.abort();const controller=new AbortController();wallAbort=controller;wallDirty=false;wallLoading=key;
  const epoch=sessionEpoch,h=wallHours,reports=new Map(),queue=sites.slice();
+ const active=()=>wallHistoryVisible()&&!controller.signal.aborted&&epoch===sessionEpoch&&wallLoading===key;
+ const reportWindow=r=>{
+  const from=r?.since,until=r?.until;
+  return Number.isSafeInteger(from)&&Number.isSafeInteger(until)&&from>=0&&until>=from&&until<Number.MAX_SAFE_INTEGER?{from,until:until+1}:null;
+ };
+ const asOf=data.as_of;
+ let window=Number.isSafeInteger(asOf)&&asOf>=h*3600&&asOf<Number.MAX_SAFE_INTEGER?{from:asOf-h*3600,until:asOf+1}:null;
+ async function read(s,query){
+  try{return await api('/sites/'+s.id+'/report?'+new URLSearchParams(query),'GET',undefined,controller.signal)}catch{return null}
+ }
+ // An older response without overview.as_of may supply its window through
+ // the first successful report; do not request that site's data twice.
+ while(!window&&queue.length&&active()){
+  const s=queue.shift(),r=await read(s,{hours:String(h)});
+  window=reportWindow(r);reports.set(s.id,window?r:null);
+ }
  async function worker(){
-  while(queue.length&&wallHistoryVisible()&&!controller.signal.aborted&&epoch===sessionEpoch&&wallLoading===key){
-   const s=queue.shift();
-   try{reports.set(s.id,await api('/sites/'+s.id+'/report?hours='+h,'GET',undefined,controller.signal))}
-   catch{reports.set(s.id,null)}
+  while(window&&queue.length&&active()){
+   const s=queue.shift(),r=await read(s,window),actual=reportWindow(r);
+   reports.set(s.id,actual?.from===window.from&&actual.until===window.until?r:null);
   }
  }
- await Promise.all(Array.from({length:Math.min(4,sites.length)},worker));
+ await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
  if(!wallHistoryVisible()||controller.signal.aborted||epoch!==sessionEpoch||wallLoading!==key)return;
  wallAbort=null;wallLoading=null;wallCache={key,reports,time:Date.now()};
  if(wallMode&&!current&&!modal.open&&sessionActive&&!document.querySelector('.wall :active,.wall select:focus'))renderWall();
@@ -1228,7 +1243,7 @@ async function settings(){
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b||b.disabled)return;const act=b.dataset.action,i=Number(b.dataset.index),j=Number(b.dataset.ci),s=data.sites.find(s=>s.id===b.dataset.id);try{switch(act){
 case 'feed-prev':feedPage--;updateFeed();break;
 case 'feed-next':feedPage++;updateFeed();break;
-case 'wall-refresh':wallDirty=true;wallCache=null;renderWall();break;
+case 'wall-refresh':suspendWallHistory();wallDirty=true;wallCache=null;await refresh();break;
 case 'wall-reset':wallSite=wallGroup=wallFilter='';renderWall();break;
 case 'wall-group':wallGroup=wallGroup===b.dataset.val?'':b.dataset.val;wallSite=wallFilter='';renderWall();break;
 case 'wall-filter':wallFilter=wallFilter===b.dataset.val?'':b.dataset.val;renderWall();document.querySelector('.wall-cards')?.scrollIntoView({block:'nearest'});break;
