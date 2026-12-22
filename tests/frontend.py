@@ -11,6 +11,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
 def main():
     smtp_only=os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')=='1'
+    dialogs_only=os.getenv('ORIGINPILOT_TEST_DIALOGS_ONLY')=='1'
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
     base=f'http://127.0.0.1:{server.server_port}';sites=[];events=[];unavailable=[];state={'init':False,'auth':False,'environment_database':os.getenv('TEST_ENV_DB')};saved=[];errors=[];smtp={'enabled':False,'host':'','port':587,'security':'starttls','username':'','sender':'','recipients':[],'event_types':['origin_down','public_down'],'window_seconds':60};smtp_test=[];smtp_saved=[];feature_names='monitor simulation automatic ddns public_monitor origin_groups manual_checks cloud_verify discovery reports notifications accounts registration'.split();environment={k:True for k in feature_names};configured=environment.copy();environment['registration']=False
     def features():
@@ -54,8 +55,9 @@ def main():
             elif not reqdata.get('scope'):res={'kind':'scopes','items':[{'id':'zone-demo','name':'Example zone'}],'groups':[],'next':None,'group_next':None}
             else:res={'kind':'domains','items':[{'domain':'group.example.com','zone_id':'zone-demo','record_id':'','cname':'cdn.example.net','status':'online','origin_type':'ORIGIN_GROUP','origin':'origin-primary'}],'groups':[{'id':'origin-primary','name':'Primary cluster','members':[{'target':'192.0.2.10','weight':100},{'target':'192.0.2.11','weight':0}],'host_header':''},{'id':'origin-backup','name':'Backup cluster','members':[{'target':'192.0.2.20','weight':50},{'target':'192.0.2.21','weight':50}],'host_header':''}],'next':None,'group_next':None}
         elif path=='/overview/updates':return route.fulfill(status=200, content_type='text/event-stream', body=': offline fixture\n\n')
+        elif path=='/accounts':res={'accounts':[],'max_users':4,'registration_enabled':False}
         elif path=='/overview':
-            res={'sites':sites,'unavailable_sites':unavailable,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective']}
+            res={'sites':sites,'unavailable_sites':unavailable,'metrics':[],'events':events,'database':'postgresql','environment_database':bool(state['environment_database']),'retention_days':30,'features':features()['effective'],'is_admin':state.get('is_admin',True)}
             if wall_anchor is not None:res['as_of']=wall_anchor
         elif path=='/sites' and method=='POST':
             cfg=req.post_data_json;saved.append(cfg);now=int(time.time());p=cfg['origins'][0]['id'] if cfg['origins'] else None;health={};assert len({o['id'] for o in cfg['origins']})==len(cfg['origins'])
@@ -194,6 +196,101 @@ def main():
         expect(history).not_to_be_visible()
         history_fixture.clear()
 
+    def verify_dialog_names(page):
+        for provider,mode in [('edgeone','monitor'),('standalone','monitor'),('cloudflare_dns','ddns')]:
+            cfg=page.evaluate('newConfig()')
+            domain=provider+'.fixture.invalid'
+            cfg.update(name=provider,website=provider,domain=domain,provider=provider,mode=mode,public_url=f'https://{domain}/')
+            if provider=='standalone':cfg['origins']=cfg['origins'][:1]
+            if mode=='ddns':cfg.update(ddns=page.evaluate('newDdns()'),origins=[])
+            for origin in cfg['origins']:origin.update(target=domain,health_url=cfg['public_url'])
+            sample={'ts':int(time.time()),'ok':True,'eligible':False,'detail':'HTTP 200','latency':30,'conditions':[False]}
+            health={o['id']:{'status':'healthy','successes':3,'failures':0,'last':sample} for o in cfg['origins']}
+            sites.append({'id':'dialog-'+provider,'config':cfg,'has_credentials':False,
+                          'runtime':{'status':'primary','last_cycle':sample['ts'],'health':health}})
+        page.evaluate('refresh()')
+        def name(title):
+            dialog=page.get_by_role('dialog',name=title,exact=True)
+            expect(dialog).to_be_visible()
+            expect(dialog.locator('.dialog-head h2')).to_have_text(title)
+            expect(dialog.locator('[id=modal-title]')).to_have_count(1)
+        def open_with_key(selector,title):
+            trigger=page.locator(selector)
+            trigger.focus()
+            page.keyboard.press('Enter')
+            name(title)
+            return trigger
+        def close_with_key(trigger,restore_focus=True):
+            # The close event clears application editor state; await it before reopening.
+            page.evaluate("""()=>{window.dialogFixtureClosed=false;document.querySelector('#modal')
+                .addEventListener('close',()=>{window.dialogFixtureClosed=true},{once:true});}""")
+            page.keyboard.press('Escape')
+            page.wait_for_function('window.dialogFixtureClosed === true')
+            expect(page.get_by_role('dialog')).to_have_count(0)
+            if restore_focus:expect(trigger).to_be_focused()
+        def check(selector,title,restore_focus=True):
+            trigger=open_with_key(selector,title)
+            close_with_key(trigger,restore_focus)
+        for width,height in [(320,720),(390,844),(1440,1000)]:
+            page.set_viewport_size({'width':width,'height':height})
+            for selector,title in [
+                ('button[data-action=edit][data-id=dialog-edgeone]','编辑站点'),
+                ('button[data-action=edit][data-id=dialog-standalone]','纯监视 · standalone.fixture.invalid'),
+                ('button[data-action=edit][data-id=dialog-cloudflare_dns]','编辑 DDNS'),
+                ('button[data-action=clone][data-id=dialog-edgeone]','添加站点'),
+                ('button[data-action=history-events]','事件历史'),
+            ]:
+                check(selector,title)
+            trigger=open_with_key('button[data-action=new]','添加站点')
+            page.locator('#editor [name=mode]').select_option('ddns')
+            name('添加 DDNS')
+            close_with_key(trigger)
+            for selector,title,path,loaded in [
+                ('button[data-action=settings]','系统设置','/api/features','#settings'),
+                ('button[data-action=account]','用户管理','/api/accounts','#account-content'),
+            ]:
+                page.evaluate("""path=>{
+                    const original=window.fetch;
+                    window.fetch=async (url,...args)=>{
+                        if(url===path){
+                            window.fetch=original;
+                            await new Promise(resolve=>{window.releaseDialogFixture=resolve;});
+                        }
+                        return original(url,...args);
+                    };
+                }""",path)
+                trigger=open_with_key(selector,title)
+                page.wait_for_function('typeof window.releaseDialogFixture === "function"')
+                expect(page.locator(loaded)).to_have_count(0)
+                page.evaluate('()=>{window.releaseDialogFixture();delete window.releaseDialogFixture}')
+                expect(page.locator(loaded)).to_be_visible()
+                name(title)
+                close_with_key(trigger)
+            state['is_admin']=False
+            page.evaluate('refresh()')
+            expect(page.locator('button[data-action=account]')).to_have_text('账户设置')
+            trigger=open_with_key('button[data-action=account]','账户设置')
+            expect(page.locator('#change-password')).to_be_visible()
+            close_with_key(trigger)
+            state['is_admin']=True
+            page.evaluate('refresh()')
+            expect(page.locator('button[data-action=account]')).to_have_text('用户管理')
+            page.locator('button[data-action=view][data-id=dialog-edgeone]').click()
+            for selector,title in [
+                ('button[data-action=report-dates]','报告时间范围'),
+                ('button[data-action=history-site-events]','站点事件历史'),
+                ('button[data-action=history-probes]','源站检查记录'),
+                ('button[data-action=probe]','独立源站检查结果'),
+            ]:
+                # The async probe disables its trigger before opening the result.
+                check(selector,title,restore_focus=selector!='button[data-action=probe]')
+            page.locator('button[data-action=back]').click()
+            expect(page.get_by_role('heading',name='源站运行总览',exact=True)).to_be_visible()
+        sites.clear()
+        page.evaluate('refresh()')
+        expect(page.locator('.site')).to_have_count(0)
+        print('Named dialogs and existing synchronous Escape focus return passed at 320/390/1440 px',flush=True)
+
     def smtp_flow(page):
         page.get_by_role('button',name='设置',exact=True).click();expect(page.get_by_role('heading',name='SMTP 邮件通知')).to_be_visible();mail=page.locator('#smtp-form')
         retention=page.locator('#settings [name=days]');feature=page.locator('#feature-form [name=feature][value=manual_checks]')
@@ -217,8 +314,10 @@ def main():
     with sync_playwright() as p:
         exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
         browser=p.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'])
-        if not smtp_only:verify_theme(browser, base, os.getenv('THEME_SCREENSHOT_DIR'))
+        if not smtp_only and not dialogs_only:verify_theme(browser, base, os.getenv('THEME_SCREENSHOT_DIR'))
         page=browser.new_page(viewport={'width':1440,'height':1000});page.on('pageerror',lambda e:errors.append(str(e)))
+        dialog_network=[]
+        if dialogs_only:page.route('**/*',lambda route:(dialog_network.append(route.request.resource_type),route.abort()))
         # Run an isolated page with local source and a fixture fetch implementation.
         # No navigation or actual network request is required.
         page.set_content('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div><dialog id="modal"></dialog><div id="toast"></div></body></html>')
@@ -245,6 +344,11 @@ def main():
         if smtp_only:
             smtp_flow(page);assert not errors,errors;browser.close();server.shutdown()
             print('SMTP-only browser fixture passed: retained drafts, no password refill, focused 422')
+            return
+        verify_dialog_names(page)
+        if dialogs_only:
+            assert not errors and not dialog_network,(errors,dialog_network)
+            browser.close();server.shutdown()
             return
         page.get_by_role('button',name='＋ 添加站点').click();form=page.locator('#editor');form.locator('input[name=name]').first.fill('Production web');form.locator('input[name=website]').fill('Production website');form.locator('input[name=domain]').fill('www.example.com');form.locator('[name=provider]').select_option('esa');form.locator('[name=record_id]').fill('123456');form.locator('[name=region]').select_option('ap-southeast-1');form.locator('[name=public_url]').fill('https://www.example.com/health');form.locator('[name=public_target]').fill('esa.example.net');form.get_by_role('button',name='＋ 添加备用源站').click();
         for i in range(3):
@@ -781,7 +885,7 @@ def main():
     server.shutdown();print('Chromium UI: initialization, eight CDN and four DNS providers, cloud resource discovery, native group editing, SMTP settings, two website groups, clone, filter, AND conditions, pause/resume, independent check, CSV export, charts and mobile layout passed')
 if __name__=='__main__':
     main()
-    if os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')!='1':
+    if os.getenv('ORIGINPILOT_TEST_SMTP_ONLY')!='1' and os.getenv('ORIGINPILOT_TEST_DIALOGS_ONLY')!='1':
         from ddns_frontend import main as test_ddns_frontend
         test_ddns_frontend()
         from history_window_frontend import main as test_history_windows
