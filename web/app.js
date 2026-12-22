@@ -513,7 +513,7 @@ function showHistory(s,checks=false){
         (!s?'<label>站点<select name="site">'+options({'':'全部站点',...siteOptions},'')+'</select></label><label>云平台<select name="provider">'+options({'':'全部供应商',...providers},'')+'</select></label>':'')+
         '<label>事件类型<select name="kind">'+options({'':'全部类型',...eventNames},'')+'</select></label>';
     modal.innerHTML='<div class="dialog-head"><h2 id="modal-title">'+(checks?'源站检查记录':s?'站点事件历史':'事件历史')+'</h2><button type="button" data-action="close">关闭</button></div><form class="origin-editor history-query"><div class="filterbar">'+dateFields(s?selectedReportWindow(s):null)+controls+
-        '<label>顺序<select name="order"><option value="newest">最新优先</option><option value="oldest">最早优先</option></select></label></div><p class="error" role="alert"></p><div class="row"><button class="primary">查询</button><button type="button" class="history-export" disabled>导出本页</button><button type="button" class="history-next" disabled>下一页</button></div></form><p class="muted history-summary" aria-live="polite"></p><div class="history-table"></div>';
+        '<label>顺序<select name="order"><option value="newest">最新优先</option><option value="oldest">最早优先</option></select></label></div><p class="error" role="alert"></p><div class="row"><button class="primary">查询</button><button type="button" class="history-export" disabled>导出本页</button><button type="button" class="history-next" disabled>下一页</button></div></form><p class="muted history-summary" aria-live="polite" tabindex="-1"></p><div class="history-table"></div>';
     const form=modal.querySelector('form'),summary=modal.querySelector('.history-summary'),table=modal.querySelector('.history-table'),next=form.querySelector('.history-next'),exporter=form.querySelector('.history-export');
     rememberDateFields(form);
     const path=checks?'/sites/'+encodeURIComponent(s.id)+'/history/checks':'/history/events';
@@ -537,8 +537,11 @@ function showHistory(s,checks=false){
     async function fetchPage(cursor){
         if(!criteria)return;
         request?.abort();const thisRequest=new AbortController();request=thisRequest;
-        next.disabled=true;exporter.disabled=true;setError(form,null);
+        const followFocus=!!cursor&&document.activeElement===next;
         summary.textContent='正在查询历史记录…';
+        if(followFocus)summary.focus({preventScroll:true});
+        next.disabled=true;exporter.disabled=true;setError(form,null);
+        const restoreNext=()=>{if(followFocus&&document.activeElement===summary&&!next.disabled)next.focus({preventScroll:true})};
         try{
             const query=new URLSearchParams(criteria);
             if(cursor){query.set('cursor_ts',String(cursor.ts));query.set('cursor_key',cursor.key)}else query.set('count','true');
@@ -548,12 +551,14 @@ function showHistory(s,checks=false){
             table.innerHTML=render(result.rows);
             summary.textContent=pageSummary(result);
             next.textContent='下一页';next.disabled=!result.next;exporter.disabled=!result.rows.length;
+            restoreNext();
         }catch(error){
             if(error.name==='AbortError'||!modal.open||!form.isConnected||request!==thisRequest)return;
             setError(form,error);
             if(cursor&&last?.next===cursor){
                 summary.textContent=pageSummary(last)+' · 下一页读取失败，仍显示本页';
                 next.textContent='重试下一页';next.disabled=false;exporter.disabled=!last.rows.length;
+                restoreNext();
             }else{summary.textContent='';table.replaceChildren();}
         }
     }
