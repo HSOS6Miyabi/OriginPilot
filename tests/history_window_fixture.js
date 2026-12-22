@@ -34,7 +34,7 @@
       if(state.failNextHistory){state.failNextHistory=false;return new Response(JSON.stringify({error:'fixture history continuation failed'}),{status:503,headers:{'content-type':'application/json'}});}
       const site=q.site||'ordinary',rows=path.endsWith('/checks')?[{origin_id:origin.id,ts:from,ok:false,eligible:true,status_code:503,latency:50,detail:'合成检查'}]:[event(site,from,'left',state.exerciseEditedFilters?'window-'+from:'合成范围起点'),event(site,until-1,'right','合成范围末秒')];
       if(state.emptyHistory)return response({window:{from,until},rows:[],total:0,next:null});
-      return response({window:{from,until},rows,total:rows.length,next:state.exerciseEditedFilters?{ts:until-1,key:'next'}:null});
+      return response({window:{from,until},rows,total:rows.length,next:state.exerciseEditedFilters&&!state.keyboardLastPage?{ts:until-1,key:'next'}:null});
     }
     state.unexpected.push({path,method});throw Error('unexpected synthetic route');
   };
@@ -126,6 +126,21 @@
     const r=state.reports.at(-1);
     assert(r.from===1741503599&&r.until===1741503601&&state.histories.length===before.histories,'valid seconds across clock change were altered');
     return {rejected:4,validQueries:2,emptyHistory:1,unexpected:state.unexpected.length};
+  };
+  window.historyKeyboardFixture={
+    async prepare(){
+      close();click('[data-action=back]');
+      await wait(()=>document.querySelector('[data-action=history-events]'),'overview missing for keyboard history');
+      state.exerciseEditedFilters=true;state.emptyHistory=false;state.histories.length=0;state.exports.length=0;
+      openHistory('history-events');select('#modal [name=site]','ordinary');select('#modal [name=provider]','edgeone');
+      select('#modal [name=kind]','origin_down');select('#modal [name=order]','oldest');
+      click('#modal form button.primary');
+      await wait(()=>state.histories.length===1&&!document.querySelector('#modal .history-next').disabled,'initial keyboard history query failed');
+    },
+    hold(outcome){state.hold=true;state.failNextHistory=outcome==='fail';state.keyboardLastPage=outcome==='end';},
+    held(){return !!state.release;},
+    release(){state.release();},
+    requests(){return state.histories.map(h=>h.q);}
   };
   window.runHistoryWindowAcceptance=async()=>{
     await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');

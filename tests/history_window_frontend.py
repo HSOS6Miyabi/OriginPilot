@@ -7,6 +7,51 @@ ROOT = Path(__file__).resolve().parents[1]
 HTML = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="app"></div><dialog id="modal"></dialog><div id="toast"></div></body></html>'
 
 
+def keyboard_history_pagination(page, screenshot=None, width=None):
+    fixture = 'window.historyKeyboardFixture'
+    page.evaluate(f'()=>{fixture}.prepare()')
+    summary = page.locator('#modal .history-summary')
+    advance = page.locator('#modal .history-next')
+    form_order = page.locator('#modal [name=order]')
+    first_query = page.evaluate(f'()=>{fixture}.requests()')[0]
+
+    def advance_with_keyboard(outcome):
+        page.evaluate(f'()=>{fixture}.hold("{outcome}")')
+        page.keyboard.press('Enter')
+        page.wait_for_function(f'()=>{fixture}.held()')
+        assert advance.is_disabled()
+        focused = page.evaluate('()=>document.activeElement.tagName')
+        assert summary.evaluate('node=>document.activeElement===node'), f'{width}px: keyboard focus was lost to {focused} while paging'
+
+    advance.focus()
+    advance_with_keyboard('fail')
+    page.evaluate(f'()=>{fixture}.release()')
+    page.get_by_role('button', name='重试下一页', exact=True).wait_for()
+    assert advance.evaluate('node=>document.activeElement===node'), 'failed page must keep keyboard retry reachable'
+    assert '仍显示本页' in summary.inner_text()
+    if screenshot:
+        page.locator('#modal').screenshot(path=str(screenshot))
+
+    advance_with_keyboard('ok')
+    form_order.focus()
+    page.evaluate(f'()=>{fixture}.release()')
+    page.wait_for_function('()=>!document.querySelector("#modal .history-next").disabled')
+    assert form_order.evaluate('node=>document.activeElement===node'), 'intentional focus move must not be stolen'
+    queries = page.evaluate(f'()=>{fixture}.requests()')
+    assert len(queries) == 3 and queries[1] == queries[2] and queries[1]['cursor_key'] == 'next'
+    assert all(query['from'] == first_query['from'] and query['until'] == first_query['until'] and
+               query['site'] == 'ordinary' and query['provider'] == 'edgeone' and
+               query['kind'] == 'origin_down' and query['order'] == 'oldest' for query in queries)
+
+    advance.focus()
+    advance_with_keyboard('end')
+    page.evaluate(f'()=>{fixture}.release()')
+    page.wait_for_function('()=>document.querySelector("#modal .history-summary").textContent.includes("本页")')
+    assert advance.is_disabled()
+    assert summary.evaluate('node=>document.activeElement===node'), 'last page must keep focus on its result summary'
+    print(f"{width}px keyboard history: focus retained through failure, retry, manual movement and last page", flush=True)
+
+
 def main():
     screenshots = os.getenv('SCREENSHOT_DIR')
     if screenshots:
@@ -42,6 +87,8 @@ def main():
                         assert edits == {'checks': 11, 'requests': 6, 'downloads': 1, 'unexpected': 0}, edits
                         gap = page.evaluate('()=>window.runHistoryLocalGapAcceptance()')
                         assert gap == {'rejected': 4, 'validQueries': 2, 'emptyHistory': 1, 'unexpected': 0}, gap
+                        retry_screenshot = Path(screenshots)/f'history-keyboard-retry-{width}-{theme}.png' if screenshots else None
+                        keyboard_history_pagination(page, retry_screenshot, width)
                         assert not external and not errors, (external, errors)
                     finally:
                         context.close()
