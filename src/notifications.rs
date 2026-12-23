@@ -78,27 +78,51 @@ fn notice(c:&Config,e:&Event)->Notice{
     Notice{event_id:e.id.clone(),site_id:e.site_id.clone(),website:if c.website.is_empty(){c.domain.clone()}else{c.website.clone()},name:c.name.clone(),domain:c.domain.clone(),provider:serde_json::to_value(c.provider).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default(),kind:e.kind.clone(),ts:e.ts,message:e.message.clone(),from:origin_name(c,&e.from_origin),to:origin_name(c,&e.to_origin)}
 }
 pub async fn enqueue(tx:&mut Transaction<'_,Postgres>,site:&str,events:&[Event])->Result<()>{
-    if !crate::features::enabled("notifications"){return Ok(())}
-    let owner:Option<String>=sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(site).fetch_optional(&mut **tx).await?;
-    if owner.as_deref()!=Some("admin"){return Ok(())}
-    let raw:String=sqlx::query_scalar("SELECT config FROM op_notification_settings WHERE id=1").fetch_one(&mut **tx).await?;
-    let settings:Settings=serde_json::from_str(&raw)?;
-    let selected:Vec<_>=events.iter().filter(|e|settings.accepts(&e.kind)).collect();
-    if selected.is_empty(){return Ok(())}
-    let raw:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(site).fetch_one(&mut **tx).await?;
-    let cfg:Config=serde_json::from_str(&raw)?;
-    let queued_at=model::now();
-    for batch in selected.chunks(MAX_BATCH){
-        let sql=format!("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES {} ON CONFLICT(event_id) DO NOTHING",placeholders(batch.len(),4));
-        let mut query=sqlx::query(&sql);
-        for e in batch{
-            query=query.bind(&e.id).bind(queued_at).bind(&e.kind).bind(serde_json::to_string(&notice(&cfg,e))?);
-        }
-        query.execute(&mut **tx).await?;
-    }
-    Ok(())
+    enqueue_impl(tx,site,events,false).await.map(|_|())
 }
-struct Stored{config:Settings,secret:String,last_sent:i64,last_error:String,retry_at:i64,failures:i64}
+
+// Provisional transaction receipts, never a delivery guarantee.
+// No production caller uses this path until a durable consumer is integrated.
+#[allow(dead_code)]
+pub(crate) async fn enqueue_inserted_event_ids(tx:&mut Transaction<'_,Postgres>,site:&str,events:&[Event])->Result<Vec<String>>{
+    enqueue_impl(tx,site,events,true).await
+}
+
+async fn enqueue_impl(tx:&mut Transaction<'_,Postgres>,site:&str,events:&[Event],receipt:bool)->Result<Vec<String>>{
+ if !crate::features::enabled("notifications"){return Ok(Vec::new())}
+ let owner:Option<String>=sqlx::query_scalar("SELECT username FROM op_site_owners WHERE site_id=$1").bind(site).fetch_optional(&mut **tx).await?;
+ if owner.as_deref()!=Some("admin"){return Ok(Vec::new())}
+ let raw:String=sqlx::query_scalar("SELECT config FROM op_notification_settings WHERE id=1").fetch_one(&mut **tx).await?;
+ let settings:Settings=serde_json::from_str(&raw)?;
+ let selected:Vec<_>=events.iter().filter(|e|settings.accepts(&e.kind)).collect();
+ if selected.is_empty(){return Ok(Vec::new())}
+ let raw:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(site).fetch_one(&mut **tx).await?;
+ let cfg:Config=serde_json::from_str(&raw)?;
+ let queued_at=model::now();
+ let mut inserted=Vec::new();
+ for batch in selected.chunks(MAX_BATCH){
+    inserted.extend(insert_notification_batch(tx,batch,&cfg,queued_at,receipt).await?);
+ }
+ Ok(inserted)
+}
+
+async fn insert_notification_batch(tx:&mut Transaction<'_,Postgres>,batch:&[&Event],cfg:&Config,queued_at:i64,receipt:bool)->Result<Vec<String>>{
+ let mut sql=format!("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES {} ON CONFLICT(event_id) DO NOTHING",placeholders(batch.len(),4));
+ if receipt { sql.push_str(" RETURNING event_id"); }
+ let mut query=sqlx::query(&sql);
+ for e in batch{
+    query=query.bind(&e.id).bind(queued_at).bind(&e.kind).bind(serde_json::to_string(&notice(cfg,e))?);
+ }
+ if !receipt {
+    query.execute(&mut **tx).await?;
+    return Ok(Vec::new());
+ }
+ let rows=query.fetch_all(&mut **tx).await?;
+ let mut actual=Vec::with_capacity(rows.len());
+ for row in rows { actual.push(row.try_get::<String,_>("event_id")?); }
+ Ok(actual)
+}
+
 async fn load(db:&Db)->Result<Stored>{
     let r=sqlx::query("SELECT config,secret,last_sent,last_error,retry_at,failures FROM op_notification_settings WHERE id=1").fetch_one(&db.pool).await?;
     Ok(Stored{config:serde_json::from_str(&r.try_get::<String,_>("config")?)?,secret:r.try_get("secret")?,last_sent:r.try_get("last_sent")?,last_error:r.try_get("last_error")?,retry_at:r.try_get("retry_at")?,failures:r.try_get("failures")?})
@@ -439,4 +463,32 @@ async fn postgres_notification_wake_only_after_commit() {
     assert_eq!(event.channel(),"op_notification_wake");
     assert_eq!(event.payload(),"");
     assert!(tokio::time::timeout(Duration::from_millis(150),listener.try_recv()).await.is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn notification_insert_receipts_are_only_new_rows_and_transactional(){
+ let db=crate::db::test_db().await;
+ let cfg=crate::tests::config();
+ let a=Event::new("synthetic-site","origin_down","fixture a");
+ let b=Event::new("synthetic-site","origin_up","fixture b");
+ let c=Event::new("synthetic-site","origin_down","fixture c");
+ let d=Event::new("synthetic-site","origin_up","fixture d");
+ let mut tx=db.pool.begin().await.unwrap();
+ let actual=insert_notification_batch(&mut tx,&[&a,&b],&cfg,1,true).await.unwrap();
+ assert_eq!(actual.len(),2);
+ assert_eq!(actual.into_iter().collect::<BTreeSet<_>>(),BTreeSet::from([a.id.clone(),b.id.clone()]));
+ let actual=insert_notification_batch(&mut tx,&[&a,&c],&cfg,1,true).await.unwrap();
+ assert_eq!(actual,vec![c.id.clone()]);
+ assert!(insert_notification_batch(&mut tx,&[&a],&cfg,1,true).await.unwrap().is_empty());
+ assert!(insert_notification_batch(&mut tx,&[&d],&cfg,1,false).await.unwrap().is_empty());
+ for e in [&a,&b,&c,&d]{
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&e.id).fetch_one(&mut *tx).await.unwrap();
+    assert!(exists);
+ }
+ tx.rollback().await.unwrap();
+ for e in [&a,&b,&c,&d]{
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&e.id).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+ }
 }
