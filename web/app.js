@@ -369,14 +369,22 @@ function failureLines(s){
  }
  return lines.join('');
 }
+function historyLocalOffset(instant){
+ // Offset belongs to the represented instant, not the time now.
+ const offset=-instant.getTimezoneOffset(),absolute=Math.abs(offset);
+ const pad=n=>String(n).padStart(2,'0');
+ return 'UTC'+(offset<0?'-':'+')+pad(Math.floor(absolute/60))+':'+pad(absolute%60);
+}
 function historyRecordTime(t){
  const instant=new Date(t*1000);
  if(!t||!Number.isFinite(instant.getTime()))return '—';
- // Calculate the browser's local offset at this record, not at the current time.
- const offset=-instant.getTimezoneOffset(),absolute=Math.abs(offset);
- const pad=n=>String(n).padStart(2,'0');
- const zone='UTC'+(offset<0?'-':'+')+pad(Math.floor(absolute/60))+':'+pad(absolute%60);
- return '<time datetime="'+instant.toISOString()+'">'+esc(date(t))+' <small class="history-record-offset">'+zone+'</small></time>';
+ return '<time datetime="'+instant.toISOString()+'">'+esc(date(t))+' <small class="history-record-offset">'+historyLocalOffset(instant)+'</small></time>';
+}
+function historyRangeBound(t){
+ if((typeof t!=='number'&&typeof t!=='string')||t===''||!Number.isSafeInteger(Number(t)))return '—';
+ const instant=new Date(Number(t)*1000);
+ if(!Number.isFinite(instant.getTime()))return '—';
+ return instant.toLocaleString('zh-CN',{hour12:false})+' '+historyLocalOffset(instant);
 }
 function failedChecks(report,s,ids){
  const rows=(report.failures||[]).filter(x=>s.config.provider!=='standalone'||(hasFeature('public_monitor')?x.origin_id==='@public':x.origin_id!=='@public'));
@@ -561,14 +569,15 @@ function showHistory(s,checks=false){
         (!s?'<label>站点<select name="site">'+options({'':'全部站点',...siteOptions},'')+'</select></label><label>云平台<select name="provider">'+options({'':'全部供应商',...providers},'')+'</select></label>':'')+
         '<label>事件类型<select name="kind">'+options({'':'全部类型',...eventNames},'')+'</select></label>';
     modal.innerHTML='<div class="dialog-head"><h2 id="modal-title">'+(checks?'源站检查记录':s?'站点事件历史':'事件历史')+'</h2><button type="button" data-action="close">关闭</button></div><form class="origin-editor history-query"><div class="filterbar">'+dateFields(s?selectedReportWindow(s):null)+controls+
-        '<label>顺序<select name="order"><option value="newest">最新优先</option><option value="oldest">最早优先</option></select></label></div><p class="error" role="alert"></p><div class="row"><button class="primary">查询</button><button type="button" class="history-export" disabled>导出本页</button><button type="button" class="history-next" disabled>下一页</button></div></form><p class="muted history-summary" aria-live="polite" tabindex="-1"></p><div class="history-table"></div>';
-    const form=modal.querySelector('form'),summary=modal.querySelector('.history-summary'),table=modal.querySelector('.history-table'),next=form.querySelector('.history-next'),exporter=form.querySelector('.history-export');
+        '<label>顺序<select name="order"><option value="newest">最新优先</option><option value="oldest">最早优先</option></select></label></div><p class="error" role="alert"></p><div class="row"><button class="primary">查询</button><button type="button" class="history-export" disabled>导出本页</button><button type="button" class="history-prev" disabled>上一页</button><button type="button" class="history-next" disabled>下一页</button></div></form><p class="muted history-summary" aria-live="polite" tabindex="-1"></p><div class="history-table"></div>';
+    const form=modal.querySelector('form'),summary=modal.querySelector('.history-summary'),table=modal.querySelector('.history-table'),prev=form.querySelector('.history-prev'),next=form.querySelector('.history-next'),exporter=form.querySelector('.history-export');
     rememberDateFields(form);
     const path=checks?'/sites/'+encodeURIComponent(s.id)+'/history/checks':'/history/events';
-    let last=null,criteria=null,total=null,request=null;
+    let last=null,criteria=null,total=null,request=null,pageIndex=0,pageStarts=[null];
     function invalidateHistoryCriteria(message){
-        request?.abort();request=null;criteria=null;last=null;total=null;
-        next.disabled=true;next.textContent='下一页';exporter.disabled=true;setError(form,null);summary.textContent=message;
+        request?.abort();request=null;criteria=null;last=null;total=null;pageIndex=0;pageStarts=[null];
+        prev.disabled=true;prev.textContent='上一页';next.disabled=true;next.textContent='下一页';exporter.disabled=true;
+        setError(form,null);summary.textContent=message;
     }
     const edited=()=>invalidateHistoryCriteria('筛选条件已调整，旧结果仅供参考，请重新查询');
     form.addEventListener('input',edited);form.addEventListener('change',edited);
@@ -581,32 +590,37 @@ function showHistory(s,checks=false){
         return '<div class="table"><table><thead><tr><th>时间</th><th>源站</th><th>结果</th><th>HTTP</th><th>耗时</th><th>说明</th></tr></thead><tbody>'+
           rows.map(r=>'<tr><td>'+historyRecordTime(r.ts)+'</td><td>'+esc(sourceNames[r.origin_id]||r.origin_id)+'</td><td>'+esc(resultLabel(r))+'</td><td>'+esc(r.status_code||'—')+'</td><td>'+fmt(r.latency)+'</td><td class="wrap">'+esc(r.detail)+'</td></tr>').join('')+'</tbody></table></div>';
     }
-    const pageSummary=result=>'符合条件 '+(total??'—')+' 条，本页 '+result.rows.length+' 条 · '+date(result.window.from)+' 至 '+date(result.window.until)+'（不含）';
-    async function fetchPage(cursor){
+    const pageSummary=result=>'第 '+(pageIndex+1)+' 页 · 符合条件 '+(total??'—')+' 条，本页 '+result.rows.length+' 条 · '+historyRangeBound(result.window.from)+' 至 '+historyRangeBound(result.window.until)+'（不含）';
+    async function fetchPage(cursor,targetIndex=0,direction=0){
         if(!criteria)return;
         request?.abort();const thisRequest=new AbortController();request=thisRequest;
-        const followFocus=!!cursor&&document.activeElement===next;
+        const trigger=direction<0?prev:direction>0?next:null;
+        const followFocus=trigger&&document.activeElement===trigger;
         summary.textContent='正在查询历史记录…';
         if(followFocus)summary.focus({preventScroll:true});
-        next.disabled=true;exporter.disabled=true;setError(form,null);
-        const restoreNext=()=>{if(followFocus&&document.activeElement===summary&&!next.disabled)next.focus({preventScroll:true})};
+        prev.disabled=true;prev.textContent='上一页';next.disabled=true;next.textContent='下一页';
+        exporter.disabled=true;setError(form,null);
+        const restoreTrigger=()=>{if(followFocus&&document.activeElement===summary&&!trigger.disabled)trigger.focus({preventScroll:true})};
         try{
             const query=new URLSearchParams(criteria);
             if(cursor){query.set('cursor_ts',String(cursor.ts));query.set('cursor_key',cursor.key)}else query.set('count','true');
             const result=await api(path+'?'+query.toString(),'GET',undefined,thisRequest.signal);
             if(!modal.open||!form.isConnected||request!==thisRequest)return;
-            last=result; if(result.total!==null)total=result.total;
+            if(direction>0){pageStarts.length=targetIndex;pageStarts.push(cursor);}
+            pageIndex=targetIndex;last=result; if(result.total!==null)total=result.total;
             table.innerHTML=render(result.rows);
             summary.textContent=pageSummary(result);
-            next.textContent='下一页';next.disabled=!result.next;exporter.disabled=!result.rows.length;
-            restoreNext();
+            prev.disabled=pageIndex===0;next.disabled=!result.next;exporter.disabled=!result.rows.length;
+            restoreTrigger();
         }catch(error){
             if(error.name==='AbortError'||!modal.open||!form.isConnected||request!==thisRequest)return;
             setError(form,error);
-            if(cursor&&last?.next===cursor){
-                summary.textContent=pageSummary(last)+' · 下一页读取失败，仍显示本页';
-                next.textContent='重试下一页';next.disabled=false;exporter.disabled=!last.rows.length;
-                restoreNext();
+            if(direction&&last){
+                const label=direction<0?'上一页':'下一页';
+                summary.textContent=pageSummary(last)+' · '+label+'读取失败，仍显示本页';
+                prev.disabled=pageIndex===0;next.disabled=!last.next;exporter.disabled=!last.rows.length;
+                trigger.textContent='重试'+label;
+                restoreTrigger();
             }else{summary.textContent='';table.replaceChildren();}
         }
     }
@@ -616,7 +630,8 @@ function showHistory(s,checks=false){
         if(s&&!checks)criteria.site=s.id;
         fetchPage(null);
     }catch(error){invalidateHistoryCriteria('筛选条件无效，旧结果仅供参考，请修正后重新查询');setError(form,error)}};
-    next.onclick=()=>{if(last?.next)fetchPage(last.next)};
+    prev.onclick=()=>{if(!prev.disabled&&last&&pageIndex>0)fetchPage(pageStarts[pageIndex-1],pageIndex-1,-1)};
+    next.onclick=()=>{if(!next.disabled&&last?.next)fetchPage(last.next,pageIndex+1,1)};
     exporter.onclick=()=>{if(!last)return;const stamp=t=>new Date(t*1000).toISOString();
         if(checks)historyCsv('originpilot-checks-page.csv',[['时间','源站','结果','HTTP','耗时(ms)','说明'],...last.rows.map(r=>[stamp(r.ts),sourceNames[r.origin_id]||r.origin_id,resultLabel(r),r.status_code||'',r.latency,r.detail])]);
         else historyCsv('originpilot-events-page.csv',[['时间','站点','类型','说明','原值','目标值'],...last.rows.map(r=>[stamp(r.ts),siteOptions[r.site_id]||r.site_id,eventName(r.kind),r.message,r.from_origin,r.to_origin])]);
