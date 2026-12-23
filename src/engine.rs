@@ -647,6 +647,25 @@ struct Cycles {
     inflight:HashMap<tokio::task::Id,String>,
     launched:HashMap<String,LaunchTimes>,
 }
+// A cycle can fail at a database boundary, during a task, or elsewhere.
+// Do not emit raw error text or site identifiers from this scheduler boundary.
+fn cycle_log_fields(error:&anyhow::Error)->(&'static str,Option<String>){
+    if let Some(db_error)=error.downcast_ref::<sqlx::Error>(){
+        crate::db::database_log_fields(db_error)
+    }else if let Some(task)=error.downcast_ref::<tokio::task::JoinError>(){
+        (if task.is_cancelled(){"task_cancelled"}else if task.is_panic(){"task_panicked"}else{"task_failure"},None)
+    }else{("cycle_operation",None)}
+}
+
+#[cfg(test)]
+#[test]
+fn cycle_log_fields_do_not_emit_unstructured_details(){
+    let db=anyhow::Error::new(sqlx::Error::Protocol("SYNTHETIC_SENTINEL_ONLY".into())).context("fixture database boundary");
+    assert_eq!(cycle_log_fields(&db),("connection_or_driver",None));
+    let ordinary=anyhow::anyhow!("SYNTHETIC_SENTINEL_ONLY ordinary cycle");
+    assert_eq!(cycle_log_fields(&ordinary),("cycle_operation",None));
+}
+
 impl Cycles {
     fn finish(&mut self) -> bool {
         let mut failed=false;
@@ -659,7 +678,7 @@ impl Cycles {
             match result {
                 // A successful cycle persisted its timestamps. A later edit or resume can reset them.
                 Ok(())=>{self.launched.remove(&id);}
-                Err(error)=>{failed=true;tracing::warn!(site=%id,%error,"monitor cycle failed");}
+                Err(error)=>{failed=true;let(category,sqlstate)=cycle_log_fields(&error);tracing::warn!(category,sqlstate=?sqlstate,"monitor cycle failed");}
             }
         }
         failed
