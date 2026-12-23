@@ -57,8 +57,8 @@ impl App {
 }
 #[derive(Debug)]
 struct ApiError(StatusCode,String);
-impl From<anyhow::Error> for ApiError {fn from(e:anyhow::Error)->Self { if let Some(sql)=e.downcast_ref::<sqlx::Error>(){if sql.as_database_error().is_some_and(|d|d.is_unique_violation()){return Self(StatusCode::CONFLICT,"云资源已由一个站点管理".into());}tracing::warn!(error=%sql,"database operation failed");return Self(StatusCode::INTERNAL_SERVER_ERROR,"数据库操作失败".into());}Self(StatusCode::BAD_REQUEST,e.to_string()) }}
-impl From<sqlx::Error> for ApiError {fn from(e:sqlx::Error)->Self {tracing::warn!(error=%e,"database operation failed");Self(StatusCode::INTERNAL_SERVER_ERROR,"数据库操作失败".into())}}
+impl From<anyhow::Error> for ApiError {fn from(e:anyhow::Error)->Self { if let Some(sql)=e.downcast_ref::<sqlx::Error>(){if sql.as_database_error().is_some_and(|d|d.is_unique_violation()){return Self(StatusCode::CONFLICT,"云资源已由一个站点管理".into());}let(category,sqlstate)=db::database_log_fields(sql);tracing::warn!(category,sqlstate=?sqlstate,"database operation failed");return Self(StatusCode::INTERNAL_SERVER_ERROR,"数据库操作失败".into());}Self(StatusCode::BAD_REQUEST,e.to_string()) }}
+impl From<sqlx::Error> for ApiError {fn from(e:sqlx::Error)->Self {let(category,sqlstate)=db::database_log_fields(&e);tracing::warn!(category,sqlstate=?sqlstate,"database operation failed");Self(StatusCode::INTERNAL_SERVER_ERROR,"数据库操作失败".into())}}
 impl IntoResponse for ApiError {fn into_response(self)->Response{(self.0,Json(json!({"error":self.1}))).into_response()}}
 type Api<T=Value>=Result<Json<T>,ApiError>;
 fn token()->String{let mut b=[0u8;32];OsRng.fill_bytes(&mut b);hex::encode(b)}
