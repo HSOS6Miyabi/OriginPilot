@@ -133,6 +133,16 @@ fn decode_persisted(config:&str,runtime:&str)->std::result::Result<(Config,Runti
     }
     Ok((config,rt))
 }
+fn schedule_skip_index(reason:&str)->usize{
+    match reason{"unknown_provider"=>0,"invalid_config"=>1,"invalid_runtime"=>2,_=>3}
+}
+#[cfg(test)]
+#[test]
+fn schedule_skip_counts_fixed_categories(){
+    let mut counts=[0u64;4];
+    for reason in ["unknown_provider","invalid_config","invalid_runtime","invalid_config","other"]{counts[schedule_skip_index(reason)]+=1;}
+    assert_eq!(counts,[1,2,1,1]);
+}
 fn unavailable_site(id:String,config:&str,reason:&'static str)->UnavailableSite{
     let raw=serde_json::from_str::<serde_json::Value>(config).ok();
     let name=raw.as_ref().and_then(|v|v.get("name")).and_then(|v|v.as_str())
@@ -153,10 +163,51 @@ fn decode_site(row: &PgRow) -> Result<(Site, String)> {
 fn event_row(r: &PgRow) -> Result<Event> {
     Ok(Event { id: r.try_get("id")?, site_id: r.try_get("site_id")?, ts: r.try_get("ts")?, kind: r.try_get("kind")?, message: r.try_get("message")?, from_origin: r.try_get("from_origin")?, to_origin: r.try_get("to_origin")?, request_id: r.try_get("request_id")? })
 }
+// Never log SQLx Display/Debug text at a database boundary. Driver or server
+// details can contain connection parameters or values. Keep fixed categories
+// and a syntactically constrained SQLSTATE for diagnosis.
+fn safe_sqlstate(code:Option<&str>)->Option<String>{
+    code.filter(|s|s.len()==5&&s.bytes().all(|b|b.is_ascii_digit()||b.is_ascii_uppercase())).map(str::to_owned)
+}
+pub fn database_log_fields(error:&sqlx::Error)->(&'static str,Option<String>){
+    if let Some(db)=error.as_database_error(){
+        let code=db.code();
+        ("database",safe_sqlstate(code.as_deref()))
+    }else{("connection_or_driver",None)}
+}
+pub fn database_anyhow_log_fields(error:&anyhow::Error)->(&'static str,Option<String>){
+    error.downcast_ref::<sqlx::Error>().map(database_log_fields).unwrap_or(("database_operation",None))
+}
+#[cfg(test)]
+#[test]
+fn database_log_code_never_accepts_unstructured_detail(){
+    assert_eq!(safe_sqlstate(Some("28P01")).as_deref(),Some("28P01"));
+    assert_eq!(safe_sqlstate(Some("3D000")).as_deref(),Some("3D000"));
+    assert_eq!(safe_sqlstate(Some("postgres://fixture:FAKE_SENTINEL@localhost/db")),None);
+    assert_eq!(safe_sqlstate(Some("28P01 FAKE_SENTINEL")),None);
+    assert_eq!(safe_sqlstate(Some("a0000")),None);
+    assert_eq!(safe_sqlstate(None),None);
+}
 pub fn require_postgres_url(url:&str)->Result<()> {
     ensure!(url.starts_with("postgres://") || url.starts_with("postgresql://"),
         "数据库连接地址必须使用 postgres: 或 postgresql:，并预装 TimescaleDB");
     Ok(())
+}
+fn prune_reclaim_sql(checks:u64,events:u64)->Option<&'static str>{
+    match (checks>0,events>0){
+        (true,true)=>Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events"),
+        (true,false)=>Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks"),
+        (false,true)=>Some("VACUUM (ANALYZE, SKIP_LOCKED) op_events"),
+        (false,false)=>None,
+    }
+}
+#[cfg(test)]
+#[test]
+fn prune_reclaim_only_after_deleted_rows(){
+    assert_eq!(prune_reclaim_sql(0,0),None);
+    assert_eq!(prune_reclaim_sql(1,0),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks"));
+    assert_eq!(prune_reclaim_sql(0,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_events"));
+    assert_eq!(prune_reclaim_sql(1,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events"));
 }
 const SCHEMA_VERSION:i64=9;
 
@@ -331,7 +382,7 @@ impl Db {
                 Ok::<(),sqlx::Error>(())
             }.await;
             self.schedule_listener_state(false).await;
-            if let Err(error)=result{tracing::warn!(error=%error,"schedule change listener interrupted");}
+            if let Err(error)=result{let(category,sqlstate)=database_log_fields(&error);tracing::warn!(category,sqlstate=?sqlstate,"schedule change listener interrupted");}
             tokio::time::sleep(delay).await;
             delay=(delay*2).min(Duration::from_secs(15));
         }
@@ -354,6 +405,7 @@ impl Db {
             // Decode each cached configuration once at snapshot reload. A
             // corrupt/unknown row is not a database-wide scheduler failure.
             // One PostgreSQL MVCC snapshot reads site configuration, runtime, owner and authorization.
+            let mut skipped=[0u64;4];
             let result:Result<HashMap<String,Schedule>>=async{
             let rows=sqlx::query("SELECT s.id,s.updated_at,s.config,s.runtime,o.username,
                 COALESCE(a.enabled,false) OR o.username='admin' AS owner_enabled
@@ -362,7 +414,10 @@ impl Db {
             let mut sites=HashMap::with_capacity(rows.len());
             for r in rows {
                 let id:String=r.try_get("id")?;
-                let Ok((cfg,rt))=decode_persisted(r.try_get("config")?,r.try_get("runtime")?) else{continue};
+                let (cfg,rt)=match decode_persisted(r.try_get("config")?,r.try_get("runtime")?){
+                    Ok(value)=>value,
+                    Err(reason)=>{let count=&mut skipped[schedule_skip_index(reason)];*count=count.saturating_add(1);continue;}
+                };
                 sites.insert(id.clone(),Schedule {
                     id,owner:r.try_get("username")?,owner_enabled:r.try_get("owner_enabled")?,
                     updated_at:r.try_get("updated_at")?,enabled:cfg.enabled,interval:cfg.interval,mode:cfg.mode,origin_mode:cfg.origin_mode,
@@ -383,7 +438,11 @@ impl Db {
             };
             state.clear_retry();
             let results=sites.values().cloned().collect();
+            let decoded_sites=sites.len();
             state.sites=Some(sites);
+            if skipped.iter().any(|&n|n>0){
+                tracing::warn!(decoded_sites,unknown_provider=skipped[0],invalid_config=skipped[1],invalid_runtime=skipped[2],other=skipped[3],"scheduler skipped unavailable site records");
+            }
             return Ok(Some(results));
         }
         // Active mutations prevented a consistent publish; don't launch from an older snapshot.
@@ -683,6 +742,8 @@ impl Db {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    // Keep existing retention and bounded row deletion; only the manual
+    // reclaim target changes. PostgreSQL autovacuum remains enabled.
     pub async fn prune(&self) -> Result<()> {
         let cutoff=now()-self.retention().await?*86400;
         let (checks,events)={
@@ -697,8 +758,10 @@ impl Db {
         let checks=self.prune_rows(checks,cutoff).await?;
         let events=self.prune_rows(events,cutoff).await?;
         if checks>0 || events>0 { tracing::info!(checks,events,"expired monitoring history deleted"); }
-        sqlx::raw_sql("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events, op_notification_outbox")
-            .execute(&self.pool).await.context("PostgreSQL space reclamation failed")?;
+        // Notification outbox continues to use PostgreSQL autovacuum.
+        if let Some(sql)=prune_reclaim_sql(checks,events){
+            sqlx::raw_sql(sql).execute(&self.pool).await.context("PostgreSQL space reclamation failed")?;
+        }
         sqlx::query("DELETE FROM op_auth_sessions WHERE expires_at<=$1").bind(now()).execute(&self.pool).await?;
         Ok(())
     }

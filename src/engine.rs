@@ -707,8 +707,8 @@ pub async fn run(app:Arc<App>) {
         if let Some(result)=maintenance.try_join_next() {
             match result {
                 Ok(Ok(()))=>{},
-                Ok(Err(e))=>tracing::warn!(error=%e,"database maintenance failed"),
-                Err(e)=>tracing::warn!(error=%e,"database maintenance task failed"),
+                Ok(Err(e))=>{let(category,sqlstate)=crate::db::database_anyhow_log_fields(&e);tracing::warn!(category,sqlstate=?sqlstate,"database maintenance failed");},
+                Err(e)=>tracing::warn!(cancelled=e.is_cancelled(),panicked=e.is_panic(),"database maintenance task failed"),
             }
         }
         let Some(db)=app.db.read().await.clone() else{continue};
@@ -722,7 +722,7 @@ pub async fn run(app:Arc<App>) {
         let sites=match db.schedules().await {
             Ok(Some(sites))=>sites,
             Ok(None)=>continue,
-            Err(error)=>{tracing::warn!(%error,"cannot read sites");continue;}
+            Err(error)=>{let(category,sqlstate)=crate::db::database_anyhow_log_fields(&error);tracing::warn!(category,sqlstate=?sqlstate,"cannot read sites");continue;}
         };
         let ids:HashSet<_>=sites.iter().map(|s|s.id.as_str()).collect();
         cycles.launched.retain(|id,_|ids.contains(id.as_str()));
