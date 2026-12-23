@@ -466,7 +466,17 @@ async fn cloudflare_record_identity_migration_preserves_existing_site(){
     let site=Site{id:id(),config:c.clone(),runtime:Runtime::default(),has_credentials:false};
     db.create(&site,"").await.unwrap();
     sqlx::query("UPDATE op_sites SET resource_key=$1 WHERE id=$2").bind(format!("cloudflare:{}:{}",c.zone_id,c.domain)).bind(&site.id).execute(&db.pool).await.unwrap();
-    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&db.pool).await.unwrap();
+    // This isolated fixture starts with the current schema, then simulates v6.
+    // Undo the v10 addition only after proving the fixture table is empty;
+    // otherwise strict v10 migration correctly rejects the incompatible shape.
+    let database:String=sqlx::query_scalar("SELECT current_database()").fetch_one(&db.pool).await.unwrap();
+    assert!(database.starts_with("op_test_"));
+    let mut legacy=db.pool.begin().await.unwrap();
+    let empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_state").fetch_one(&mut *legacy).await.unwrap();
+    assert_eq!(empty,0);
+    sqlx::query("DROP TABLE op_origin_alert_state").execute(&mut *legacy).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&mut *legacy).await.unwrap();
+    legacy.commit().await.unwrap();
     db.pool.close().await;
     let db=Db::connect(&url).await.unwrap();
     let key:String=sqlx::query_scalar("SELECT resource_key FROM op_sites WHERE id=$1").bind(&site.id).fetch_one(&db.pool).await.unwrap();

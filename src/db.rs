@@ -209,7 +209,7 @@ fn prune_reclaim_only_after_deleted_rows(){
     assert_eq!(prune_reclaim_sql(0,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_events"));
     assert_eq!(prune_reclaim_sql(1,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events"));
 }
-const SCHEMA_VERSION:i64=9;
+const SCHEMA_VERSION:i64=10;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -281,6 +281,11 @@ async fn migrate(pool:&PgPool)->Result<()> {
     }
     if version<9 {
         for statement in include_str!("migrations/009_dashboard_updates.sql").split("-- op:statement").map(str::trim).filter(|s|!s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+    }
+    if version<10 {
+        for statement in include_str!("migrations/010_origin_alert_state.sql").split(';').map(str::trim).filter(|s|!s.is_empty()) {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
     }
@@ -926,4 +931,201 @@ pub(crate) async fn test_url()->String {
 pub(crate) async fn test_db()->Db {
     let url=test_url().await;
     Db::connect(&url).await.unwrap()
+}
+
+// Independent, unactivated origin notification persistence prerequisite.
+// Incarnation is supplied by a future verified configuration-lifecycle owner;
+// it MUST be fresh and never reused, including when a site/origin ID is recreated.
+// Existing mutable business IDs alone are not incarnations; this inert store cannot
+// establish that binding or prevent a future caller from reusing an old generation.
+// these internal methods do not derive it from arbitrary history or infer
+// notification delivery. Existing runtime/health/event writers remain untouched.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginAlertState {
+    incarnation: String,
+    revision: i64,
+    state: i16, // 0 unknown, 1 clear, 2 open (actual inserted down event)
+    down_event_id: Option<String>,
+}
+
+#[allow(dead_code)]
+async fn insert_origin_alert_state(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,origin:&str,incarnation:&str)->Result<bool>{
+    ensure!(!site.is_empty()&&!origin.is_empty()&&!incarnation.is_empty(),"origin alert identity missing");
+    let changed=sqlx::query("INSERT INTO op_origin_alert_state(site_id,origin_id,incarnation) VALUES($1,$2,$3) ON CONFLICT(site_id,origin_id) DO NOTHING")
+        .bind(site).bind(origin).bind(incarnation).execute(&mut **tx).await?.rows_affected();
+    Ok(changed==1)
+}
+
+#[allow(dead_code)]
+async fn read_origin_alert_state(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,origin:&str)->Result<Option<OriginAlertState>>{
+    let row=sqlx::query("SELECT incarnation,revision,state,down_event_id FROM op_origin_alert_state WHERE site_id=$1 AND origin_id=$2")
+        .bind(site).bind(origin).fetch_optional(&mut **tx).await?;
+    let Some(row)=row else{return Ok(None)};
+    Ok(Some(OriginAlertState{incarnation:row.try_get("incarnation")?,revision:row.try_get("revision")?,state:row.try_get("state")?,down_event_id:row.try_get("down_event_id")?}))
+}
+
+// A future caller must make a separately validated lifecycle decision and
+// settle an actual insertion receipt INSIDE this same transaction. This CAS
+// is only storage; it does not establish whether any notification was queued.
+// A changed incarnation starts Unknown, never inherits a former incident.
+#[allow(dead_code)]
+async fn compare_replace_origin_alert_state(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,origin:&str,expected:&OriginAlertState,next_incarnation:&str,next_state:i16,down_event_id:Option<&str>)->Result<bool>{
+    ensure!(!next_incarnation.is_empty()&&expected.revision>=0&&expected.revision<i64::MAX,"invalid origin alert revision or incarnation");
+    ensure!((next_state==2&&down_event_id.is_some_and(|id|!id.is_empty()))||((0..=1).contains(&next_state)&&down_event_id.is_none()),"invalid origin alert state");
+    ensure!(next_incarnation==expected.incarnation||next_state==0,"new origin alert incarnation must start unknown");
+    let changed=sqlx::query("UPDATE op_origin_alert_state SET incarnation=$5,revision=revision+1,state=$6,down_event_id=$7 WHERE site_id=$1 AND origin_id=$2 AND incarnation=$3 AND revision=$4")
+        .bind(site).bind(origin).bind(&expected.incarnation).bind(expected.revision).bind(next_incarnation).bind(next_state).bind(down_event_id)
+        .execute(&mut **tx).await?.rows_affected();
+    Ok(changed==1)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_store_compare_and_swap_isolated_transaction(){
+    let db=test_db().await;
+    let site="synthetic-origin-alert-cas";
+    let origin="fixture-origin";
+    // Same ordinary isolated DB fixture shape as existing db.rs tests.
+    sqlx::query("INSERT INTO op_sites VALUES($1,$2,'{}','{}','{}',100)")
+        .bind(site).bind("fixture:origin-alert-cas").execute(&db.pool).await.unwrap();
+    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(version,SCHEMA_VERSION);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_origin_alert_state(&mut tx,site,origin).await.unwrap().is_none());
+    assert!(insert_origin_alert_state(&mut tx,site,origin,"generation-a").await.unwrap());
+    assert!(!insert_origin_alert_state(&mut tx,site,origin,"generation-b").await.unwrap());
+    let initial=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert_eq!(initial,OriginAlertState{incarnation:"generation-a".into(),revision:0,state:0,down_event_id:None});
+    tx.commit().await.unwrap();
+
+    let mut a=db.pool.begin().await.unwrap();
+    let expected_a=read_origin_alert_state(&mut a,site,origin).await.unwrap().unwrap();
+    let mut b=db.pool.begin().await.unwrap();
+    let expected_b=read_origin_alert_state(&mut b,site,origin).await.unwrap().unwrap();
+    assert_eq!(expected_a,expected_b);
+    assert!(compare_replace_origin_alert_state(&mut a,site,origin,&expected_a,"generation-a",2,Some("synthetic-receipt-a")).await.unwrap());
+    a.commit().await.unwrap();
+    assert!(!compare_replace_origin_alert_state(&mut b,site,origin,&expected_b,"generation-a",1,None).await.unwrap());
+    b.rollback().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    let opened=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert_eq!(opened,OriginAlertState{incarnation:"generation-a".into(),revision:1,state:2,down_event_id:Some("synthetic-receipt-a".into())});
+    assert!(compare_replace_origin_alert_state(&mut tx,site,origin,&opened,"generation-a",1,None).await.unwrap());
+    tx.rollback().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,site,origin).await.unwrap(),Some(opened.clone()));
+    assert!(compare_replace_origin_alert_state(&mut tx,site,origin,&opened,"generation-b",2,Some("must-not-inherit")).await.is_err());
+    assert!(compare_replace_origin_alert_state(&mut tx,site,origin,&opened,"generation-b",0,None).await.unwrap());
+    tx.commit().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(!compare_replace_origin_alert_state(&mut tx,site,origin,&opened,"generation-a",1,None).await.unwrap());
+    let replacement=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert_eq!(replacement,OriginAlertState{incarnation:"generation-b".into(),revision:2,state:0,down_event_id:None});
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_v9_migration_conflict_rollback_and_v10_preserves_existing_rows(){
+    let db=test_db().await; // creates a unique DB on the explicit disposable CI service
+    let database:String=sqlx::query_scalar("SELECT current_database()").fetch_one(&db.pool).await.unwrap();
+    assert!(database.starts_with("op_test_"));
+    let site="fixture-origin-migration";
+    let runtime=r#"{"status":"waiting","last_cycle":123}"#;
+    sqlx::query("INSERT INTO op_sites VALUES($1,$2,'{}','{}',$3,100)")
+        .bind(site).bind("fixture:origin-alert-migration").bind(runtime).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES('migration-event',$1,100,'fixture','before migration','','','')")
+        .bind(site).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES($1,'fixture-origin',100,1,0,2,200,'before probe')")
+        .bind(site).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO op_notification_outbox(event_id,queued_at,kind,payload) VALUES('migration-queued',100,'fixture','{}')")
+        .execute(&db.pool).await.unwrap();
+
+    // v10 changes only the empty new table/version. Reverse those two effects
+    // in this newly created fixture to exactly stage the ordinary v9 shape.
+    let mut tx=db.pool.begin().await.unwrap();
+    let empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_state").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(empty,0);
+    let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(v,10);
+    sqlx::query("DROP TABLE op_origin_alert_state").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=9 WHERE id=1").execute(&mut *tx).await.unwrap();
+    // A genuinely incompatible same-name fixture must make migration fail,
+    // never silently promote the schema version or overwrite existing data.
+    sqlx::query("CREATE TABLE op_origin_alert_state(fixture_marker TEXT NOT NULL)").execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO op_origin_alert_state VALUES('preserve conflict')").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    assert!(migrate(&db.pool).await.is_err());
+    let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(v,9);
+    let marker:String=sqlx::query_scalar("SELECT fixture_marker FROM op_origin_alert_state").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(marker,"preserve conflict");
+    async fn existing(pool:&PgPool,site:&str,runtime:&str){
+        let actual:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(site).fetch_one(pool).await.unwrap();
+        assert_eq!(actual,runtime);
+        let msg:String=sqlx::query_scalar("SELECT message FROM op_events WHERE id='migration-event'").fetch_one(pool).await.unwrap();
+        assert_eq!(msg,"before migration");
+        let detail:String=sqlx::query_scalar("SELECT detail FROM op_checks WHERE site_id=$1 AND origin_id='fixture-origin' AND ts=100").bind(site).fetch_one(pool).await.unwrap();
+        assert_eq!(detail,"before probe");
+        let payload:String=sqlx::query_scalar("SELECT payload FROM op_notification_outbox WHERE event_id='migration-queued'").fetch_one(pool).await.unwrap();
+        assert_eq!(payload,"{}");
+    }
+    existing(&db.pool,site,runtime).await;
+    // Drop only the deliberately incompatible table from this isolated fixture.
+    sqlx::query("DROP TABLE op_origin_alert_state").execute(&db.pool).await.unwrap();
+    migrate(&db.pool).await.unwrap();
+    let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(v,10);
+    existing(&db.pool,site,runtime).await;
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_origin_alert_state(&mut tx,site,"fixture-origin").await.unwrap().is_none());
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_store_site_foreign_key_and_recreation_isolated(){
+    let db=test_db().await;
+    let database:String=sqlx::query_scalar("SELECT current_database()").fetch_one(&db.pool).await.unwrap();
+    assert!(database.starts_with("op_test_"));
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,"absent-fixture-site","fixture-origin","generation-a").await.is_err());
+    tx.rollback().await.unwrap(); // PostgreSQL FK violation aborts this transaction
+
+    let site="fixture-site-lifecycle";
+    let origin="fixture-origin";
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_origin_alert_state(&mut tx,"absent-fixture-site",origin).await.unwrap().is_none());
+    sqlx::query("INSERT INTO op_sites VALUES($1,$2,'{}','{}','{}',100)")
+        .bind(site).bind("fixture:origin-alert-lifecycle").execute(&mut *tx).await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,site,origin,"generation-old").await.unwrap());
+    let initial=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert!(compare_replace_origin_alert_state(&mut tx,site,origin,&initial,"generation-old",2,Some("synthetic-old-receipt")).await.unwrap());
+    tx.commit().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    let old=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert_eq!(old.state,2);
+    let deleted=sqlx::query("DELETE FROM op_sites WHERE id=$1").bind(site).execute(&mut *tx).await.unwrap().rows_affected();
+    assert_eq!(deleted,1);
+    assert!(read_origin_alert_state(&mut tx,site,origin).await.unwrap().is_none());
+    sqlx::query("INSERT INTO op_sites VALUES($1,$2,'{}','{}','{}',101)")
+        .bind(site).bind("fixture:origin-alert-lifecycle").execute(&mut *tx).await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,site,origin,"generation-new").await.unwrap());
+    assert!(!compare_replace_origin_alert_state(&mut tx,site,origin,&old,"generation-old",1,None).await.unwrap());
+    // Old generation revision zero versus recreated revision zero proves that
+    // the incarnation comparison is independently necessary, not just revision.
+    assert_eq!(initial.revision,0);
+    assert!(!compare_replace_origin_alert_state(&mut tx,site,origin,&initial,"generation-old",1,None).await.unwrap());
+    let fresh=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert_eq!(fresh,OriginAlertState{incarnation:"generation-new".into(),revision:0,state:0,down_event_id:None});
+    tx.commit().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,site,origin).await.unwrap(),Some(fresh));
+    tx.rollback().await.unwrap();
 }
