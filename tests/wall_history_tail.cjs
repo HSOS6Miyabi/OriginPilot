@@ -11,14 +11,14 @@ function harness(ids=['alpha','beta']){
   availableSample:x=>x.ok,priorityOf:()=>1,location:{hash:'#wall'},sessionEpoch:42,current:null,
   modal:{open:false},sessionActive:true,document:{visibilityState:'visible',querySelector:()=>null},renderWall:()=>{},
   setTimeout:(f,ms)=>{const n=++seq;timers.set(n,{f,due:c.time+ms});return n;},clearTimeout:n=>timers.delete(n),
-  requests:[],states:Object.fromEntries(ids.map(id=>[id,true])),data:{sites,as_of:10000},defer:false,active:0,peak:0, serverNow:10000, differingReports:new Set(), noRecords:new Set(), rowBudgetRejected:new Set(),
+  requests:[],states:Object.fromEntries(ids.map(id=>[id,true])),data:{sites,as_of:10000},defer:false,active:0,peak:0, serverNow:10000, differingReports:new Set(), noRecords:new Set(), rowBudgetRejected:new Set(), rangeBudgetRejected:new Set(),
   api:(url,method,body,signal)=>{
    const id=/sites\/([^/]+)/.exec(url)[1];
    const q=new URLSearchParams(url.split('?')[1]),serverNow=c.serverNow;
    const from=q.has('from')?Number(q.get('from')):serverNow-Number(q.get('hours'))*3600,until=q.has('until')?Number(q.get('until')):serverNow+1;
    const bucket=Number(q.get('bucket_seconds'));assert(Number.isSafeInteger(bucket)&&bucket>0);
    c.requests.push({id,signal,from,until,bucket,relative:q.has('hours')});c.active++;c.peak=Math.max(c.peak,c.active);
-   const done=()=>{c.active--;if(c.rowBudgetRejected.has(id))throw Error('历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。');return {since:from+(c.differingReports.has(id)?1:0),until:until-1,bucket_seconds:bucket,buckets:c.noRecords.has(id)?[]:[{ts:Math.floor((until-1)/bucket)*bucket,origin_id:id+'-o',total:1,passed:c.states[id]?1:0,avg_ms:20}]};};
+   const done=()=>{c.active--;if(c.rangeBudgetRejected.has(id))throw Error('采样粒度须为 30–86400 秒，且时间范围最多覆盖 720 个采样桶；请手动调整所选范围或粒度');if(c.rowBudgetRejected.has(id))throw Error('历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。');return {since:from+(c.differingReports.has(id)?1:0),until:until-1,bucket_seconds:bucket,buckets:c.noRecords.has(id)?[]:[{ts:Math.floor((until-1)/bucket)*bucket,origin_id:id+'-o',total:1,passed:c.states[id]?1:0,avg_ms:20}]};};
    // Deliberately let an old request resolve after abort. It must not update the wall or start another request.
    if(c.defer)return new Promise((resolve,reject)=>pending.push(()=>{try{resolve(done())}catch(e){reject(e)}}));
    return Promise.resolve(done());
@@ -152,4 +152,13 @@ test('one over-budget historical response rejects the whole new chart and announ
  h.c.document.querySelector=()=>({});h.c.document.getElementById=id=>id==='wall-history-status'?status:id==='wall-chart-selection'?actual:null;
  h.run('wallBucket=120;wallDirty=true');await h.history();
  assert.equal(h.run('wallBucket'),120);assert.equal(h.run('wallCache'),old);assert.match(h.run('wallError.message'),/60000/);assert.match(status.textContent,/60000/);assert.match(status.textContent,/原合成成功范围/);
+});
+
+test('legacy overview with a server-side 720-bin rejection retains the previous chart and announces the fixed reason',async()=>{
+ const h=harness();await h.history();const old=h.run('wallCache');delete h.c.data.as_of;h.c.serverNow=100000;h.c.rangeBudgetRejected.add('alpha');
+ const status={textContent:'',classList:{toggle(){}}},actual={textContent:'趋势实际范围：原合成成功范围'};
+ h.c.document.querySelector=()=>({});h.c.document.getElementById=id=>id==='wall-history-status'?status:id==='wall-chart-selection'?actual:null;
+ const before=h.c.requests.length;h.run('wallHours=6;wallBucket=30;wallDirty=true');await h.history();
+ assert.equal(h.c.requests.length,before+1);assert.equal(h.c.requests.at(-1).relative,true);assert.equal(h.c.requests.at(-1).bucket,30);
+ assert.equal(h.run('wallHours'),6);assert.equal(h.run('wallBucket'),30);assert.equal(h.run('wallCache'),old);assert.match(h.run('wallError.message'),/720/);assert.match(status.textContent,/720/);assert.match(status.textContent,/原合成成功范围/);
 });

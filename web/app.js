@@ -763,7 +763,8 @@ async function wallHistory(sites,key){
  cancelWallWake();wallAbort?.abort();const controller=new AbortController();wallAbort=controller;wallDirty=false;wallLoading=key;
  const epoch=sessionEpoch,h=wallHours,g=wallBucket,scope=wallScopeKey(sites),reports=new Map(),queue=sites.slice();
  const unsupported='所选范围与粒度超过 720 个采样桶，请手动调整；不会自动降低粒度。';
- const rowBudgetMessage='历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。';let rowBudgetRejected=false;
+ const rowBudgetMessage='历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。';
+ const rangeBudgetMessage='采样粒度须为 30–86400 秒，且时间范围最多覆盖 720 个采样桶；请手动调整所选范围或粒度';let rejectedBudget=null;
  const active=()=>wallHistoryVisible()&&!controller.signal.aborted&&epoch===sessionEpoch&&wallLoading===key;
  const reportWindow=r=>{
   const from=r?.since,until=r?.until;
@@ -778,16 +779,16 @@ async function wallHistory(sites,key){
   return;
  }
  async function read(s,query){
-  try{return await api('/sites/'+s.id+'/report?'+new URLSearchParams(query),'GET',undefined,controller.signal)}catch(error){if(error?.message===rowBudgetMessage)rowBudgetRejected=true;return null}
+  try{return await api('/sites/'+s.id+'/report?'+new URLSearchParams(query),'GET',undefined,controller.signal)}catch(error){if(error?.message===rowBudgetMessage)rejectedBudget=rowBudgetMessage;else if(error?.message===rangeBudgetMessage)rejectedBudget=unsupported;return null}
  }
  // An older response without overview.as_of may supply its window through
  // the first successful report; do not request that site's data twice.
- while(!window&&queue.length&&active()&&!rowBudgetRejected){
+ while(!window&&queue.length&&active()&&!rejectedBudget){
   const s=queue.shift(),r=await read(s,{hours:String(h),bucket_seconds:String(g)});
   window=reportWindow(r);reports.set(s.id,window?r:null);
  }
  async function worker(){
-  while(window&&queue.length&&active()&&!rowBudgetRejected){
+  while(window&&queue.length&&active()&&!rejectedBudget){
    const s=queue.shift(),r=await read(s,{...window,bucket_seconds:String(g)}),actual=reportWindow(r);
    reports.set(s.id,actual?.from===window.from&&actual.until===window.until?r:null);
   }
@@ -795,7 +796,7 @@ async function wallHistory(sites,key){
  await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
  if(!wallHistoryVisible()||controller.signal.aborted||epoch!==sessionEpoch||wallLoading!==key)return;
  wallAbort=null;wallLoading=null;
- if(rowBudgetRejected)wallError={key,message:rowBudgetMessage};
+ if(rejectedBudget)wallError={key,message:rejectedBudget};
  else if(window&&[...reports.values()].some(Boolean)){wallError=null;wallCache={key,scope,h,g,window,reports,time:Date.now()};}
  else wallError={key,message:'未能读取所选范围和粒度的记录；不会自动改动选值。'};
  if(wallMode&&!current&&!modal.open&&sessionActive&&!document.querySelector('.wall :active,.wall select:focus,.wall input[type=range]:focus'))renderWall();

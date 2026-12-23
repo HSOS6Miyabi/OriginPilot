@@ -919,11 +919,14 @@ def main():
         bucket.press('ArrowRight')
         expect(bucket).to_have_value('3')
         expect(hours_slider).to_have_value('23')
+        expect(status).to_be_visible()
         expect(status).to_contain_text('60000 个采样结果')
         assert page.evaluate('document.activeElement.id')=='wall-bucket'
         expect(status).to_have_attribute('role','status')
         expect(status).to_have_attribute('aria-live','polite')
+        expect(chart).to_be_visible()
         expect(chart).to_have_text(old_chart)
+        expect(heat).to_be_visible()
         expect(heat.locator('i')).to_have_count(691)
         wall_budget_error=False
         page.locator('a[href="#overview"]').click();wall_anchor=None
