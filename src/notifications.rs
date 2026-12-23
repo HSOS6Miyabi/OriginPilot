@@ -123,6 +123,7 @@ async fn insert_notification_batch(tx:&mut Transaction<'_,Postgres>,batch:&[&Eve
  Ok(actual)
 }
 
+struct Stored{config:Settings,secret:String,last_sent:i64,last_error:String,retry_at:i64,failures:i64}
 async fn load(db:&Db)->Result<Stored>{
     let r=sqlx::query("SELECT config,secret,last_sent,last_error,retry_at,failures FROM op_notification_settings WHERE id=1").fetch_one(&db.pool).await?;
     Ok(Stored{config:serde_json::from_str(&r.try_get::<String,_>("config")?)?,secret:r.try_get("secret")?,last_sent:r.try_get("last_sent")?,last_error:r.try_get("last_error")?,retry_at:r.try_get("retry_at")?,failures:r.try_get("failures")?})
