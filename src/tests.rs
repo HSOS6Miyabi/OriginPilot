@@ -87,6 +87,25 @@ async fn db_contract(url:&str){
     let schedule=db.schedules().await.unwrap().expect("listener is ready").into_iter().find(|row|row.id==s.id).unwrap();
     assert!(!schedule.pending);
     assert_eq!(schedule.last_cycle,t+2);
+
+    // A runtime/scheduler timestamp is not evidence that a new check was
+    // actually committed. Inspect the same isolated fixture's stored rows.
+    let committed:(i64,Option<i64>)=sqlx::query_as("SELECT COUNT(*), MAX(ts) FROM op_checks WHERE site_id=$1")
+        .bind(&s.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(committed,(104,Some(t+2)));
+    s.runtime.last_cycle=t+3;
+    worker.commit(&s.id,&s.runtime,&[],&[]).await.unwrap();
+    s.runtime.last_cycle=t+4;
+    worker.commit(&s.id,&s.runtime,&rows,&[]).await.unwrap();
+    let schedule=worker.schedules().await.unwrap().expect("listener is ready").into_iter().find(|row|row.id==s.id).unwrap();
+    assert_eq!(schedule.last_cycle,t+4);
+    let unchanged:(i64,Option<i64>)=sqlx::query_as("SELECT COUNT(*), MAX(ts) FROM op_checks WHERE site_id=$1")
+        .bind(&s.id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(unchanged,committed);
+    let newer:i64=sqlx::query_scalar("SELECT COUNT(*) FROM op_checks WHERE site_id=$1 AND ts >= $2")
+        .bind(&s.id).bind(t+3).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(newer,0);
+
     let old=now()-(db.retention().await.unwrap()+1)*86400;
     let expired_samples:Vec<_>=(0..1300).map(|i|("expired".into(),sample(old+i,true,false))).collect();
     let expired_events:Vec<_>=(0..1300).map(|i| {
