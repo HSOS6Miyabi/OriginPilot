@@ -227,10 +227,10 @@ async fn discover(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<providers::D
 }
 async fn remove(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}let lock=a.site_lock(&id).await;let _g=lock.lock().await;let (s,_)=owned_site(&d,&id,&user).await?;ensure!(s.runtime.pending.is_none(),"正在确认云端切换，请稍后删除");d.delete(&id).await?;Ok(Json(json!({"ok":true})))}
 async fn verify(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>)->Api{let (user,_account)=authorize(&a,&h).await?;csrf(&h)?;let d=a.database().await?;let (s,secret)=owned_site(&d,&id,&user).await?;ensure!(s.config.provider!=Provider::Standalone,"纯监视不查询云端");ensure!(!secret.is_empty(),"尚未配置云平台凭据");let c=a.vault.decode_credentials(&id,&secret)?;let cfg=engine::effective_config(&s.config,&s.runtime);match engine::verify_target(&a,&cfg,&c).await?{engine::VerifiedTarget::Found{record_id,observed:obs}=>Ok(Json(json!({"exists":true,"record_id":record_id,"target":obs.target,"record_type":obs.record_type,"request_id":obs.request_id,"managed":cfg.mode==Mode::Ddns||cfg.by_target(&obs.target).is_some()}))),engine::VerifiedTarget::DnsAbsent=>Ok(Json(json!({"exists":false,"target":"","record_type":cfg.dns_type(),"request_id":"","managed":false})))}}
-async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<history::Window>)->Api<db::Report>{
-    let (user,_account)=authorize(&a,&h).await?;let span=r.span(now())?;let d=a.database().await?;
+async fn report(State(a):State<Arc<App>>,h:HeaderMap,Path(id):Path<String>,Query(r):Query<history::ReportWindow>)->Api<db::Report>{
+    let (user,_account)=authorize(&a,&h).await?;let (span,bucket)=r.span_and_bucket(now())?;let d=a.database().await?;
     if d.owner(&id).await?.as_deref()!=Some(user.as_str()){return Err(site_not_found());}
-    Ok(Json(d.report_between(&id,span.from,span.until).await?))
+    Ok(Json(d.report_between_with_bucket(&id,span.from,span.until,bucket).await?))
 }
 #[derive(Deserialize)]struct Retention{days:i64}
 async fn retention(State(a):State<Arc<App>>,h:HeaderMap,Json(i):Json<Retention>)->Api{require_admin(&a,&h).await?;csrf(&h)?;a.database().await?.set_retention(i.days).await?;Ok(Json(json!({"ok":true})))}

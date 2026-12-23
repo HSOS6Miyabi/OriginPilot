@@ -44,6 +44,59 @@ impl Window {
     }
 }
 
+// Wall/report clients may request an exact bucket width without changing
+// the window. Keep the old Window contract for every other history endpoint.
+const MIN_REPORT_BUCKET_SECONDS:i64=30;
+const MAX_REPORT_BUCKET_SECONDS:i64=86400;
+const MAX_EXPLICIT_REPORT_BUCKETS:i64=720;
+
+pub(crate) fn explicit_report_bucket_allowed(from:i64,until:i64,bucket:i64)->bool{
+    if from<0 || until<=from || !(MIN_REPORT_BUCKET_SECONDS..=MAX_REPORT_BUCKET_SECONDS).contains(&bucket){return false;}
+    // UTC-aligned buckets intersect the requested half-open span; count
+    // partial edge buckets too. The denominator is already positive.
+    (until-1)/bucket-from/bucket<MAX_EXPLICIT_REPORT_BUCKETS
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReportWindow {
+    hours:Option<i64>,
+    from:Option<i64>,
+    until:Option<i64>,
+    bucket_seconds:Option<i64>,
+}
+impl ReportWindow {
+    pub fn span_and_bucket(&self,clock:i64)->Result<(Span,Option<i64>),ApiError>{
+        let span=Window{hours:self.hours,from:self.from,until:self.until}.span(clock)?;
+        if let Some(bucket)=self.bucket_seconds{
+            if !explicit_report_bucket_allowed(span.from,span.until,bucket){
+                return Err(bad("采样粒度须为 30–86400 秒，且时间范围最多覆盖 720 个采样桶；请手动调整所选范围或粒度"));
+            }
+        }
+        Ok((span,self.bucket_seconds))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_report_bucket_preserves_selected_width(){
+    let make=|hours,bucket|ReportWindow{hours:Some(hours),bucket_seconds:bucket,..Default::default()};
+    let (n,a)=make(1,Some(60)).span_and_bucket(86400).unwrap();
+    let (w,b)=make(6,Some(60)).span_and_bucket(86400).unwrap();
+    assert_eq!((a,b),(Some(60),Some(60)));
+    assert_eq!(n.until-n.from,3601);
+    assert_eq!(w.until-w.from,21601);
+    let (w2,c)=make(6,Some(120)).span_and_bucket(86400).unwrap();
+    assert_eq!((w2.from,w2.until,c),(w.from,w.until,Some(120)));
+    assert!(make(24,Some(30)).span_and_bucket(86400).is_err());
+    assert!(make(1,Some(0)).span_and_bucket(86400).is_err());
+    assert!(make(1,Some(29)).span_and_bucket(86400).is_err());
+    assert!(make(1,Some(86401)).span_and_bucket(86400).is_err());
+    assert_eq!(make(1,None).span_and_bucket(86400).unwrap().1,None);
+    assert!(explicit_report_bucket_allowed(0,720*30,30));
+    assert!(!explicit_report_bucket_allowed(0,720*30+1,30));
+    assert!(!explicit_report_bucket_allowed(1,720*30+1,30));
+}
+
 #[derive(Clone, Copy, Deserialize, Default)]
 #[serde(rename_all="snake_case")]
 enum Order { #[default] Newest, Oldest }
