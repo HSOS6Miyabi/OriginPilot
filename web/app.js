@@ -537,7 +537,7 @@ function setReportExportReady(s,ready){
     if(button?.dataset.id===s.id){button.disabled=!ready;button.title=ready?'导出当前报告时间范围':'等待报告加载完成'}
 }
 function applyReportDates(s){
-    modal.innerHTML='<div class="dialog-head"><h2 id="modal-title">报告时间范围</h2><button type="button" data-action="close">关闭</button></div><form class="origin-editor"><div class="filterbar">'+dateFields(selectedReportWindow(s))+'</div><p class="muted">时间按浏览器时区显示；统计与 CSV 使用相同范围。</p><p class="error" role="alert"></p><button class="primary">应用时间范围</button></form>';
+    modal.innerHTML='<div class="dialog-head"><h2 id="modal-title">报告时间范围</h2><button type="button" data-action="close">关闭</button></div><form class="origin-editor"><div class="filterbar">'+dateFields(selectedReportWindow(s))+'</div><p class="muted">时间按浏览器时区显示；结束时间不计入统计。'+(s.config.mode==='ddns'?'':'统计与 CSV 使用相同范围。')+'</p><p class="error" role="alert"></p><button class="primary">应用时间范围</button></form>';
     const form=modal.querySelector('form');
     rememberDateFields(form);
     form.onsubmit=e=>{
@@ -911,12 +911,21 @@ function scheduleHistoryChartResize(){
     });
 }
 window.addEventListener('resize',scheduleHistoryChartResize,{passive:true});
-function historyChart(report,ids,map,max){const mobile=window.innerWidth<=560,w=historyChartWidth(),h=mobile?210:240,l=mobile?38:50,r=18,t=14,b=30,span=report.until-report.since,singleSecond=span===0;let y=v=>t+(h-t-b)*(1-v/max),x=v=>l+(w-l-r)*(singleSecond?0.5:(v-report.since)/span);let grid=Array.from({length:5},(_,i)=>{let v=max*i/4;return `<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" stroke="var(--border)"/><text x="${l-8}" y="${y(v)+4}" text-anchor="end">${Math.round(v)}</text>`}).join('');let lines=ids.map((o,i)=>{let values=map.get(o.id),color=palette[i%palette.length],segments=[],segment=[];for(const v of values){if(segment.length&&v.ts-segment.at(-1).ts>report.bucket_seconds*1.5){segments.push(segment);segment=[]}segment.push(v)}if(segment.length)segments.push(segment);return segments.map(seg=>seg.length===1?`<circle cx="${x(Math.max(report.since,seg[0].ts))}" cy="${y(seg[0].avg_ms)}" r="3" fill="${color}"/>`:`<polyline fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" points="${seg.map(v=>`${x(Math.max(report.since,v.ts)).toFixed(2)},${y(v.avg_ms).toFixed(2)}`).join(' ')}"/>`).join('')}).join('');const tickCount=singleSecond?1:mobile?3:5;
- const labelTime=ts=>new Date(ts*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',...(singleSecond?{second:'2-digit'}:{})});
- const time=Array.from({length:tickCount},(_,i)=>{const ts=singleSecond?report.since:report.since+span*i/(tickCount-1);return `<text x="${x(ts)}" y="${h-5}" text-anchor="${singleSecond?'middle':i===0?'start':i===tickCount-1?'end':'middle'}">${esc(labelTime(ts))}</text>`}).join('');
+function historyChart(report,ids,map,max){const mobile=window.innerWidth<=560,w=historyChartWidth(),h=mobile?210:240,l=mobile?38:50,r=18,t=14,b=30,span=report.until-report.since,singleSecond=span===0;let y=v=>t+(h-t-b)*(1-v/max),x=v=>l+(w-l-r)*(singleSecond?0.5:(v-report.since)/span);let grid=Array.from({length:5},(_,i)=>{let v=max*i/4;return `<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" stroke="var(--border)"/><text x="${l-8}" y="${y(v)+4}" text-anchor="end">${Math.round(v)}</text>`}).join('');let lines=ids.map((o,i)=>{let values=map.get(o.id),color=palette[i%palette.length],segments=[],segment=[];for(const v of values){if(segment.length&&v.ts-segment.at(-1).ts>report.bucket_seconds*1.5){segments.push(segment);segment=[]}segment.push(v)}if(segment.length)segments.push(segment);return segments.map(seg=>seg.length===1?`<circle cx="${x(Math.max(report.since,seg[0].ts))}" cy="${y(seg[0].avg_ms)}" r="3" fill="${color}"/>`:`<polyline fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" points="${seg.map(v=>`${x(Math.max(report.since,v.ts)).toFixed(2)},${y(v.avg_ms).toFixed(2)}`).join(' ')}"/>`).join('')}).join('');const preferredTicks=mobile?3:5,tickCount=singleSecond?1:Math.min(preferredTicks,Math.floor(span)+1),showSeconds=singleSecond||span<60*(tickCount-1);
+ const labelTime=(ts,withOffset=false)=>new Date(ts*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',...(showSeconds?{second:'2-digit'}:{}),...(withOffset?{timeZoneName:'shortOffset'}:{})});
+ const ticks=Array.from({length:tickCount},(_,i)=>singleSecond?report.since:report.since+span*i/(tickCount-1));
+ const labels=ticks.map(ts=>labelTime(ts));
+ const repeats=labels.map(label=>labels.indexOf(label)!==labels.lastIndexOf(label));
+ const offsets=mobile&&repeats.some(Boolean)?new Intl.DateTimeFormat('zh-CN',{hour:'numeric',timeZoneName:'shortOffset'}):null;
+ const time=ticks.map((ts,i)=>{
+  const anchor=singleSecond?'middle':i===0?'start':i===tickCount-1?'end':'middle',xx=x(ts);
+  const offset=repeats[i]&&offsets?offsets.formatToParts(ts*1000).find(p=>p.type==='timeZoneName')?.value:null;
+  const label=repeats[i]&&!offset?labelTime(ts,true):labels[i];
+  return `<text x="${xx}" y="${h-5}" text-anchor="${anchor}">${esc(label)}</text>`+(offset?`<text class="chart-tick-offset" x="${xx}" y="${h+15}" text-anchor="${anchor}">${esc(offset)}</text>`:'');
+ }).join('');
  const singleValues=singleSecond?ids.flatMap(o=>map.get(o.id).map(v=>o.name+' '+v.avg_ms+' 毫秒')).join('、'):'';
  const chartLabel=singleSecond?'单秒响应时间 · '+labelTime(report.since)+(singleValues?' · '+singleValues:''):'响应时间趋势，毫秒';
- return `<div class="chart-scroll"><svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(chartLabel)}">${grid}${lines}${time}</svg></div><div class="legend">${ids.map((o,i)=>`<span><i class="dot" style="color:${palette[i%palette.length]}"></i> ${esc(o.name)}</span>`).join('')}</div>`}
+ return `<div class="chart-scroll"><svg class="chart" viewBox="0 0 ${w} ${h+(offsets?23:0)}" role="img" aria-label="${esc(chartLabel)}">${grid}${lines}${time}</svg></div><div class="legend">${ids.map((o,i)=>`<span><i class="dot" style="color:${palette[i%palette.length]}"></i> ${esc(o.name)}</span>`).join('')}</div>`}
 function historyHtml(report,s,onChart){if(s.config.mode==='ddns')return eventTable(report.events||[],false);
     const ids=s.config.provider==='standalone'&&hasFeature('public_monitor')?[{id:'@public',name:'公网网站'}]:[...(!s.config.representative&&s.config.public_url?[{id:'@public',name:'公网网站'}]:[]),...reportOrigins(s.config)];
     const first=Math.floor(report.since/report.bucket_seconds)*report.bucket_seconds;
