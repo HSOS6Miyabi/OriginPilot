@@ -196,7 +196,7 @@ function renderDdnsReport(s){
         (hasFeature('manual_checks')?'<button data-action="probe" data-id="'+esc(s.id)+'">立即获取 IP</button>':'')+
         (hasFeature('cloud_verify')?'<button data-action="verify" data-id="'+esc(s.id)+'">查询 DNS</button>':'')+
         '<button data-action="edit" data-id="'+esc(s.id)+'">配置</button></div></div><div class="grid">'+stat('当前 DNS 记录',r.observed_target||'—',ddnsSources[c.ddns?.source]||'')+stat('待确认地址',r.pending?.to||'—',r.cloud_error||'')+stat('最近检查',date(r.last_cycle),'')+stat('最近更新',date(r.last_switch),'')+'</div>'+
-        (hasFeature('reports')?'<div class="section row between"><h2>DDNS 更新历史</h2><div class="row"><button data-action="refresh-history">刷新统计</button><button data-action="history-site-events" data-id="'+esc(s.id)+'">筛选事件</button><button data-action="report-dates" data-id="'+esc(s.id)+'">自定义时间</button><select id="range" aria-label="历史时间范围" style="width:auto">'+rangeMarker(s)+options(reportRanges,reportDates?.site===s.id?'':String(hours))+'</select></div></div><div id="history" class="panel empty">正在读取历史数据…</div>':''));
+        (hasFeature('reports')?'<div class="section row between"><h2>DDNS 更新历史</h2><div class="row"><button data-action="refresh-history">刷新统计</button><button data-action="history-site-events" data-id="'+esc(s.id)+'">筛选事件</button><button data-action="report-dates" data-id="'+esc(s.id)+'">自定义时间</button><select id="range" aria-label="历史时间范围" style="width:auto">'+rangeMarker(s)+options(reportRanges,reportDates?.site===s.id?'':String(hours))+'</select></div>'+reportWindowHtml(s)+'</div><div id="history" class="panel empty">正在读取历史数据…</div>':''));
     if($('#range'))$('#range').onchange=e=>{reportDates=null;hours=Number(e.target.value);loadReport(s)};
 }
 function featurePanel(f){
@@ -321,7 +321,7 @@ const providerHints={
     route53:'填写公网 Hosted Zone ID 和记录类型。支持简单路由、单值 A、AAAA 或 CNAME；保留原 TTL。'
 };
 const websiteOf=c=>c.website?.trim()||c.domain;
-let searchText='',providerFilter='',renderedReportId=null,refreshAgain=false,sessionEpoch=0,sessionActive=false;
+let searchText='',providerFilter='',renderedReportId=null,refreshAgain=false,sessionEpoch=0,sessionActive=false,overviewReadFailed=false;
 function groupSites(sites){const groups=new Map();for(const s of sites){const key=websiteOf(s.config);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(s)}return [...groups].sort(([a],[b])=>a.localeCompare(b,'zh-CN'))}
 function renderGroups(){const el=$('#group-list');if(!el)return;const query=searchText.trim().toLowerCase();const groups=groupSites(data.sites.filter(s=>{const c=s.config;return (!providerFilter||c.provider===providerFilter)&&(!query||[websiteOf(c),c.name,c.domain,providers[c.provider],...reportOrigins(c).map(o=>o.name+' '+o.target)].join(' ').toLowerCase().includes(query))}));el.innerHTML=groups.length?groups.map(([name,items])=>`<section class="website-group"><div class="group-head row between"><div class="group-title"><h2>${esc(name)}</h2><small>${items.length} 个${searchText||providerFilter?'匹配的':''}${items.some(s=>dnsProvider(s.config))?'管理实例':'加速实例'} · ${items.filter(siteEnabled).length} 个已启用</small></div><button data-action="clone" data-id="${esc(items[0].id)}" ${canCreate()?'':'disabled'}>${items.some(s=>dnsProvider(s.config))?'＋ 添加同站点实例':'＋ 添加同站点加速实例'}</button></div><div class="sites">${items.map(siteCard).join('')}</div></section>`).join(''):`<div class="panel empty">${data.sites.length?'没有符合筛选条件的管理实例。':data.unavailable_sites?.length?'暂无可运行的管理实例，待确认站点见上方。':'尚未配置网站。添加第一个管理实例，配置主源站和备用源站。'}</div>`}
 
@@ -369,10 +369,19 @@ function failureLines(s){
  }
  return lines.join('');
 }
+function historyRecordTime(t){
+ const instant=new Date(t*1000);
+ if(!t||!Number.isFinite(instant.getTime()))return '—';
+ // Calculate the browser's local offset at this record, not at the current time.
+ const offset=-instant.getTimezoneOffset(),absolute=Math.abs(offset);
+ const pad=n=>String(n).padStart(2,'0');
+ const zone='UTC'+(offset<0?'-':'+')+pad(Math.floor(absolute/60))+':'+pad(absolute%60);
+ return '<time datetime="'+instant.toISOString()+'">'+esc(date(t))+' <small class="history-record-offset">'+zone+'</small></time>';
+}
 function failedChecks(report,s,ids){
  const rows=(report.failures||[]).filter(x=>s.config.provider!=='standalone'||(hasFeature('public_monitor')?x.origin_id==='@public':x.origin_id!=='@public'));
  if(!rows.length)return '';
- return '<section class="panel"><h2>最近失败的检查 · 最多 30 条</h2>'+rows.map(x=>'<div class="check-record"><time>'+esc(date(x.ts))+'</time><strong>'+esc(ids.find(o=>o.id===x.origin_id)?.name||x.origin_id)+'</strong><span>'+esc(failureText(x))+'</span></div>').join('')+'</section>';
+ return '<section class="panel"><h2>最近失败的检查 · 最多 30 条</h2>'+rows.map(x=>'<div class="check-record">'+historyRecordTime(x.ts)+'<strong>'+esc(ids.find(o=>o.id===x.origin_id)?.name||x.origin_id)+'</strong><span>'+esc(failureText(x))+'</span></div>').join('')+'</section>';
 }
 function monitorButton(s){
  const c=s.config;
@@ -419,7 +428,7 @@ function publicTag(c,r){
  return statusTag(ok?'公网可用':'公网异常'+(r.public.status_code?' · HTTP '+r.public.status_code:''),ok?'good':'bad');
 }
 function setError(form,e){form.querySelector(':scope > .error').textContent=e?.message??String(e??'')}
-function clearSession(){modal.classList.remove('standalone-dialog');suspendWallHistory();wallDirty=true;feedPage=0;feedKind="";feedOpen.clear();wallCache=null;wallLoading=null;wallGroup=wallFilter=wallSite='';pauseUpdates();dirtyDashboard=false;updateDelay=500;reportDates=null;shownReportWindow=null;reportExportReady=false;sessionEpoch++;sessionActive=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
+function clearSession(){modal.classList.remove('standalone-dialog');suspendWallHistory();wallDirty=true;feedPage=0;feedKind="";feedOpen.clear();wallCache=null;wallLoading=null;wallGroup=wallFilter=wallSite='';pauseUpdates();dirtyDashboard=false;updateDelay=500;reportDates=null;shownReportWindow=null;reportExportReady=false;sessionEpoch++;sessionActive=false;overviewReadFailed=false;reportGeneration++;data={sites:[],metrics:[],events:[]};current=null;renderedReportId=null;searchText='';providerFilter='';editing=null;if(modal.open)modal.close();modal.innerHTML='';}
 async function start(){const s=await api('/status');if(!s.initialized||!s.authenticated){clearSession();renderAuth(!s.initialized,s.environment_database,s.registration_enabled);return;}sessionActive=true;startUpdates();await refresh();}
 function themeControl(){const choice=document.documentElement.dataset.themePreference||'system';return `<label class="theme-control"><span>外观</span><select data-theme-control>${[['system','跟随系统'],['light','浅色'],['dark','深色']].map(([value,label])=>`<option value="${value}" ${value===choice?'selected':''}>${label}</option>`).join('')}</select></label>`;}
 function renderAuth(setup,environmentDatabase,registrationEnabled=false,register=false){clearTimeout(toast.timer);$('#toast').classList.remove('visible');app.innerHTML=`<main class="panel auth"><div class="auth-heading">${brand()}${themeControl()}</div><h1>${setup?'初始化服务':register?'注册用户':'用户登录'}</h1><p class="muted">${setup?(environmentDatabase?'数据库已由环境变量配置，请设置管理员密码。初始化令牌位于服务启动日志。':'选择数据库，设置管理员密码。初始化令牌位于服务启动日志。'):'登录后管理源站、切换策略与监控报告。'}</p><form id="auth-form">${setup?input('初始化令牌','token','','password','required autocomplete="off"'):''}${setup?'':input('用户名','username','','text','required minlength="3" maxlength="32" autocomplete="username"')}${input(setup?'管理员密码':'密码','password','','password',`required maxlength="256" ${setup||register?'minlength="12" autocomplete="new-password"':'autocomplete="current-password"'}`)}${setup&&!environmentDatabase?select('数据库','db_kind',{sqlite:'SQLite · 内置数据库',postgresql:'TimescaleDB · PostgreSQL 外部数据库'},'sqlite')+'<div id="pg" hidden>'+input('TimescaleDB 连接地址','db_url','','password','placeholder="postgresql://user:password@host:5432/database"')+'</div>':''}${!setup&&!register?'<label class="checkline"><input name="remember" type="checkbox" aria-describedby="remember-hint"> 在此设备记住我（30 天）</label><p class="hint" id="remember-hint">仅在自己的设备上勾选。</p>':''}<button class="primary" type="submit">${setup?'初始化并登录':register?'注册并登录':'登录'}</button><div class="error"></div></form>${!setup&&registrationEnabled?`<button id="auth-toggle" type="button">${register?'返回登录':'注册新账户'}</button>`:''}</main>`;let f=$('#auth-form');const toggle=$('#auth-toggle');if(toggle)toggle.onclick=()=>renderAuth(false,environmentDatabase,registrationEnabled,!register);if(setup&&!environmentDatabase)f.db_kind.onchange=()=>{$('#pg').hidden=f.db_kind.value!=='postgresql'};f.onsubmit=async e=>{e.preventDefault();const b=f.querySelector('button');b.disabled=true;if(toggle)toggle.disabled=true;try{const payload=Object.fromEntries(new FormData(f));if(!setup&&!register)payload.remember=f.elements.remember.checked;await api(setup?'/setup':register?'/register':'/login','POST',payload);sessionEpoch++;sessionActive=true;startUpdates();await refresh()}catch(e){setError(f,e)}finally{b.disabled=false;if(toggle)toggle.disabled=false}};}
@@ -486,6 +495,33 @@ function exportWindowQuery(s){
     if(!Number.isSafeInteger(from)||!Number.isSafeInteger(until)||from<0||until<=from||until-from>maxHistorySeconds)throw Error('报告时间范围无效');
     return new URLSearchParams({from:String(from),until:String(until)}).toString();
 }
+function reportWindowMarkup(s,window,note){
+    if(!window)return esc(note);
+    const from=new Date(Number(window.from)*1000),until=new Date(Number(window.until)*1000);
+    if(!Number.isFinite(from.getTime())||!Number.isFinite(until.getTime()))return '未能确认报告时间范围。';
+    const formatter=new Intl.DateTimeFormat('zh-CN',{hour:'numeric',timeZoneName:'shortOffset'});
+    const timestamp=value=>{
+        const offset=formatter.formatToParts(value).find(part=>part.type==='timeZoneName')?.value;
+        const label=localDateField(value).replace('T',' ')+(offset?'（'+offset+'）':'');
+        return '<time datetime="'+value.toISOString()+'">'+esc(label)+'</time>';
+    };
+    const timezone=esc(formatter.resolvedOptions().timeZone);
+    return '<span>开始 '+timestamp(from)+'；</span><span>结束（不含） '+timestamp(until)+'。</span>'+
+        '<span class="report-window-note">浏览器时区 '+timezone+'。</span>'+
+        (s.config.mode==='ddns'?'':'<span class="report-window-note">CSV 时间为 UTC。</span>');
+}
+function reportWindowHtml(s){
+    const shown=shownReportWindow;
+    const window=shown?.site===s.id&&shown.query===reportQuery(s)?shown.window:null;
+    return '<p id="report-window-summary" class="report-window" role="status" aria-atomic="true">'+
+        reportWindowMarkup(s,window,'正在读取报告时间范围…')+'</p>';
+}
+function updateReportWindow(s,window,note){
+    const summary=$('#report-window-summary');
+    if(!summary)return;
+    const html=reportWindowMarkup(s,window,note);
+    if(summary.innerHTML!==html)summary.innerHTML=html;
+}
 function setReportExportReady(s,ready){
     if(current!==s.id)return;
     reportExportReady=ready;
@@ -543,7 +579,7 @@ function showHistory(s,checks=false){
         if(!checks)return eventTable(rows,!s);
         if(!rows.length)return '<div class="empty">所选条件下没有检查记录</div>';
         return '<div class="table"><table><thead><tr><th>时间</th><th>源站</th><th>结果</th><th>HTTP</th><th>耗时</th><th>说明</th></tr></thead><tbody>'+
-          rows.map(r=>'<tr><td>'+date(r.ts)+'</td><td>'+esc(sourceNames[r.origin_id]||r.origin_id)+'</td><td>'+esc(resultLabel(r))+'</td><td>'+esc(r.status_code||'—')+'</td><td>'+fmt(r.latency)+'</td><td class="wrap">'+esc(r.detail)+'</td></tr>').join('')+'</tbody></table></div>';
+          rows.map(r=>'<tr><td>'+historyRecordTime(r.ts)+'</td><td>'+esc(sourceNames[r.origin_id]||r.origin_id)+'</td><td>'+esc(resultLabel(r))+'</td><td>'+esc(r.status_code||'—')+'</td><td>'+fmt(r.latency)+'</td><td class="wrap">'+esc(r.detail)+'</td></tr>').join('')+'</tbody></table></div>';
     }
     const pageSummary=result=>'符合条件 '+(total??'—')+' 条，本页 '+result.rows.length+' 条 · '+date(result.window.from)+' 至 '+date(result.window.until)+'（不含）';
     async function fetchPage(cursor){
@@ -595,16 +631,19 @@ function eventDigest(events){
   if(!buckets.has(key))buckets.set(key,[]);
   buckets.get(key).push(e);kinds.set(e.kind,(kinds.get(e.kind)||0)+1);
  }
- if(feedKind&&!kinds.has(feedKind))feedKind='';
+ // Keep an explicit user filter when a refreshed snapshot has no matching events.
+ if(feedKind&&!kinds.has(feedKind))kinds.set(feedKind,0);
  for(const key of feedOpen)if(!buckets.has(key))feedOpen.delete(key);
  const list=[...buckets].filter(([,g])=>!feedKind||g[0].kind===feedKind);
  const pages=Math.max(1,Math.ceil(list.length/12));
+ const summary=feedKind?'筛选匹配 '+kinds.get(feedKind)+' 条记录 · '+list.length+' 组（共载入 '+events.length+' 条记录）':
+  '最近 '+events.length+' 条记录 · '+buckets.size+' 组';
  feedPage=Math.min(Math.max(0,feedPage),pages-1);
- return '<div class="feed-head row between"><div class="row"><h2>最近事件 · 24 小时</h2><small>最近 '+events.length+' 条记录 · '+buckets.size+' 组</small></div><div class="row"><button data-action="history-events" '+(hasFeature('reports')?'':'hidden')+'>筛选事件历史</button><select id="feed-kind" aria-label="事件类型"><option value="">全部事件</option>'+[...kinds].map(([k,n])=>'<option value="'+esc(k)+'" '+(k===feedKind?'selected':'')+'>'+esc(eventNames[k]||k)+' · '+n+'</option>').join('')+'</select><button data-action="feed-prev" '+(feedPage?'':'disabled')+'>上一页</button><small>'+(feedPage+1)+' / '+pages+'</small><button data-action="feed-next" '+(feedPage+1<pages?'':'disabled')+'>下一页</button></div></div><div class="feed-grid">'+list.slice(feedPage*12,feedPage*12+12).map(([key,g])=>{
+ return '<div class="feed-head row between"><div class="row"><h2>最近事件 · 24 小时</h2><small>'+summary+'</small></div><div class="row"><button data-action="history-events" '+(hasFeature('reports')?'':'hidden')+'>筛选事件历史</button><select id="feed-kind" aria-label="事件类型"><option value="">全部事件</option>'+[...kinds].map(([k,n])=>'<option value="'+esc(k)+'" '+(k===feedKind?'selected':'')+'>'+esc(eventName(k))+' · '+n+'</option>').join('')+'</select><button data-action="feed-prev" '+(feedPage?'':'disabled')+'>上一页</button><small>'+(feedPage+1)+' / '+pages+'</small><button data-action="feed-next" '+(feedPage+1<pages?'':'disabled')+'>下一页</button></div></div><div class="feed-grid">'+list.slice(feedPage*12,feedPage*12+12).map(([key,g])=>{
   const e=g[0],s=data.sites.find(x=>x.id===e.site_id);
   const tone=/down|error|timeout/.test(e.kind)?'red':/_up$|confirmed/.test(e.kind)?'green':'blue';
   return `<details class="feed-item" data-feed="${esc(key)}" ${feedOpen.has(key)?'open':''}><summary><time title="${esc(date(e.ts))}">${new Date(e.ts*1000).toLocaleTimeString('zh-CN',{hour12:false})}</time><b style="color:var(--${tone})">${esc(eventName(e.kind))}</b><span>${esc(s?.config.name||e.site_id)}</span><small>${g.length} 条 ▾</small></summary><div>${g.map(x=>'<div>'+esc(x.message)+(x.to_origin?' · '+esc(originName(s,x.from_origin))+' → '+esc(originName(s,x.to_origin)):'')+(x.request_id?'<small> '+esc(x.request_id)+'</small>':'')+'</div>').join('')}${s?'<button data-action="view" data-id="'+esc(s.id)+'">监控报告 ↗</button>':''}</div></details>`;
- }).join('')+(events.length?'':'暂无事件')+'</div>';
+ }).join('')+(list.length?'':feedKind?'当前已载入的事件中暂无所选类型。':'暂无事件')+'</div>';
 }
 function updateFeed(){
  const box=document.getElementById('event-feed');
@@ -624,7 +663,7 @@ function eventTable(events,all=false){
  const cell=(label,content,wrap=false)=>`<td${wrap?' class="wrap"':''}><span class="event-cell-label" aria-hidden="true">${label}</span>${content}</td>`;
  const rows=events.map(e=>{
     const s=data.sites.find(s=>s.id===e.site_id);
-    return '<tr>'+cell('时间',date(e.ts))+(all?cell('站点',esc(s?.config.name||e.site_id)):'')+
+    return '<tr>'+cell('时间',historyRecordTime(e.ts))+(all?cell('站点',esc(s?.config.name||e.site_id)):'')+
       cell('事件','<span>'+esc(eventName(e.kind))+'</span>')+
       cell('说明',esc(e.message)+(e.request_id?'<br><small>RequestId: '+esc(e.request_id)+'</small>':''),true)+
       cell('源站变更',e.to_origin?esc(originName(s,e.from_origin))+' → '+esc(originName(s,e.to_origin)):'—')+'</tr>';
@@ -832,9 +871,10 @@ document.addEventListener('change',e=>{
  wallFilter='';renderWall()
 });
 document.addEventListener('fullscreenchange',()=>{if(wallMode&&sessionActive&&!current)renderWall()});
-function renderOverview(){renderedReportId=null;if(wallMode)return renderWall();const enabled=data.sites.filter(siteEnabled),monitored=enabled.filter(s=>!s.config.representative&&hasFeature('public_monitor')&&s.config.public_url),pub=monitored.filter(s=>s.runtime.public),total=data.metrics.reduce((a,m)=>a+m.total,0),passed=data.metrics.reduce((a,m)=>a+m.passed,0);shell(`<div class="heading"><div><div class="eyebrow">运营总览 / 多云容灾</div><h1>源站运行总览</h1><div class="sub">按网站管理多个供应商，独立监视并切换 CDN 源站与 DNS 记录</div></div><button class="primary" data-action="new" ${canCreate()?'':'disabled'}>＋ 添加站点</button></div>${monitoringNotice()}<div class="grid">${stat('网站 / 管理实例',groupSites(data.sites).length+' / '+data.sites.length,enabled.length+' 个实例已启用')}${stat('公网可用实例',pub.length?pub.filter(s=>availableSample(s.runtime.public)).length+' / '+pub.length:'—',!hasFeature('public_monitor')?'公网监测已禁用':!monitored.length?'暂无启用公网监测的实例':'已配置 '+monitored.length+' 个 · '+(monitored.length-pub.length)+' 个等待首次检查',pub.length?(pub.every(s=>availableSample(s.runtime.public))?'good':'bad'):'neutral')}${stat('24 小时公网检查可用率',pct(passed,total),total?total+' 次检查':monitored.length?'等待首次公网检查':'暂无公网检查记录')}${stat('备用源站运行',enabled.filter(s=>s.config.mode!=='ddns'&&s.runtime.active&&!primaryOrigin(s.config,s.runtime.active)).length,'当前使用备用源站的实例','warn')}</div>${unavailableSitesHtml()}<div class="section row between"><h2>网站与管理实例</h2><div class="row"><span class="muted">统计读取于 ${data.as_of?date(data.as_of):'—'}</span><button data-action="refresh-history">刷新统计</button></div></div><div class="filterbar"><label class="search">搜索网站、域名或源站<input id="site-search" type="search" value="${esc(searchText)}" placeholder="输入关键词" aria-label="搜索网站或管理实例"></label><label>云平台<select id="provider-filter">${options({'':'全部供应商',...providers},providerFilter)}</select></label></div><div id="group-list"></div><div class="panel section" id="event-feed">${eventDigest(data.events)}</div>`);$('#site-search').oninput=e=>{searchText=e.target.value;renderGroups()};$('#provider-filter').onchange=e=>{providerFilter=e.target.value;renderGroups()};renderGroups()}
+const overviewReadWarning=()=>'<div class="monitoring-notice"><strong>总览暂未更新</strong><span>页面保留上次读取的统计和事件，不代表当前状态。可以使用「刷新统计」重试。</span></div>';
+function renderOverview(){renderedReportId=null;if(wallMode)return renderWall();const enabled=data.sites.filter(siteEnabled),monitored=enabled.filter(s=>!s.config.representative&&hasFeature('public_monitor')&&s.config.public_url),pub=monitored.filter(s=>s.runtime.public),total=data.metrics.reduce((a,m)=>a+m.total,0),passed=data.metrics.reduce((a,m)=>a+m.passed,0);shell(`<div class="heading"><div><div class="eyebrow">运营总览 / 多云容灾</div><h1>源站运行总览</h1><div class="sub">按网站管理多个供应商，独立监视并切换 CDN 源站与 DNS 记录</div></div><button class="primary" data-action="new" ${canCreate()?'':'disabled'}>＋ 添加站点</button></div><div id="overview-read-status" role="status" aria-live="polite">${overviewReadFailed?overviewReadWarning():''}</div>${monitoringNotice()}<div class="grid">${stat('网站 / 管理实例',groupSites(data.sites).length+' / '+data.sites.length,enabled.length+' 个实例已启用')}${stat('公网可用实例',pub.length?pub.filter(s=>availableSample(s.runtime.public)).length+' / '+pub.length:'—',!hasFeature('public_monitor')?'公网监测已禁用':!monitored.length?'暂无启用公网监测的实例':'已配置 '+monitored.length+' 个 · '+(monitored.length-pub.length)+' 个等待首次检查',pub.length?(pub.every(s=>availableSample(s.runtime.public))?'good':'bad'):'neutral')}${stat('24 小时公网检查可用率',pct(passed,total),total?total+' 次检查':monitored.length?'等待首次公网检查':'暂无公网检查记录')}${stat('备用源站运行',enabled.filter(s=>s.config.mode!=='ddns'&&s.runtime.active&&!primaryOrigin(s.config,s.runtime.active)).length,'当前使用备用源站的实例','warn')}</div>${unavailableSitesHtml()}<div class="section row between"><h2>网站与管理实例</h2><div class="row"><span class="muted">统计读取于 ${data.as_of?date(data.as_of):'—'}</span><button id="overview-refresh" data-action="refresh-history">刷新统计</button></div></div><div class="filterbar"><label class="search">搜索网站、域名或源站<input id="site-search" type="search" value="${esc(searchText)}" placeholder="输入关键词" aria-label="搜索网站或管理实例"></label><label>云平台<select id="provider-filter">${options({'':'全部供应商',...providers},providerFilter)}</select></label></div><div id="group-list"></div><div class="panel section" id="event-feed">${eventDigest(data.events)}</div>`);$('#site-search').oninput=e=>{searchText=e.target.value;renderGroups()};$('#provider-filter').onchange=e=>{providerFilter=e.target.value;renderGroups()};renderGroups()}
 function siteCard(s){const c=s.config,r=s.runtime,m=data.metrics.find(m=>m.site_id===s.id);if(c.mode==='ddns')return ddnsCard(s);return `<article class="site"><div class="row between"><div><h2>${esc(c.name)}</h2><div class="muted">${esc(c.domain)}</div></div>${statusTag(providers[c.provider]||c.provider,'info')}</div><div class="row">${statusTag(displayStatus(c,r),!siteEnabled(s)?'neutral':r.status==='primary'?(availableSample(r.health?.[r.active]?.last)?'good':'neutral'):r.status==='fallback'?'warn':r.status==='cloud_error'||r.status==='no_healthy'?'bad':'neutral')}${displayStatus(c,r)===modes[c.mode]?'':statusTag(modes[c.mode])}${dnsProvider(c)?statusTag(dnsType(c)):''}${c.origin_mode&&c.origin_mode!=='direct'?statusTag(originModes[c.origin_mode]):''}${publicTag(c,r)}</div>${failureLines(s)}<div class="origins">${c.origins.map((o,i)=>{const h=r.health?.[o.id],active=activeInGroup(o,r.active),member=(o.members||[]).find(m=>m.id===r.active);return `<div class="origin ${active?'active':''}"><div class="row"><span class="rank">${grouped(c)?priorityOf(o,i):i+1}</span><div><strong>${esc(o.name)}${active?(siteEnabled(s)?' · 当前':' · 上次记录'):''}</strong><div class="target">${esc(member?member.name+' · '+member.target:o.target||((o.members||[]).length+' 个成员'))}</div>${portSummary(member||o)?'<small>'+esc(portSummary(member||o))+'</small>':''}</div></div><div>${monitorHealthTag(c,h)}<div class="muted" style="text-align:right;font-size:11px">${h?.last?fmt(h.last.latency):'—'}</div></div></div>`}).join('')}</div><div class="row between"><small>24h 公网可用率 ${m?pct(m.passed,m.total):'—'}</small><div class="row">${monitorButton(s)}<button data-action="edit" data-id="${esc(s.id)}">配置</button><button data-action="view" data-id="${esc(s.id)}">监控报告</button></div></div>${r.cloud_error?`<div class="banner">${esc(r.cloud_error)}</div>`:''}</article>`}
-function renderReportShell(s){renderedReportId=s.id;const c=s.config,r=s.runtime;if(c.mode==='ddns'){renderDdnsReport(s);return}shell(`<div class="heading"><div><button data-action="back">← 总览</button><h1 style="margin-top:12px">${esc(c.name)}</h1><div class="muted">${esc(websiteOf(c))} · ${esc(providers[c.provider]||c.provider)} · ${esc(c.domain)}${dnsProvider(c)?' · '+esc(dnsType(c)):''} · ${esc(modes[c.mode])} · ${esc(originModeOptions(c)[c.origin_mode||'direct']||originModes[c.origin_mode||'direct'])} · ${esc(displayStatus(c,r))}</div></div><div class="row">${monitorButton(s)}<button data-action="probe" data-id="${esc(s.id)}" ${hasFeature('manual_checks')&&configEnabled(c)?'':'hidden'}>立即检查源站</button><button data-action="verify" data-id="${esc(s.id)}" ${hasFeature('cloud_verify')&&c.provider!=='standalone'?'':'hidden'}>查询云端</button><button data-action="edit" data-id="${esc(s.id)}">站点配置</button></div></div>${monitoringNotice(c)}<div class="grid">${c.provider==='standalone'?stat('监测对象',c.domain,c.public_url):stat(siteEnabled(s)?'当前源站':'上次记录源站',originName(s,r.active),r.observed_target||'暂无云端记录')}${reportPublicStat(c,r)}${stat(siteEnabled(s)?'最近检查':'上次检查',r.last_cycle?new Date(r.last_cycle*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—',date(r.last_cycle))}${c.provider==='standalone'?stat('切换','不适用','纯首页监测'):stat('最近切换',r.last_switch?new Date(r.last_switch*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—',date(r.last_switch))}</div><div class="panel section"><h2>${siteEnabled(s)?(c.provider==='standalone'?'网站实时监测':'源站实时状态与切换条件'):(c.provider==='standalone'?'网站上次监测记录':'源站上次状态与切换条件')}</h2><div class="table detail-table${siteEnabled(s)?'':' monitoring-paused'}"><table><thead><tr><th>优先级</th><th>源站</th><th>状态</th><th>连续成功 / 故障</th><th>${siteEnabled(s)?'本次条件':'上次条件'}</th><th>检查结果</th></tr></thead><tbody>${reportOrigins(c).map((o,i)=>{const h=r.health?.[o.id],rank=c.origins.findIndex(g=>g.id===o.id);return `<tr><td>${rank<0?'组内成员':grouped(c)?'P'+priorityOf(c.origins[rank],rank):rank===0?'主源站':'备用 '+rank}</td><td>${esc(o.name)}${r.active===o.id?(siteEnabled(s)?' · 当前':' · 上次记录'):''}<br><small>${esc(o.target||((o.members||[]).length+' 个成员'))}</small></td><td>${monitorHealthTag(c,h)}${siteEnabled(s)&&availableSample(h?.last)&&h.status!=='healthy'?'<br>'+sampleTag(h.last):''}</td><td>${h?.successes||0} / ${h?.failures||0}</td><td class="wrap">${o.members?.length?`<div>${o.min_healthy} / ${o.members.length} 最低健康数</div>`:o.failure_conditions.map((v,j)=>`<div class="${h?.last?.conditions?.[j]?'bad':'muted'}">${h?.last?.conditions?.[j]?'✓':'○'} ${esc(describeCondition(v))}</div>`).join('')}</td><td class="wrap">${esc(h?.last?.detail||'暂无数据')}<br><small>${h?.last?fmt(h.last.latency):'—'}</small></td></tr>`}).join('')}</tbody></table></div></div><div class="section row between" ${hasFeature('reports')?'':'hidden'}><h2>${siteEnabled(s)?'历史监控报告':'历史监控报告 · 停用期间无新检查'}</h2><div class="row"><button data-action="refresh-history">刷新统计</button><button ${hasFeature('reports')?'':'hidden'} data-action="export" data-id="${esc(s.id)}" disabled title="等待报告加载完成">导出 CSV</button><button data-action="history-probes" data-id="${esc(s.id)}">检查记录</button><button data-action="history-site-events" data-id="${esc(s.id)}">筛选事件</button><button data-action="report-dates" data-id="${esc(s.id)}">自定义时间</button><select id="range" aria-label="历史时间范围" style="width:auto">${rangeMarker(s)+options(reportRanges,reportDates?.site===s.id?'':String(hours))}</select></div></div><div id="history" class="panel empty" ${hasFeature('reports')?'':'hidden'}>正在读取历史数据…</div>`);$('#range').onchange=e=>{reportDates=null;hours=Number(e.target.value);loadReport(s)};}
+function renderReportShell(s){renderedReportId=s.id;const c=s.config,r=s.runtime;if(c.mode==='ddns'){renderDdnsReport(s);return}shell(`<div class="heading"><div><button data-action="back">← 总览</button><h1 style="margin-top:12px">${esc(c.name)}</h1><div class="muted">${esc(websiteOf(c))} · ${esc(providers[c.provider]||c.provider)} · ${esc(c.domain)}${dnsProvider(c)?' · '+esc(dnsType(c)):''} · ${esc(modes[c.mode])} · ${esc(originModeOptions(c)[c.origin_mode||'direct']||originModes[c.origin_mode||'direct'])} · ${esc(displayStatus(c,r))}</div></div><div class="row">${monitorButton(s)}<button data-action="probe" data-id="${esc(s.id)}" ${hasFeature('manual_checks')&&configEnabled(c)?'':'hidden'}>立即检查源站</button><button data-action="verify" data-id="${esc(s.id)}" ${hasFeature('cloud_verify')&&c.provider!=='standalone'?'':'hidden'}>查询云端</button><button data-action="edit" data-id="${esc(s.id)}">站点配置</button></div></div>${monitoringNotice(c)}<div class="grid">${c.provider==='standalone'?stat('监测对象',c.domain,c.public_url):stat(siteEnabled(s)?'当前源站':'上次记录源站',originName(s,r.active),r.observed_target||'暂无云端记录')}${reportPublicStat(c,r)}${stat(siteEnabled(s)?'最近检查':'上次检查',r.last_cycle?new Date(r.last_cycle*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—',date(r.last_cycle))}${c.provider==='standalone'?stat('切换','不适用','纯首页监测'):stat('最近切换',r.last_switch?new Date(r.last_switch*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—',date(r.last_switch))}</div><div class="panel section"><h2>${siteEnabled(s)?(c.provider==='standalone'?'网站实时监测':'源站实时状态与切换条件'):(c.provider==='standalone'?'网站上次监测记录':'源站上次状态与切换条件')}</h2><div class="table detail-table${siteEnabled(s)?'':' monitoring-paused'}"><table><thead><tr><th>优先级</th><th>源站</th><th>状态</th><th>连续成功 / 故障</th><th>${siteEnabled(s)?'本次条件':'上次条件'}</th><th>检查结果</th></tr></thead><tbody>${reportOrigins(c).map((o,i)=>{const h=r.health?.[o.id],rank=c.origins.findIndex(g=>g.id===o.id);return `<tr><td>${rank<0?'组内成员':grouped(c)?'P'+priorityOf(c.origins[rank],rank):rank===0?'主源站':'备用 '+rank}</td><td>${esc(o.name)}${r.active===o.id?(siteEnabled(s)?' · 当前':' · 上次记录'):''}<br><small>${esc(o.target||((o.members||[]).length+' 个成员'))}</small></td><td>${monitorHealthTag(c,h)}${siteEnabled(s)&&availableSample(h?.last)&&h.status!=='healthy'?'<br>'+sampleTag(h.last):''}</td><td>${h?.successes||0} / ${h?.failures||0}</td><td class="wrap">${o.members?.length?`<div>${o.min_healthy} / ${o.members.length} 最低健康数</div>`:o.failure_conditions.map((v,j)=>`<div class="${h?.last?.conditions?.[j]?'bad':'muted'}">${h?.last?.conditions?.[j]?'✓':'○'} ${esc(describeCondition(v))}</div>`).join('')}</td><td class="wrap">${esc(h?.last?.detail||'暂无数据')}<br><small>${h?.last?fmt(h.last.latency):'—'}</small></td></tr>`}).join('')}</tbody></table></div></div><div class="section row between" ${hasFeature('reports')?'':'hidden'}><h2>${siteEnabled(s)?'历史监控报告':'历史监控报告 · 停用期间无新检查'}</h2><div class="row"><button data-action="refresh-history">刷新统计</button><button ${hasFeature('reports')?'':'hidden'} data-action="export" data-id="${esc(s.id)}" disabled title="等待报告加载完成">导出 CSV</button><button data-action="history-probes" data-id="${esc(s.id)}">检查记录</button><button data-action="history-site-events" data-id="${esc(s.id)}">筛选事件</button><button data-action="report-dates" data-id="${esc(s.id)}">自定义时间</button><select id="range" aria-label="历史时间范围" style="width:auto">${rangeMarker(s)+options(reportRanges,reportDates?.site===s.id?'':String(hours))}</select></div>${reportWindowHtml(s)}</div><div id="history" class="panel empty" ${hasFeature('reports')?'':'hidden'}>正在读取历史数据…</div>`);$('#range').onchange=e=>{reportDates=null;hours=Number(e.target.value);loadReport(s)};}
 function describeCondition(c){return conditions[c.kind]+(c.kind.startsWith('http_status')?` ${c.min}–${c.max}`:c.kind.startsWith('header_')?` ${c.name}${c.kind==='header_equals'?' = '+c.value:c.kind.includes('not_equals')?' ≠ '+c.value:''}`:c.kind.startsWith('body_')?' '+c.value:c.kind==='latency_at_least'?' '+c.milliseconds+' ms':'')}
 const palette=Array.from({length:8},(_,i)=>`var(--series-${i+1})`);
 // Cache the render closure on the chart's own DOM node so replaced reports are
@@ -896,14 +936,58 @@ function historyHtml(report,s,onChart){if(s.config.mode==='ddns')return eventTab
         onChart?.(render);
     }
     const heat=ids.map(o=>`<div class="heat-row"><span class="heat-label" title="${esc(o.name)}">${esc(o.name)}</span><div class="heat">${ts.map(t=>{const v=m.get(o.id+':'+t);if(!v)return '<span class="cell" title="无检查数据"></span>';const bad=v.eligible,sup=v.total-v.passed-bad,a=v.passed/v.total*100,b=(v.passed+sup)/v.total*100;return `<span class="cell" title="${labels.get(t)} · 可用 ${v.passed} · 条件未满足 ${sup} · 故障 ${bad}" style="background:linear-gradient(to right,var(--green) ${a}%,var(--amber) ${a}% ${b}%,var(--red) ${b}%)"></span>`}).join('')}</div></div>`).join('');return `<div class="panel"><h2>可用性时间轴</h2><p class="hint">每一色块为一个时间区间；无检查记录的区间显示为灰色。</p><div class="timeline">${heat}</div><div class="legend"><span class="good">● 可用</span><span class="warn">● 不可用，切换条件未满足</span><span class="bad">● 不可用，切换条件满足</span><span class="neutral">● 无数据</span></div></div><div class="panel section"><h2>响应时间趋势 (ms)</h2>${chart}</div><div class="panel section"><h2>可用性统计</h2><div class="table statistics-table"><table><thead><tr><th>对象</th><th>可用率</th><th>检查次数</th><th>可用</th><th>条件满足的故障</th><th>条件未满足的异常</th><th>平均响应时间</th></tr></thead><tbody>${rows.map(v=>`<tr><td>${esc(v.o.name)}</td><td>${pct(v.good,v.n)}<div class="bar">${v.n?`<span style="width:${100*v.good/v.n}%;background:var(--green)"></span><span style="width:${100*v.supp/v.n}%;background:var(--amber)"></span><span style="width:${100*v.bad/v.n}%;background:var(--red)"></span>`:''}</div></td><td>${v.n}</td><td class="good">${v.good}</td><td class="bad">${v.bad}</td><td class="warn">${v.supp}</td><td>${fmt(v.avg)}</td></tr>`).join('')}</tbody></table></div></div>${failedChecks(report,s,ids)}<div class="panel section"><h2>切换与故障历史</h2>${eventTable(report.events)}</div>`}
-async function loadReport(s){const g=++reportGeneration,query=reportQuery(s);setReportExportReady(s,false);try{const r=await api('/sites/'+s.id+'/report?'+query);if(g===reportGeneration&&current===s.id&&$('#history')){const history=$('#history');let renderChart;
+async function loadReport(s){const g=++reportGeneration,query=reportQuery(s);setReportExportReady(s,false);
+    if(current===s.id&&(shownReportWindow?.site!==s.id||shownReportWindow.query!==query)){
+        updateReportWindow(s,null,'正在读取所选时间范围；下方若仍有内容，显示的是上次报告。');
+    }
+    try{const r=await api('/sites/'+s.id+'/report?'+query);if(g===reportGeneration&&current===s.id&&$('#history')){const history=$('#history');let renderChart;
         history.className='';history.innerHTML=historyHtml(r,s,render=>{renderChart=render});
         bindHistoryChart(history,renderChart);
         const from=r.since,until=r.until+1;
         shownReportWindow=Number.isSafeInteger(from)&&Number.isSafeInteger(until)&&from>=0&&until>from&&until-from<=maxHistorySeconds?{site:s.id,query,window:{from:String(from),until:String(until)}}:null;
+        updateReportWindow(s,shownReportWindow?.window,'未能确认报告时间范围。');
         setReportExportReady(s,!!shownReportWindow);
-    }}catch(e){if(g===reportGeneration&&current===s.id&&$('#history')){shownReportWindow=null;setReportExportReady(s,false);$('#history').textContent=e.message}}}
-async function refresh(){if(!sessionActive)return;if(polling){refreshAgain=true;return}polling=true;const epoch=sessionEpoch;try{const next=await api('/overview');if(epoch!==sessionEpoch||!sessionActive)return;data=next;if(modal.open)return;const s=data.sites.find(s=>s.id===current);if(s){const scroll=window.scrollY,previous=renderedReportId===s.id?$('#history'):null;renderReportShell(s);if(previous&&$('#history'))$('#history').replaceWith(previous);window.scrollTo(0,previous?scroll:0);if(hasFeature('reports'))await loadReport(s)}else{const scroll=renderedReportId?0:window.scrollY;current=null;renderOverview();window.scrollTo(0,scroll)}}finally{polling=false;if(refreshAgain){refreshAgain=false;queueMicrotask(()=>{if(sessionActive)refresh().catch(e=>{if(sessionActive)toast(e.message)})})}}}
+    }}catch(e){if(g===reportGeneration&&current===s.id&&$('#history')){
+        shownReportWindow=null;
+        updateReportWindow(s,null,'未能确认报告时间范围。');
+        setReportExportReady(s,false);
+        $('#history').textContent=e.message;
+    }}}
+async function refresh(){
+ if(!sessionActive)return;
+ if(polling){refreshAgain=true;return}
+ polling=true;const epoch=sessionEpoch;
+ try{
+  let next;
+  try{next=await api('/overview')}catch(error){
+   if(epoch!==sessionEpoch||!sessionActive)return;
+   const notice=!current&&!wallMode&&$('#overview-read-status');
+   if(!notice)throw error;
+   overviewReadFailed=true;
+   if(!notice.firstElementChild)notice.innerHTML=overviewReadWarning();
+   return;
+  }
+  if(epoch!==sessionEpoch||!sessionActive)return;
+  data=next;overviewReadFailed=false;
+  if(modal.open)return;
+  const s=data.sites.find(s=>s.id===current);
+  if(s){
+   const scroll=window.scrollY,previous=renderedReportId===s.id?$('#history'):null;
+   renderReportShell(s);
+   if(previous&&$('#history'))$('#history').replaceWith(previous);
+   window.scrollTo(0,previous?scroll:0);
+   if(hasFeature('reports'))await loadReport(s);
+  }else{
+   const scroll=renderedReportId?0:window.scrollY;
+   const restoreRefresh=document.activeElement?.id==='overview-refresh';
+   current=null;renderOverview();window.scrollTo(0,scroll);
+   if(restoreRefresh)$('#overview-refresh')?.focus({preventScroll:true});
+  }
+ }finally{
+  polling=false;
+  if(refreshAgain){refreshAgain=false;queueMicrotask(()=>{if(sessionActive)refresh().catch(e=>{if(sessionActive)toast(e.message)})})}
+ }
+}
 function csvCell(value){let s=String(value??'');if(/^[=+\-@\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}
 async function exportReport(s){
     const range=reportDates?.site===s.id?'custom':hours+'h';

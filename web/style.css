@@ -282,3 +282,7 @@ dialog.standalone-dialog{max-width:min(620px,calc(100vw - 16px));overflow-x:hidd
   .events-table td:last-child{grid-column:1/-1}
 }
 .history-query .error:empty{display:none}
+
+.history-record-offset{white-space:nowrap;font-variant-numeric:tabular-nums}
+.report-window{flex:1 0 100%;min-inline-size:0;display:flex;flex-wrap:wrap;gap:3px 12px;margin:0 0 10px;color:var(--text);font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.report-window-note{color:var(--muted)}

@@ -44,6 +44,18 @@
   const click=selector=>{const el=document.querySelector(selector);assert(el,'missing '+selector);el.click()};
   const select=(selector,value)=>{const el=document.querySelector(selector);assert(el&&Array.from(el.options).some(o=>o.value===value),'option missing '+selector+' '+value);el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}))};
   const openHistory=action=>click('[data-action='+action+']');
+  const reportWindow=()=>document.querySelector('#report-window-summary');
+  const assertReportWindow=(expected,csv=true)=>{
+    const summary=reportWindow();
+    assert(summary&&summary.getAttribute('role')==='status'&&summary.getAttribute('aria-atomic')==='true','REPORT_RANGE_STATUS_REQUIRED');
+    const dates=[...summary.querySelectorAll('time')].map(el=>el.dateTime);
+    assert(dates.length===2&&dates[0]===new Date(expected.from*1000).toISOString()&&dates[1]===new Date(expected.until*1000).toISOString(),'incorrect visible server report bounds');
+    assert(summary.textContent.includes('结束（不含）')&&summary.textContent.includes(Intl.DateTimeFormat().resolvedOptions().timeZone),'missing timezone and end semantics');
+    assert(summary.textContent.includes('CSV 时间为 UTC')===csv,'wrong CSV timezone affordance');
+    const viewport=summary.getBoundingClientRect();
+    assert(viewport.width>0&&viewport.left>=-1&&viewport.right<=innerWidth+1&&summary.scrollWidth<=summary.clientWidth+1,'visible report range overflow');
+    return summary;
+  };
   const query=async(expected,path,filters={})=>{
     const before=state.histories.length;click('#modal button[type=submit],#modal form button.primary');
     await wait(()=>state.histories.length===before+1&&document.querySelector('#modal .history-summary')?.textContent.includes('本页'),'history did not render');
@@ -144,28 +156,36 @@
   };
   window.runHistoryWindowAcceptance=async()=>{
     await wait(()=>document.querySelector('[data-action=view][data-id=ordinary]'),'overview missing');
-    click('[data-action=view][data-id=ordinary]');await waitReport('ordinary','24');
+    click('[data-action=view][data-id=ordinary]');assertReportWindow(await waitReport('ordinary','24'));
     select('#range','2160');let r=await waitReport('ordinary','2160');openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary',order:'newest'});close();
     assert(r.until-r.from===90*86400+1,'90 day inclusive final second');
     // The second local 01:45 must not round-trip to the first occurrence.
-    select('#range','1');r=await waitReport('ordinary','1');clock+=120;await exportShown(r);
+    select('#range','1');r=await waitReport('ordinary','1');
+    const repeated=assertReportWindow(r).querySelectorAll('time');
+    assert(!repeated[0].textContent.includes('GMT-5')&&repeated[1].textContent.includes('GMT-5')&&repeated[0].textContent!==repeated[1].textContent,'ambiguous repeated local hour');
+    clock+=120;await exportShown(r);
     openHistory('history-site-events');await query(r,'/api/history/events',{site:'ordinary'});close();
     state.deferNextReport=true;select('#range','6');await wait(()=>!!state.releaseDeferredReport,'delayed report request missing');
-    await blockedExport();state.releaseDeferredReport();r=await waitReport('ordinary','6');openHistory('history-probes');
+    assert(reportWindow().textContent.includes('上次报告')&&!reportWindow().querySelector('time'),'old report range presented as the pending result');
+    assert(document.querySelector('#history').textContent.includes('fixture-report-ordinary-1'),'loading discarded existing report content');
+    await blockedExport();state.releaseDeferredReport();r=await waitReport('ordinary','6');assertReportWindow(r);openHistory('history-probes');
     select('#modal [name=origin]','origin-fixture');select('#modal [name=result]','eligible_failure');select('#modal [name=order]','oldest');
     await query(r,'/api/sites/ordinary/history/checks',{origin:'origin-fixture',result:'eligible_failure',order:'oldest'});close();
     click('[data-action=report-dates]');const f=document.querySelector('#modal form');assert(+f.elements.from.dataset.epoch===r.from&&+f.elements.until.dataset.epoch===r.until,'custom picker did not inherit selected report');
     f.elements.from.value='2025-10-31T02:00:00';f.elements.until.value='2025-10-31T05:00:00';
     const custom={from:Math.floor(Date.parse(f.elements.from.value)/1000),until:Math.floor(Date.parse(f.elements.until.value)/1000)};
-    click('#modal form button.primary');r=await waitReport('ordinary','custom');assert(r.from===custom.from&&r.until===custom.until,'custom edits ignored');await exportShown(r);
+    click('#modal form button.primary');r=await waitReport('ordinary','custom');assert(r.from===custom.from&&r.until===custom.until,'custom edits ignored');assertReportWindow(r);await exportShown(r);
     openHistory('history-site-events');select('#modal [name=kind]','origin_down');await query(r,'/api/history/events',{site:'ordinary',kind:'origin_down'});close();
-    state.failNextReport=true;select('#range','24');await wait(()=>document.querySelector('#history')?.textContent.includes('fixture report failure'),'report failure not shown');await blockedExport();
+    state.failNextReport=true;select('#range','24');await wait(()=>document.querySelector('#history')?.textContent.includes('fixture report failure'),'report failure not shown');
+    assert(reportWindow().textContent.includes('未能确认')&&!reportWindow().querySelector('time'),'failed report retained stale bounds');
+    await blockedExport();
     select('#range','6');await waitReport('ordinary','6');assert(!document.querySelector('[data-action=export]').disabled,'recovered report export disabled');
     click('[data-action=back]');await wait(()=>document.querySelector('[data-action=history-events]'),'overview return missing');openHistory('history-events');
     const globalFrom=Math.floor(Date.now()/1000)-86400;select('#modal [name=site]','ordinary');select('#modal [name=provider]','edgeone');select('#modal [name=kind]','origin_down');
     const before=state.histories.length;click('#modal form button.primary');await wait(()=>state.histories.length===before+1,'global history missing');const g=state.histories.at(-1).q;
     assert(+g.until-+g.from===86400&&Math.abs(+g.from-globalFrom)<=2&&+g.from!==custom.from&&g.site==='ordinary'&&g.provider==='edgeone'&&g.kind==='origin_down','global range or filters leaked');close();
     click('[data-action=view][data-id=ddns]');r=await waitReport('ddns','6');const combo=document.querySelector('#range');assert(combo.value==='6'&&combo.getAttribute('aria-label')==='历史时间范围'&&Array.from(combo.options).some(o=>o.value==='2160'),'DDNS preset/name mismatch');
+    assertReportWindow(r,false);
     openHistory('history-site-events');await query(r,'/api/history/events',{site:'ddns'});
     assert(document.documentElement.scrollWidth<=innerWidth+1,'document overflow');
     const bar=document.querySelector('#modal .filterbar').getBoundingClientRect(),button=document.querySelector('#modal form button.primary').getBoundingClientRect();assert(button.top-bar.bottom<=26,'unnecessary empty history filter gap');
