@@ -58,6 +58,7 @@ jobs:
         run: |
           node --check web/app.js
           node --test tests/event_names.cjs
+          node --test tests/wall_history_tail.cjs
           python3 tests/integration.py target/release/originpilot
           python3 tests/history.py target/release/originpilot
           python3 tests/session_persistence.py target/release/originpilot
