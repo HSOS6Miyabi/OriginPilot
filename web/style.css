@@ -158,6 +158,14 @@ main:has(.wall),main:has(#group-list){max-width:none;width:100%;padding:14px cla
 .wall h2{font-size:16px}
 .wall small{color:var(--muted);font-size:12px;font-weight:450}
 .wall-tools select{width:auto;max-width:240px;padding:6px 10px}
+.wall-range-pair{display:grid;grid-template-columns:repeat(2,minmax(126px,1fr));gap:10px;align-items:center;min-width:0;width:min(100%,340px)}
+.wall-range-pair label{display:grid;gap:3px;min-width:0;padding:6px 9px;border:1px solid var(--border);border-radius:9px}
+.wall-range-pair label>span{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:12px}
+.wall-range-pair output{font-weight:600;white-space:nowrap}
+.wall-range-pair .wall-range-budget{grid-column:1/-1;font-size:12px}
+.wall-range-pair input[type=range]{width:100%;min-width:0;margin:0;min-height:28px;padding:0;accent-color:var(--blue)}
+.wall-range-pair input[type=range]:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+@media(max-width:440px){.wall-range-pair{width:100%;grid-template-columns:minmax(0,1fr)}.wall-range-pair input[type=range]{min-height:44px}}
 .wall-stats,.wall-top,.wall-middle,.wall-cards{display:grid;gap:12px;min-width:0}
 .wall-stats{grid-template-columns:repeat(6,minmax(0,1fr))}
 .wall-top,.wall-middle{grid-template-columns:minmax(270px,.74fr) repeat(2,minmax(0,1.15fr))}
@@ -192,7 +200,7 @@ main:has(.wall),main:has(#group-list){max-width:none;width:100%;padding:14px cla
 .wall-pick strong{display:block;font-size:15px;padding-right:60px}
 .wall button.wall-report{position:absolute;right:8px;top:7px;color:var(--accent);font-size:12px}
 .wall-heat{margin:8px 0;gap:1px}
-.wall-heat i{height:10px}
+.wall-heat i{height:10px}.wall-heat.dense{gap:0;min-width:0}.wall-heat.dense i{min-width:0;border-radius:0}.wall-history-status:empty{height:0;overflow:hidden}
 .wall-cell{display:flex;flex-wrap:wrap;justify-content:space-between;border-left:3px solid var(--tone);background:color-mix(in srgb,var(--tone) 8%,var(--surface));padding:4px 7px;margin-top:4px;font-size:12px}
 html:has(dialog[open]){overflow:hidden}
 dialog:has(#editor)[open]{width:min(1560px,95vw);height:min(92dvh,1100px);max-height:none;max-width:none;overflow:hidden;padding:0;display:grid;grid-template-rows:auto minmax(0,1fr)}

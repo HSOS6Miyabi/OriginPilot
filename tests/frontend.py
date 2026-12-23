@@ -17,7 +17,7 @@ def main():
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
     history_fixture=[];history_queries=[];report_requests=[]
-    wall_anchor=None;wall_edges=[]
+    wall_anchor=None;wall_edges=[];wall_budget_error=False
     smtp_has_password=False
     def smtp_response():
         return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
@@ -82,7 +82,14 @@ def main():
         elif '/report?' in path:
             report_requests.append(path)
             params=parse_qs(urlsplit(path).query)
+            explicit_bucket=params.pop('bucket_seconds',None)
+            if explicit_bucket is not None:
+                assert len(explicit_bucket)==1
+                explicit_bucket=int(explicit_bucket[0])
+                assert 30<=explicit_bucket<=86400
             if wall_anchor is not None and path.startswith('/sites/wall-edge-'):
+                if wall_budget_error and explicit_bucket is not None:
+                    return route.fulfill(status=400,content_type='application/json',body=json.dumps({'error':'历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。'}))
                 # The fifth report is handled after the first four-slot wave.
                 # Model its later server clock without sleeping in the CI route.
                 now=wall_anchor+(2 if len(wall_edges)>=4 else 0)
@@ -92,15 +99,16 @@ def main():
                     since,until=int(params['from'][0]),int(params['until'][0])
                 wall_edges.append((since,until))
                 edge=wall_anchor-3599
-                buckets=[{'origin_id':'@public','ts':edge,'total':1,'passed':1,'eligible':0,'avg_ms':30,'min_ms':30,'max_ms':30}] if since<=edge<until else []
-                return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':since,'until':until-1,'bucket_seconds':30,'buckets':buckets,'events':[],'failures':[]}))
+                interval=explicit_bucket or 30
+                buckets=[{'origin_id':'@public','ts':(edge//interval)*interval if explicit_bucket else edge,'total':1,'passed':1,'eligible':0,'avg_ms':30,'min_ms':30,'max_ms':30}] if since<=edge<until else []
+                return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':since,'until':until-1,'bucket_seconds':interval,'buckets':buckets,'events':[],'failures':[]}))
             if set(params)=={'hours'}:
                 now=int(time.time());hours=int(params['hours'][0]);since=now-hours*3600
             elif set(params)=={'from','until'}:
                 since=int(params['from'][0]);now=int(params['until'][0])-1
                 assert 0<=since<=now and now-since<=90*86400,params
             else:raise AssertionError('report window must be relative hours or exact from/until')
-            interval=max(30,(now-since)//120);start=since//interval*interval;buckets=[]
+            interval=explicit_bucket or max(30,(now-since)//120);start=since//interval*interval;buckets=[]
             site=next(s for s in sites if s['id']==path.split('/')[2]);
             if site['id'] in ('paused-ui-old','paused-ui-empty'):
                 origin=site['config']['origins'][0]['id'];ts=(now-600)//interval*interval
@@ -108,7 +116,7 @@ def main():
                 failures=[] if not data else [{'origin_id':origin,'ts':ts,'latency':50,'status_code':503,'detail':'HTTP 503'}]
                 return route.fulfill(status=200,content_type='application/json',body=json.dumps({'since':since,'until':now,'bucket_seconds':interval,'buckets':data,'events':[],'failures':failures}))
             for j,o in enumerate([{'id':'@public'},*site['config']['origins']]):
-                for k in range(120):
+                for k in range((now-start)//interval+1 if explicit_bucket else 120):
                     ts=start+k*interval;n=30;bad=0;supp=0
                     if j in (0,1) and 43<=k<=50:bad=12
                     if j==1 and 87<=k<=93:supp=19
@@ -877,6 +885,47 @@ def main():
         page.locator('a[href="#wall"]').click()
         expect(page.locator('.wall-stats article').filter(has_text='检查通过率')).to_contain_text('5 次检查')
         assert wall_edges==[(wall_anchor-3600,wall_anchor+1)]*5,wall_edges
+        # Unlike the old fixed/default bucket, independent keyboard changes affect
+        # only their own value. Test the largest practical 23h/120s dense view.
+        bucket=page.locator('#wall-bucket')
+        hours_slider=page.locator('#wall-hours')
+        status=page.locator('#wall-history-status')
+        chart=page.locator('#wall-chart-selection')
+        bucket.press('ArrowRight')
+        expect(bucket).to_have_value('2')
+        expect(hours_slider).to_have_value('1')
+        hours_slider.press('End')
+        hours_slider.press('ArrowLeft')
+        expect(hours_slider).to_have_value('23')
+        expect(bucket).to_have_value('2')
+        expect(status).to_contain_text('结果已准备')
+        chart.click()
+        expect(chart).to_contain_text('最近 23 小时 · 粒度 2 分钟')
+        heat=page.locator('.wall-heat.dense').first
+        expect(heat.locator('i')).to_have_count(691)
+        for width in (390,1440):
+            page.set_viewport_size({'width':width,'height':844})
+            expect(heat.locator('i')).to_have_count(691)
+            assert heat.evaluate('el=>el.scrollWidth<=el.clientWidth+1')
+            assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+            # Independent style boundary, not a claim that the slider can select
+            # an exact 720-bin span. Keep all nodes and test the same card CSS.
+            assert heat.evaluate("""el=>{
+                const sample=el.cloneNode(true);el.parentNode.append(sample);
+                try{while(sample.children.length<720)sample.append(sample.firstElementChild.cloneNode(true));return sample.children.length===720&&sample.scrollWidth<=sample.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth+1;}finally{sample.remove()}
+            }""")
+        old_chart=chart.inner_text()
+        wall_budget_error=True
+        bucket.press('ArrowRight')
+        expect(bucket).to_have_value('3')
+        expect(hours_slider).to_have_value('23')
+        expect(status).to_contain_text('60000 个采样结果')
+        assert page.evaluate('document.activeElement.id')=='wall-bucket'
+        expect(status).to_have_attribute('role','status')
+        expect(status).to_have_attribute('aria-live','polite')
+        expect(chart).to_have_text(old_chart)
+        expect(heat.locator('i')).to_have_count(691)
+        wall_budget_error=False
         page.locator('a[href="#overview"]').click();wall_anchor=None
         sites[:]=original_sites;events[:]=original_events;configured.clear();configured.update(original_config)
         page.evaluate("refresh()")

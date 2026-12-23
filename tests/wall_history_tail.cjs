@@ -1,7 +1,7 @@
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict'),{test}=require('node:test');
 const app=fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8');
 const pick=(a,b)=>{const start=app.indexOf(a),end=app.indexOf(b,start+1);assert.ok(start>=0&&end>start);return app.slice(start,end);};
-const code=pick('let wallAbort=', 'function wallTabs(')+pick('function wallRows(', 'function wallPlot(');
+const code=pick('function monitorSampleFresh(', 'const monitorHealthTag=')+pick('let wallAbort=', 'function wallTabs(')+pick('function wallRows(', 'function wallPlot(');
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function harness(ids=['alpha','beta']){
  const timers=new Map(),pending=[];let seq=0;
@@ -11,15 +11,16 @@ function harness(ids=['alpha','beta']){
   availableSample:x=>x.ok,priorityOf:()=>1,location:{hash:'#wall'},sessionEpoch:42,current:null,
   modal:{open:false},sessionActive:true,document:{visibilityState:'visible',querySelector:()=>null},renderWall:()=>{},
   setTimeout:(f,ms)=>{const n=++seq;timers.set(n,{f,due:c.time+ms});return n;},clearTimeout:n=>timers.delete(n),
-  requests:[],states:Object.fromEntries(ids.map(id=>[id,true])),data:{sites,as_of:10000},defer:false,active:0,peak:0, serverNow:10000, differingReports:new Set(), noRecords:new Set(),
+  requests:[],states:Object.fromEntries(ids.map(id=>[id,true])),data:{sites,as_of:10000},defer:false,active:0,peak:0, serverNow:10000, differingReports:new Set(), noRecords:new Set(), rowBudgetRejected:new Set(),
   api:(url,method,body,signal)=>{
    const id=/sites\/([^/]+)/.exec(url)[1];
    const q=new URLSearchParams(url.split('?')[1]),serverNow=c.serverNow;
    const from=q.has('from')?Number(q.get('from')):serverNow-Number(q.get('hours'))*3600,until=q.has('until')?Number(q.get('until')):serverNow+1;
-   c.requests.push({id,signal,from,until,relative:q.has('hours')});c.active++;c.peak=Math.max(c.peak,c.active);
-   const done=()=>{c.active--;return {since:from+(c.differingReports.has(id)?1:0),until:until-1,buckets:c.noRecords.has(id)?[]:[{ts:until-1,origin_id:id+'-o',total:1,passed:c.states[id]?1:0,avg_ms:20}]};};
+   const bucket=Number(q.get('bucket_seconds'));assert(Number.isSafeInteger(bucket)&&bucket>0);
+   c.requests.push({id,signal,from,until,bucket,relative:q.has('hours')});c.active++;c.peak=Math.max(c.peak,c.active);
+   const done=()=>{c.active--;if(c.rowBudgetRejected.has(id))throw Error('历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。');return {since:from+(c.differingReports.has(id)?1:0),until:until-1,bucket_seconds:bucket,buckets:c.noRecords.has(id)?[]:[{ts:Math.floor((until-1)/bucket)*bucket,origin_id:id+'-o',total:1,passed:c.states[id]?1:0,avg_ms:20}]};};
    // Deliberately let an old request resolve after abort. It must not update the wall or start another request.
-   if(c.defer)return new Promise(resolve=>pending.push(()=>resolve(done())));
+   if(c.defer)return new Promise((resolve,reject)=>pending.push(()=>{try{resolve(done())}catch(e){reject(e)}}));
    return Promise.resolve(done());
   }
  });
@@ -44,7 +45,7 @@ test('one terminal invalidation refreshes both histories once without changing t
  assert.equal(h.c.requests.length,2);assert.equal(h.timers.size,1);
  await h.elapsed(24999);assert.equal(h.c.requests.length,2);
  await h.elapsed(1);assert.equal(h.c.requests.length,4);
- assert.equal(h.run('wallSeries(wallRows(),wallCache.reports).at(-1).ok'),1);
+ assert.equal(h.run('wallSeries(wallRows(),wallCache).at(-1).ok'),1);
  assert.equal(h.run("wallCache.reports.get('beta').buckets[0].passed"),1);
  await h.elapsed(60000);assert.equal(h.c.requests.length,4);assert.equal(h.timers.size,0);
 });
@@ -91,10 +92,10 @@ test('all batches use exactly one server-derived interval despite a changing ser
  for(const resolve of h.pending.splice(0))resolve();
  await batch;assert.equal(h.c.requests.length,5);
  assert.ok(h.c.requests.every(r=>r.from===6400&&r.until===10001&&!r.relative));
- assert.equal(h.run('wallSeries(wallRows(),wallCache.reports).at(-1).ok'),5);
+ assert.equal(h.run('wallSeries(wallRows(),wallCache).at(-1).ok'),5);
  h.c.differingReports.add('beta');await h.elapsed(31000);await h.invalidated();
  assert.equal(h.run("wallCache.reports.get('beta')"),null);
- assert.equal(h.run('wallSeries(wallRows(),wallCache.reports).at(-1).ok'),4);
+ assert.equal(h.run('wallSeries(wallRows(),wallCache).at(-1).ok'),4);
 });
 test('older overview without server time anchors to one returned report without duplicate reads',async()=>{
  const h=harness(['alpha','beta','gamma']);delete h.c.data.as_of;
@@ -108,11 +109,12 @@ test('one, six and twenty-four hours stay relative to the same authoritative inc
  const h=harness(['alpha']);
  h.c.data.as_of=100000;
  for(const hours of [1,6,24]){
-  h.run('wallHours='+hours);
+  h.run('wallHours='+hours+';wallBucket=300');
   await h.history();
   const last=h.c.requests.at(-1);
   assert.equal(last.from,100000-hours*3600);
   assert.equal(last.until,100001);
+  assert.equal(last.bucket,300);
  }
  h.c.data.sites=[];
  const before=h.c.requests.length;
@@ -133,4 +135,21 @@ test('changed site-key aborts the previous batch and a valid empty report stays 
  await old;
  assert.equal(h.run('wallCache'),fresh);
  assert.equal(h.c.requests.length,6);
+});
+
+
+test('independent range/cadence and rejected 720-bin combinations never fetch or silently downgrade',async()=>{
+ const h=harness();h.c.data.as_of=100000;
+ h.run('wallHours=1;wallBucket=30');await h.history();assert.equal(h.c.requests.at(-1).bucket,30);
+ h.run('wallHours=5');await h.history();assert.equal(h.c.requests.at(-1).bucket,30);
+ const old=h.run('wallCache');const before=h.c.requests.length;h.run('wallHours=6');await h.history();
+ assert.equal(h.c.requests.length,before);assert.equal(h.run('wallCache'),old);assert.equal(h.run('wallBucket'),30);assert.match(h.run('wallError.message'),/720/);
+ h.run('wallBucket=120;wallDirty=true');await h.history();assert.equal(h.c.requests.at(-1).from,100000-21600);assert.equal(h.c.requests.at(-1).bucket,120);
+});
+test('one over-budget historical response rejects the whole new chart and announces it while selection retains focus',async()=>{
+ const h=harness();await h.history();const old=h.run('wallCache');h.c.rowBudgetRejected.add('beta');
+ const status={textContent:'',classList:{toggle(){}}},actual={textContent:'趋势实际范围：原合成成功范围'};
+ h.c.document.querySelector=()=>({});h.c.document.getElementById=id=>id==='wall-history-status'?status:id==='wall-chart-selection'?actual:null;
+ h.run('wallBucket=120;wallDirty=true');await h.history();
+ assert.equal(h.run('wallBucket'),120);assert.equal(h.run('wallCache'),old);assert.match(h.run('wallError.message'),/60000/);assert.match(status.textContent,/60000/);assert.match(status.textContent,/原合成成功范围/);
 });

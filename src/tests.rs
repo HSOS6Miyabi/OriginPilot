@@ -53,6 +53,20 @@ async fn db_contract(url:&str){
     assert_eq!(report.buckets.iter().map(|b|b.total).sum::<i64>(),3);
     assert_eq!(report.buckets.iter().map(|b|b.passed).sum::<i64>(),1);
     assert_eq!(report.buckets.iter().map(|b|b.eligible).sum::<i64>(),1);
+    // Explicit report buckets must use the requested width, not infer it
+    // from the requested window. The existing test database is isolated.
+    let fine=db.report_between_with_bucket(&s.id,t-60,t+3,Some(30)).await.unwrap();
+    let wider=db.report_between_with_bucket(&s.id,t-120,t+3,Some(30)).await.unwrap();
+    let coarse=db.report_between_with_bucket(&s.id,t-120,t+3,Some(60)).await.unwrap();
+    assert_eq!((fine.bucket_seconds,wider.bucket_seconds,coarse.bucket_seconds),(30,30,60));
+    assert_eq!((wider.since,wider.until),(coarse.since,coarse.until));
+    for explicit in [&fine,&wider,&coarse]{
+        assert_eq!(explicit.buckets.iter().map(|b|b.total).sum::<i64>(),3);
+        assert_eq!(explicit.buckets.iter().map(|b|b.passed).sum::<i64>(),1);
+        assert_eq!(explicit.buckets.iter().map(|b|b.eligible).sum::<i64>(),1);
+        assert!(explicit.buckets.iter().all(|b|b.ts%explicit.bucket_seconds==0));
+    }
+    assert!(db.report_between_with_bucket(&s.id,t-86400,t+3,Some(30)).await.is_err());
     assert_eq!(db.events(Some(&s.id),t,10).await.unwrap().len(),1);
     assert!(db.get(&s.id).await.unwrap().is_some());
 
@@ -125,6 +139,44 @@ async fn db_contract(url:&str){
     let _=listening.await;
 }
 #[tokio::test]async fn postgres_contract(){let url=crate::db::test_url().await;db_contract(&url).await;}
+
+// Isolated historical origin churn can outlast the current Config's origin cap.
+#[tokio::test]
+#[ignore = "disposable Timescale fixture; explicit 60001 synthetic row budget required"]
+async fn report_explicit_historical_origin_row_limit(){
+    assert_eq!(std::env::var("OP_TS_REPORT_ROW_LIMIT_FIXTURE").as_deref(),Ok("60001"));
+    let db=crate::db::test_db().await;
+    let mut c=config();
+    c.zone_id=format!("zone-{}",id());
+    let s=Site{id:id(),config:c,runtime:Runtime::default(),has_credentials:false};
+    db.create(&s,"").await.unwrap();
+    let end=(now()-60).div_euclid(30)*30;
+    let from=end-599*30;
+    let until=end+1;
+    let inserted=sqlx::query("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail)
+        SELECT $1,'historic-'||origin::text,ts,1,0,12,200,'synthetic retired stream'
+        FROM generate_series(1::bigint,100::bigint) AS g(origin)
+        CROSS JOIN generate_series($2::bigint,$3::bigint,30::bigint) AS t(ts)")
+        .bind(&s.id).bind(from).bind(end)
+        .execute(&db.pool).await.unwrap().rows_affected();
+    assert_eq!(inserted,60000);
+    let complete=db.report_between_with_bucket(&s.id,from,until,Some(30)).await.unwrap();
+    assert_eq!(complete.bucket_seconds,30);
+    assert_eq!(complete.buckets.len(),60000);
+    assert_eq!(complete.buckets.iter().map(|b|b.total).sum::<i64>(),60000);
+    drop(complete);
+    db.commit(&s.id,&s.runtime,&[("historic-extra".into(),sample(end,true,false))],&[]).await.unwrap();
+    let error=db.report_between_with_bucket(&s.id,from,until,Some(30)).await.err().expect("must reject rather than truncate");
+    assert_eq!(error.to_string(),"历史记录超过每站 60000 个采样结果，请手动缩短时段或调整粒度；不会自动降低粒度。");
+    // The legacy default remains unbounded by the new explicit-only cap.
+    let legacy=db.report_between(&s.id,from,until).await.unwrap();
+    assert_eq!(legacy.buckets.iter().map(|b|b.total).sum::<i64>(),60001);
+    // A legitimate coarser explicit width returns every original sample.
+    let coarse=db.report_between_with_bucket(&s.id,from,until,Some(60)).await.unwrap();
+    assert_eq!(coarse.bucket_seconds,60);
+    assert_eq!(coarse.buckets.iter().map(|b|b.total).sum::<i64>(),60001);
+}
+
 #[test]fn encrypted_credentials(){let v=Vault::new(&[7;32]).unwrap();let a=v.seal("site-a","private-value").unwrap();assert_eq!(v.open("site-a",&a).unwrap(),"private-value");assert!(v.open("site-b",&a).is_err());assert_ne!(a,v.seal("site-a","private-value").unwrap());}
 
 #[test]
