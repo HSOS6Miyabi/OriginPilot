@@ -925,32 +925,68 @@ def main():
         page.locator('a[href="#wall"]').click()
         expect(page.locator('.wall-stats article').filter(has_text='检查通过率')).to_contain_text('5 次检查')
         assert wall_edges==[(wall_anchor-3600,wall_anchor+1)]*5,wall_edges
-        # Confirm the full-day query keeps its selected five-minute bucket.
+        # Rapid keyboard changes are coalesced and keep focus when the chart refreshes.
         bucket=page.locator('#wall-bucket')
         hours_slider=page.locator('#wall-hours')
         status=page.locator('#wall-history-status')
         chart=page.locator('#wall-chart-selection')
+        before_keyboard=len(wall_options)
         bucket.press('ArrowRight')
         expect(bucket).to_have_value('2')
         expect(hours_slider).to_have_value('1')
         bucket.press('ArrowRight')
         expect(bucket).to_have_value('3')
-        hours_slider.press('End')
+        keyboard_changed_at=time.monotonic()
+        page.wait_for_timeout(1600)
+        assert len(wall_options)==before_keyboard,wall_options[before_keyboard:]
+        assert '最近 1 小时 · 粒度 1 分钟' in chart.inner_text()
+        keyboard_target='最近 1 小时 · 粒度 5 分钟'
+        page.wait_for_function('value=>document.querySelector("#wall-chart-selection").textContent.includes(value)',arg=keyboard_target,timeout=6000)
+        assert time.monotonic()-keyboard_changed_at>=1.9
+        assert page.evaluate('document.activeElement.id')=='wall-bucket'
+        assert wall_options[before_keyboard:]==[(wall_anchor-3600,wall_anchor+1,300)]*5,wall_options[before_keyboard:]
+        # Drag the range for longer than the update delay. No request may start
+        # before release; after release, the chart updates without moving focus.
+        before_drag=len(wall_options)
+        bounds=hours_slider.bounding_box()
+        assert bounds is not None
+        slider_y=bounds['y']+bounds['height']/2
+        page.mouse.move(bounds['x']+8,slider_y)
+        page.mouse.down()
+        page.mouse.move(bounds['x']+bounds['width']-8,slider_y,steps=24)
         expect(hours_slider).to_have_value('24')
         expect(bucket).to_have_value('3')
-        expect(status).to_contain_text('结果已准备')
-        assert wall_options[-5:]==[(wall_anchor-24*3600,wall_anchor+1,300)]*5,wall_options[-5:]
-        chart.click()
-        expect(chart).to_contain_text('最近 24 小时 · 粒度 5 分钟')
+        assert len(wall_options)==before_drag,wall_options[before_drag:]
+        page.wait_for_timeout(2200)
+        assert len(wall_options)==before_drag,wall_options[before_drag:]
+        assert '最近 1 小时 · 粒度 5 分钟' in chart.inner_text()
+        assert page.evaluate('document.activeElement.id')=='wall-hours'
+        page.mouse.up()
+        released_at=time.monotonic()
+        page.wait_for_timeout(1600)
+        assert len(wall_options)==before_drag,wall_options[before_drag:]
+        assert '最近 1 小时 · 粒度 5 分钟' in chart.inner_text()
+        assert page.evaluate('document.activeElement.id')=='wall-hours'
+        page.wait_for_function('value=>document.querySelector("#wall-chart-selection").textContent.includes(value)',arg='最近 24 小时 · 粒度 5 分钟',timeout=6000)
+        assert time.monotonic()-released_at>=1.9
+        assert page.evaluate('document.activeElement.id')=='wall-hours'
+        assert wall_options[before_drag:]==[(wall_anchor-24*3600,wall_anchor+1,300)]*5,wall_options[before_drag:]
         full_day_heat=page.locator('.wall-heat.dense').first
         expect(full_day_heat.locator('i')).to_have_count(289)
-        # The shorter window keeps the independently selected two-minute bucket.
+        # Keyboard changes coalesce again, this time to a 23-hour, two-minute window.
+        before_short=len(wall_options)
         bucket.press('ArrowLeft')
         hours_slider.press('ArrowLeft')
         expect(hours_slider).to_have_value('23')
         expect(bucket).to_have_value('2')
-        expect(status).to_contain_text('结果已准备')
-        chart.click()
+        keyboard_changed_at=time.monotonic()
+        page.wait_for_timeout(1600)
+        assert len(wall_options)==before_short,wall_options[before_short:]
+        assert '最近 24 小时 · 粒度 5 分钟' in chart.inner_text()
+        page.wait_for_function('value=>document.querySelector("#wall-chart-selection").textContent.includes(value)',arg='最近 23 小时 · 粒度 2 分钟',timeout=6000)
+        assert time.monotonic()-keyboard_changed_at>=1.9
+        assert page.evaluate('document.activeElement.id')=='wall-hours'
+        assert wall_options[before_short:]==[(wall_anchor-23*3600,wall_anchor+1,120)]*5,wall_options[before_short:]
         expect(chart).to_contain_text('最近 23 小时 · 粒度 2 分钟')
         heat=page.locator('.wall-heat.dense').first
         expect(heat.locator('i')).to_have_count(691)
@@ -967,11 +1003,17 @@ def main():
             }""")
         old_chart=chart.inner_text()
         wall_budget_error=True
+        before_budget=len(report_requests)
         bucket.press('ArrowRight')
         expect(bucket).to_have_value('3')
         expect(hours_slider).to_have_value('23')
         expect(status).to_be_visible()
         expect(status).to_contain_text('60000 个采样结果')
+        budget_queries=[parse_qs(urlsplit(path).query) for path in report_requests[before_budget:]]
+        assert len(budget_queries)==4,budget_queries
+        assert all(query.get('from')==[str(wall_anchor-23*3600)] and
+                   query.get('until')==[str(wall_anchor+1)] and
+                   query.get('bucket_seconds')==['300'] for query in budget_queries),budget_queries
         assert page.evaluate('document.activeElement.id')=='wall-bucket'
         expect(status).to_have_attribute('role','status')
         expect(status).to_have_attribute('aria-live','polite')

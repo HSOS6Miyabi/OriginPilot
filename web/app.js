@@ -699,7 +699,7 @@ function eventTable(events,all=false){
 }
 function stat(label,val,detail,cls=''){return `<div class="stat"><small>${esc(label)}</small><div class="number ${cls}">${esc(val)}</div><small>${esc(detail)}</small></div>`}
 function unavailableSitesHtml(){const rows=Array.isArray(data.unavailable_sites)?data.unavailable_sites:[];if(!rows.length)return '';return `<section class="panel section unavailable-sites" role="status" aria-label="需要人工确认的站点"><h2>需要人工确认的站点（${rows.length}）</h2><p class="hint">以下站点的旧配置无法识别，已隔离检查与云端操作，原配置、归属及历史记录保留。其他站点仍正常运行；请联系管理员确认原供应商或配置。</p><div class="origins">${rows.map(s=>`<div class="origin" style="display:block"><strong>${esc(s.name||s.id)}</strong> <span class="tag neutral">已隔离</span><div class="target">${esc(s.provider?'原供应商：'+s.provider:'供应商未识别')} · ${esc(s.reason==='unknown_provider'?'当前版本不支持该供应商':s.reason==='invalid_runtime'?'历史运行状态格式无法解析':'站点配置格式无法解析')}</div><div class="target">站点 ID：${esc(s.id)}</div></div>`).join('')}</div></section>`}
-let wallAbort=null,wallDirty=true,wallWake=null,wallSelectionTimer=null,wallError=null,wallRenderPending=false;
+let wallAbort=null,wallPointer=null,wallDirty=true,wallWake=null,wallSelectionTimer=null,wallError=null,wallRenderPending=false;
 const wallCacheMs=30000;
 let wallMode=location.hash==='#wall',wallSite='',wallGroup='',wallFilter='',wallHours=1,wallBucket=60,wallCache=null,wallLoading=null;
 const wallBucketChoices=[30,60,120,300,600,900,1800,3600],wallMaxBuckets=720;
@@ -739,18 +739,18 @@ function wallKey(sites){return JSON.stringify([wallScopeKey(sites),wallHours,wal
 function wallHistoryVisible(){return sessionActive&&wallMode&&!current&&document.visibilityState==='visible'}
 function cancelWallWake(){if(wallWake!==null){clearTimeout(wallWake);wallWake=null}}
 function suspendWallHistory(){
- cancelWallWake();wallRenderPending=false;
+ cancelWallWake();wallRenderPending=false;wallPointer=null;
  if(wallSelectionTimer!==null){clearTimeout(wallSelectionTimer);wallSelectionTimer=null;}
  if(wallAbort)wallDirty=true;
  wallAbort?.abort();wallAbort=null;wallLoading=null;
 }
 function resumeWallHistory(){
- if(!wallDirty||!wallHistoryVisible()||modal.open||document.activeElement?.matches('input,select'))return;
+ if(!wallDirty||!wallHistoryVisible()||modal.open||document.activeElement?.matches('input:not([type=range]),select'))return;
  const sites=data.sites.filter(s=>s.config.mode!=='ddns');
  void wallHistory(sites,wallKey(sites));
 }
 async function wallHistory(sites,key){
- if(!wallHistoryVisible()||!hasFeature('reports')||wallLoading===key||!sites.length||wallSelectionTimer!==null)return;
+ if(!wallHistoryVisible()||!hasFeature('reports')||wallPointer!==null||wallLoading===key||!sites.length||wallSelectionTimer!==null)return;
  if(wallError?.key===key&&!wallDirty)return;
  if(wallCache?.key===key){
   if(!wallDirty)return;
@@ -799,17 +799,13 @@ async function wallHistory(sites,key){
  if(rejectedBudget)wallError={key,message:rejectedBudget};
  else if(window&&[...reports.values()].some(Boolean)){wallError=null;wallCache={key,scope,h,g,window,reports,time:Date.now()};}
  else wallError={key,message:'未能读取所选范围和粒度的记录；不会自动改动选值。'};
- if(wallMode&&!current&&!modal.open&&sessionActive&&!document.querySelector('.wall :active,.wall select:focus,.wall input[type=range]:focus'))renderWall();
+ if(!modal.open&&!document.querySelector('.wall :active,.wall select:focus'))renderWall();
  else{
   wallRenderPending=true;
-  // Leave the focused range controls and the currently drawn graph intact.
-  // Announce the result separately, and label it using the graph actually on screen.
-  const selectedSites=data.sites.filter(s=>s.config.mode!=='ddns');
-  if(wallKey(selectedSites)===key){
+  if(wallError?.key===key){
    const status=document.getElementById('wall-history-status'),actual=document.getElementById('wall-chart-selection');
    if(status&&actual){
-    const message=wallError?.key===key?wallError.message:'所选范围和粒度的结果已准备；离开当前控件后更新趋势图。';
-    status.textContent=message+' '+actual.textContent;
+    status.textContent=wallError.message+' '+actual.textContent;
     status.classList.toggle('banner',true);
    }
   }
@@ -850,6 +846,7 @@ function wallButton(action,value,body,cls='',extra=''){
  return '<button type="button" class="'+cls+'" data-action="wall-'+action+'" data-val="'+esc(String(value))+'" '+extra+'>'+body+'</button>';
 }
 function renderWall(){
+ if(wallPointer!==null){wallRenderPending=true;return;}
  wallRenderPending=false;
  const all=wallRows(),sites=data.sites.filter(s=>s.config.mode!=='ddns');
  const groups=new Map(all.map(e=>[e.group,e.label]));
@@ -919,7 +916,19 @@ function renderWall(){
  const entries=rows.filter(e=>e.s===s);
  return '<article>'+wallButton('pick',s.id,'<strong>'+esc(s.config.name)+'</strong><small>'+esc(s.config.domain)+' · '+(siteEnabled(s)?(s.runtime.last_cycle?wallTime(s.runtime.last_cycle):'等待检查'):(s.runtime.last_cycle?'上次检查 '+wallTime(s.runtime.last_cycle):'监测已暂停'))+'</small>'+failureLines(s)+heat(s)+entries.map(e=>'<div class="wall-cell" style="--tone:'+wallColors[e.state]+'"><span>P'+e.rank+'　'+esc(e.label)+'</span><b>'+wallLabels[e.state]+(e.ms===null?'':' · '+e.ms+' ms')+'</b></div>').join(''),'wall-pick')+'<button class="wall-report" data-action="view" data-id="'+esc(s.id)+'">报告 ↗</button><div class="monitor-control">'+(s.config.enabled?(configEnabled(s.config)?'':'<small>'+esc(modeDisabledReason(s.config))+'</small>'):'<strong>已暂停监视</strong>')+monitorButton(s)+'</div></article>'
  }).join('')||'<p>没有符合条件的站点</p>'}</div></section>`;
- shell(unavailableSitesHtml()+content);
+ const focused=document.activeElement;
+ if(focused?.matches('#wall-hours,#wall-bucket')){
+  // Keep the native slider and its keyboard focus while updating the charts.
+  const wall=focused.closest('.wall'),template=document.createElement('template');
+  template.innerHTML=content;
+  const next=template.content.querySelector('.wall');
+  wall.querySelector('.wall-tools small').textContent=next.querySelector('.wall-tools small').textContent;
+  const body=document.createRange();
+  body.setStartAfter(wall.firstElementChild);
+  body.setEnd(wall,wall.childNodes.length);
+  body.deleteContents();
+  wall.append(...Array.from(next.children).slice(1));
+ }else shell(unavailableSitesHtml()+content);
  if(!invalid)wallHistory(sites,key);
 }
 document.addEventListener('toggle',e=>{
@@ -932,6 +941,28 @@ document.addEventListener('click',e=>{
  const link=e.target.closest('.wall-tabs a');
  if(link&&link.hash===location.hash&&!e.ctrlKey&&!e.metaKey){e.preventDefault();selectOverview()}
 });
+function scheduleWallSelection(){
+ if(wallSelectionTimer!==null)clearTimeout(wallSelectionTimer);
+ wallSelectionTimer=setTimeout(()=>{
+  wallSelectionTimer=null;
+  if(wallHistoryVisible()&&!modal.open)renderWall();
+  else wallRenderPending=true;
+ },2000);
+}
+document.addEventListener('pointerdown',e=>{
+ if(!e.isPrimary||e.button!==0||!e.target.matches('#wall-hours,#wall-bucket'))return;
+ const pending=wallSelectionTimer!==null||wallLoading!==null;
+ suspendWallHistory();
+ wallPointer={id:e.pointerId,pending};
+});
+function releaseWallSlider(e){
+ if(wallPointer?.id!==e.pointerId)return;
+ const pending=wallPointer.pending;
+ wallPointer=null;
+ if(pending||wallRenderPending)scheduleWallSelection();
+}
+document.addEventListener('pointerup',releaseWallSlider,true);
+document.addEventListener('pointercancel',releaseWallSlider,true);
 document.addEventListener('input',e=>{
  const id=e.target.id;if(id!=='wall-hours'&&id!=='wall-bucket')return;
  const value=id==='wall-hours'?'最近 '+Number(e.target.value)+' 小时':wallBucketText(wallBucketChoices[Number(e.target.value)]);
@@ -946,9 +977,10 @@ document.addEventListener('change',e=>{
  else if(id==='wall-hours'||id==='wall-bucket'){
   const n=Number(v);if(!Number.isInteger(n)||(id==='wall-hours'?(n<1||n>24):(n<0||n>=wallBucketChoices.length)))return;
   if(id==='wall-hours')wallHours=n;else wallBucket=wallBucketChoices[n];
-  suspendWallHistory();wallDirty=true;wallError=null;
-  wallSelectionTimer=setTimeout(()=>{wallSelectionTimer=null;const sites=data.sites.filter(s=>s.config.mode!=='ddns');void wallHistory(sites,wallKey(sites))},250);
-  renderWall();document.getElementById(id)?.focus();return;
+  wallDirty=true;wallError=null;
+  if(wallPointer)wallPointer.pending=true;
+  else {suspendWallHistory();scheduleWallSelection();}
+  return;
  }
  else return;
  wallFilter='';renderWall()
@@ -1525,7 +1557,7 @@ function pauseUpdates(){
     clearTimeout(updateTimer);updateTimer=null;
 }
 function consumeDashboardChange(){
-    if(!sessionActive||document.visibilityState!=='visible'||modal.open||document.activeElement?.matches('input,select'))return;
+    if(!sessionActive||document.visibilityState!=='visible'||modal.open||document.activeElement?.matches('input:not([type=range]),select'))return;
     if(!dirtyDashboard){resumeWallHistory();return;}
     dirtyDashboard=false;if(wallMode&&!current)wallDirty=true;
     refresh().catch(e=>{if(sessionActive)toast(e.message)});
