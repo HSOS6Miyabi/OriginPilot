@@ -17,7 +17,8 @@ def main():
     def features():
         effective={k:environment[k] and configured[k] for k in feature_names};effective['registration'] &= effective['accounts'];return {'environment':environment,'configured':configured,'effective':effective}
     history_fixture=[];history_queries=[];report_requests=[]
-    wall_anchor=None;wall_edges=[];wall_budget_error=False
+    key_records=[];key_calls=[]
+    wall_anchor=None;wall_edges=[];wall_options=[];wall_budget_error=False
     smtp_has_password=False
     def smtp_response():
         return {'config':smtp,'has_password':smtp_has_password,'last_sent':0,'last_error':'','retry_at':0,'pending':0,'event_types':[{'id':'origin_down','label':'源站故障'},{'id':'public_down','label':'公网不可用'},{'id':'origin_up','label':'源站恢复'},{'id':'switch_confirmed','label':'云端切换确认'}]}
@@ -41,6 +42,15 @@ def main():
             smtp_has_password=not payload.get('clear_password') and (smtp_has_password or bool(payload.get('password')))
             res=smtp_response()
         elif path=='/notifications/test':smtp_test.append(True);res={'ok':True}
+        elif path=='/keys' and method=='GET':
+            key_calls.append((method,path,None));res=[dict(key) for key in key_records]
+        elif path=='/keys' and method=='POST':
+            payload=req.post_data_json;key_calls.append((method,path,payload.copy()))
+            key={'id':'fixture-key-1','label':payload['label'],'reports':payload['reports'],'expires':int(time.time())+payload['days']*86400}
+            key_records.append(key);res={'id':key['id'],'key':'op_fixture_secret'}
+        elif path.startswith('/keys/') and method=='DELETE':
+            key_calls.append((method,path,None));key_id=path.rsplit('/',1)[-1]
+            key_records[:]=[key for key in key_records if key['id']!=key_id];res={'ok':True}
         elif path=='/ddns/interfaces':res={'scope':'process','interfaces':[{'name':'fixture-wan','ipv4':['192.0.2.10'],'ipv6':['2001:db8::10']}]}
         elif path=='/discover':
             reqdata=req.post_data_json
@@ -98,6 +108,7 @@ def main():
                     assert set(params)=={'from','until'},params
                     since,until=int(params['from'][0]),int(params['until'][0])
                 wall_edges.append((since,until))
+                wall_options.append((since,until,explicit_bucket))
                 edge=wall_anchor-3599
                 interval=explicit_bucket or 30
                 buckets=[{'origin_id':'@public','ts':(edge//interval)*interval if explicit_bucket else edge,'total':1,'passed':1,'eligible':0,'avg_ms':30,'min_ms':30,'max_ms':30}] if since<=edge<until else []
@@ -319,6 +330,34 @@ def main():
         expect(retention).to_have_value('44');expect(feature).not_to_be_checked();assert len(smtp_saved)==count
         page.locator('#smtp-test').click();expect(page.get_by_text('SMTP 已受理测试邮件')).to_be_visible();expect(error).to_have_text('');assert smtp_test
         page.locator('#modal').get_by_role('button',name='关闭').click()
+    def read_key_flow(page):
+        page.get_by_role('button',name='用户管理',exact=True).click()
+        account=page.get_by_role('dialog',name='用户管理',exact=True)
+        account.get_by_role('button',name='只读 API 密钥',exact=True).click()
+        keys=page.get_by_role('dialog',name='只读 API 密钥',exact=True)
+        expect(keys.locator('#key-form')).to_be_visible()
+        expect(keys.locator('[data-revoke]')).to_have_count(0)
+        keys.locator('[name=label]').fill('browser-read-test')
+        keys.locator('[name=days]').fill('5')
+        keys.locator('[name=reports]').check()
+        keys.get_by_role('button',name='创建密钥',exact=True).click()
+        expect(keys.locator('[name=created]')).to_have_value('op_fixture_secret')
+        expect(keys.locator('[data-revoke]')).to_have_count(1)
+        expect(keys.get_by_text('browser-read-test · 状态和报告',exact=False)).to_be_visible()
+        assert len(key_records)==1 and key_records[0]['id']=='fixture-key-1'
+        assert key_records[0]['label']=='browser-read-test' and key_records[0]['reports']
+        assert key_records[0]['expires']>int(time.time())
+        page.once('dialog',lambda dialog:dialog.accept())
+        keys.get_by_role('button',name='撤销 browser-read-test',exact=True).click()
+        expect(keys.locator('[data-revoke]')).to_have_count(0)
+        expect(keys.locator('#key-result')).to_have_text('')
+        assert key_records==[]
+        assert [call[:2] for call in key_calls]==[
+            ('GET','/keys'),('POST','/keys'),('GET','/keys'),('DELETE','/keys/fixture-key-1'),('GET','/keys')
+        ],key_calls
+        assert key_calls[1][2]=={'label':'browser-read-test','days':5,'reports':True}
+        keys.get_by_role('button',name='关闭',exact=True).click()
+        print('Read-only API key create, list and revoke passed with fixture endpoints',flush=True)
     with sync_playwright() as p:
         exe=os.getenv('CHROMIUM_PATH') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').exists() else None)
         browser=p.chromium.launch(executable_path=exe,headless=True,args=['--no-sandbox'])
@@ -354,6 +393,7 @@ def main():
             print('SMTP-only browser fixture passed: retained drafts, no password refill, focused 422')
             return
         verify_dialog_names(page)
+        read_key_flow(page)
         if dialogs_only:
             assert not errors and not dialog_network,(errors,dialog_network)
             browser.close();server.shutdown()
@@ -885,8 +925,7 @@ def main():
         page.locator('a[href="#wall"]').click()
         expect(page.locator('.wall-stats article').filter(has_text='检查通过率')).to_contain_text('5 次检查')
         assert wall_edges==[(wall_anchor-3600,wall_anchor+1)]*5,wall_edges
-        # Unlike the old fixed/default bucket, independent keyboard changes affect
-        # only their own value. Test the largest practical 23h/120s dense view.
+        # Confirm the full-day query keeps its selected five-minute bucket.
         bucket=page.locator('#wall-bucket')
         hours_slider=page.locator('#wall-hours')
         status=page.locator('#wall-history-status')
@@ -894,7 +933,19 @@ def main():
         bucket.press('ArrowRight')
         expect(bucket).to_have_value('2')
         expect(hours_slider).to_have_value('1')
+        bucket.press('ArrowRight')
+        expect(bucket).to_have_value('3')
         hours_slider.press('End')
+        expect(hours_slider).to_have_value('24')
+        expect(bucket).to_have_value('3')
+        expect(status).to_contain_text('结果已准备')
+        assert wall_options[-5:]==[(wall_anchor-24*3600,wall_anchor+1,300)]*5,wall_options[-5:]
+        chart.click()
+        expect(chart).to_contain_text('最近 24 小时 · 粒度 5 分钟')
+        full_day_heat=page.locator('.wall-heat.dense').first
+        expect(full_day_heat.locator('i')).to_have_count(289)
+        # The shorter window keeps the independently selected two-minute bucket.
+        bucket.press('ArrowLeft')
         hours_slider.press('ArrowLeft')
         expect(hours_slider).to_have_value('23')
         expect(bucket).to_have_value('2')

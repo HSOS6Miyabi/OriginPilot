@@ -239,6 +239,7 @@ pub async fn list(State(a):State<Arc<App>>,h:HeaderMap)->Api{
 async fn set_enabled_row(a:&App, user:&str, enabled:bool)->Result<(),ApiError>{
     let db=a.database().await?;
     let mut tx=a.bootstrap.begin().await?;
+    if !enabled {sqlx::query("UPDATE op_read_keys SET revoked_at=now() WHERE username=$1 AND revoked_at IS NULL").bind(user).execute(&mut *tx).await?;}
     sqlx::query("UPDATE op_auth_accounts SET enabled=$1 WHERE username=$2").bind(enabled).bind(user).execute(&mut *tx).await?;
     crate::db::Db::notify_schedules(&mut tx).await?;
     tx.commit().await?;
@@ -290,6 +291,7 @@ pub async fn delete_account(State(a):State<Arc<App>>,h:HeaderMap,Path(raw):Path<
     let removed=db.delete_owned(&user).await?;
     let mut tx=a.bootstrap.begin().await?;
     sqlx::query("INSERT INTO op_auth_retired_accounts(username) VALUES($1)").bind(&user).execute(&mut *tx).await?;
+    sqlx::query("UPDATE op_read_keys SET revoked_at=now() WHERE username=$1 AND revoked_at IS NULL").bind(&user).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM op_auth_accounts WHERE username=$1").bind(&user).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true,"deleted_sites":removed})))

@@ -131,8 +131,31 @@ struct Page<T> { window: Span, rows: Vec<T>, total: Option<i64>, next: Option<Cu
 #[derive(Serialize)]
 struct EventRow { id: String, site_id: String, ts: i64, kind: String, message: String, from_origin: String, to_origin: String, request_id: String }
 
+fn error_category(ok:bool,status:i64,detail:&str)->&'static str {
+    if ok {"none"} else if status>=400 {"http"}
+    else if detail.contains("超时") {"timeout"}
+    else if detail.contains("重置") {"reset"}
+    else if detail.contains("拒绝") {"refused"}
+    else if detail.contains("不可达") {"unreachable"}
+    else if detail.contains("连接失败（") {"connect"}
+    else if detail.contains("健康成员") {"group"}
+    else if detail.contains("DNS") {"dns"}
+    else if detail.contains("证书") {"certificate"}
+    else if detail.contains("TLS") {"tls"}
+    else if status>0 {"response"} else {"transport"}
+}
+#[cfg(test)]
+#[test]
+fn history_failure_categories() {
+    for (ok,code,detail,expected) in [
+        (true,200,"健康","none"),(false,428,"HTTP 428","http"),
+        (false,0,"连接重置（RESET）","reset"),(false,0,"HTTP 请求超时","timeout"),
+        (false,0,"源站 DNS 解析失败","dns"),(false,0,"连接失败（TCP 或 TLS）","connect"),
+        (false,0,"TLS 证书校验失败","certificate"),(false,0,"健康成员 0/2","group"),
+    ] { assert_eq!(error_category(ok,code,detail),expected); }
+}
 #[derive(Serialize)]
-struct CheckRow { origin_id: String, ts: i64, ok: bool, eligible: bool, latency: i64, status_code: i64, detail: String }
+struct CheckRow { error_category:&'static str, origin_id: String, ts: i64, ok: bool, eligible: bool, latency: i64, status_code: i64, detail: String }
 
 impl HistoryQuery {
     fn window(&self)->Window{Window{hours:self.hours,from:self.from,until:self.until}}
@@ -245,6 +268,7 @@ pub async fn checks(State(a):State<Arc<App>>,h:HeaderMap,Path(site):Path<String>
     }else{None};
     let rows=if let Some(ref mut tx)=snapshot{query.build().fetch_all(&mut **tx).await?}else{query.build().fetch_all(&db.pool).await?};
     let rows:Result<Vec<_>,sqlx::Error>=rows.into_iter().map(|r|Ok(CheckRow{
+        error_category:error_category(r.try_get::<i64,_>("ok")?==1,r.try_get("status_code")?,r.try_get("detail")?),
         origin_id:r.try_get("origin_id")?,ts:r.try_get("ts")?,ok:r.try_get::<i64,_>("ok")?==1,
         eligible:r.try_get::<i64,_>("eligible")?==1,latency:r.try_get("latency")?,
         status_code:r.try_get("status_code")?,detail:r.try_get("detail")?,

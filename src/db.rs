@@ -209,7 +209,7 @@ fn prune_reclaim_only_after_deleted_rows(){
     assert_eq!(prune_reclaim_sql(0,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_events"));
     assert_eq!(prune_reclaim_sql(1,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events"));
 }
-const SCHEMA_VERSION:i64=10;
+const SCHEMA_VERSION:i64=11;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -289,6 +289,9 @@ async fn migrate(pool:&PgPool)->Result<()> {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
     }
+    if version<11 {
+        sqlx::raw_sql(include_str!("migrations/011_read_keys.sql")).execute(&mut *tx).await?;
+    }
     sqlx::query("UPDATE op_schema_version SET version=$1 WHERE id=1").bind(SCHEMA_VERSION).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
@@ -337,6 +340,11 @@ impl Db {
         for row in rows {
             let id:String=row.try_get("id")?;
             let Ok((_,mut rt))=decode_persisted(row.try_get("config")?,row.try_get("runtime")?) else{continue};
+            for (origin,health) in &rt.health {
+                if health.status==HealthStatus::Unhealthy { rt.open_origins.insert(origin.clone()); }
+            }
+            rt.all_down_open |= rt.status=="no_healthy";
+            rt.restarting=true;
             let previous=(rt.public.take(),std::mem::take(&mut rt.public_health),rt.public_incident,rt.last_public_failure.take());
             rt.reset_observations();
             (rt.public,rt.public_health,rt.public_incident,rt.last_public_failure)=previous;
@@ -1051,8 +1059,8 @@ async fn origin_alert_v9_migration_conflict_rollback_and_v10_preserves_existing_
     let empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_state").fetch_one(&mut *tx).await.unwrap();
     assert_eq!(empty,0);
     let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(v,10);
-    sqlx::query("DROP TABLE op_origin_alert_state").execute(&mut *tx).await.unwrap();
+    assert_eq!(v,SCHEMA_VERSION);
+    sqlx::query("DROP TABLE op_read_keys, op_origin_alert_state").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE op_schema_version SET version=9 WHERE id=1").execute(&mut *tx).await.unwrap();
     // A genuinely incompatible same-name fixture must make migration fail,
     // never silently promote the schema version or overwrite existing data.
@@ -1080,7 +1088,7 @@ async fn origin_alert_v9_migration_conflict_rollback_and_v10_preserves_existing_
     sqlx::query("DROP TABLE op_origin_alert_state").execute(&db.pool).await.unwrap();
     migrate(&db.pool).await.unwrap();
     let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(v,10);
+    assert_eq!(v,SCHEMA_VERSION);
     existing(&db.pool,site,runtime).await;
     let mut tx=db.pool.begin().await.unwrap();
     assert!(read_origin_alert_state(&mut tx,site,"fixture-origin").await.unwrap().is_none());

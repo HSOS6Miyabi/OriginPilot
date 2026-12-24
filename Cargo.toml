@@ -28,7 +28,7 @@ url = "2"
 subtle = "2.6"
 roxmltree = "0.21"
 regex = "1"
-if-addrs = "0.13"
+if-addrs = { version = "0.13", features = ["link-local"] }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 
 [profile.release]

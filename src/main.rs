@@ -12,6 +12,7 @@ mod diagnostic;
 use accounts::{auth,authorize,cookie,require_admin};
 use anyhow::{anyhow,Context,Result};
 macro_rules! ensure { ($cond:expr,$msg:literal) => { if !$cond { return Err(anyhow!($msg).into()); } }; }
+mod read_api;
 use argon2::{password_hash::{PasswordHasher,SaltString},Argon2};
 use axum::{extract::{Path,Query,State,DefaultBodyLimit},http::{HeaderMap,HeaderValue,StatusCode},response::{Html,IntoResponse,Response},routing::{get,post,put},Json,Router};
 use db::{Db,Vault};
@@ -72,7 +73,7 @@ async fn status(State(a):State<Arc<App>>,h:HeaderMap)->Api {
         Err(ApiError(StatusCode::UNAUTHORIZED|StatusCode::FORBIDDEN,_))=>None,
         Err(error)=>return Err(error),
     };
-    Ok(Json(json!({"initialized":initialized,"authenticated":user.is_some(),"username":user.as_deref().map(accounts::display_name),"version":env!("CARGO_PKG_VERSION"),"environment_database":"postgresql","registration_enabled":initialized&&accounts::registration_enabled(&a).await?,"features":features::snapshot()})))
+    Ok(Json(json!({"initialized":initialized,"authenticated":user.is_some(),"username":user.as_deref().map(accounts::display_name),"build":option_env!("OP_BUILD_REF").or(option_env!("GITHUB_SHA")),"version":env!("CARGO_PKG_VERSION"),"environment_database":"postgresql","registration_enabled":initialized&&accounts::registration_enabled(&a).await?,"features":features::snapshot()})))
 }
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]struct Setup{token:String,password:String}
 async fn hash_password(password:String)->Result<String>{hash_password_with_permit(password,None).await}
@@ -245,6 +246,19 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
     tracing_subscriber::fmt().with_writer(logger).try_init().map_err(|e|anyhow!("初始化诊断日志失败: {e}"))?;features::init()?;let data=PathBuf::from(std::env::var("ORIGINPILOT_DATA").unwrap_or_else(|_|"./data".into()));fs::create_dir_all(&data)?;let data=data.canonicalize()?;
     let lock=OpenOptions::new().create(true).read(true).write(true).open(data.join("instance.lock"))?;lock.try_lock_exclusive().context("数据目录已由另一个实例使用")?;
     let url=environment_database()?;
+    use sqlx::Connection;
+    let mut lease=sqlx::PgConnection::connect(&url).await.context("无法连接到监视数据库")?;
+    anyhow::ensure!(sqlx::query_scalar::<_,bool>("SELECT pg_try_advisory_lock(418027310215)").fetch_one(&mut lease).await?,
+        "此数据库已有运行中的 OriginPilot 实例");
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if !matches!(tokio::time::timeout(Duration::from_secs(10),lease.ping()).await, Ok(Ok(()))) {
+                tracing::error!("数据库独占连接已断开，停止调度");
+                std::process::exit(1);
+            }
+        }
+    });
     let prepared_db=Db::connect(&url).await?;
     let bootstrap=prepared_db.pool.clone();
     accounts::configure_admin(&bootstrap).await?;
@@ -281,7 +295,7 @@ fn private_file(path:&std::path::Path,bytes:&[u8])->Result<()> {use std::io::Wri
         (None,String::new(),value)
     };
     let app=Arc::new(App{db:RwLock::new(database),bootstrap,vault,data,prepared_db,setup_token:Mutex::new(setup_token),setup_lock:Mutex::new(()),password:RwLock::new(password),login_attempts:Mutex::new(HashMap::new()),registration_attempts:Mutex::new((0,0)),account_lock:Mutex::new(()),password_permits:Arc::new(Semaphore::new(4)),site_creation_lock:Mutex::new(()),manual_probe_permits:Semaphore::new(2),locks:Mutex::new(HashMap::new()),account_gates:Mutex::new(HashMap::new()),prober:engine::Prober::new()?,cloud_client:engine::client_builder().timeout(Duration::from_secs(12)).build()?,cloud_permits:Semaphore::new(4),notification_lock:Mutex::new(()),notification_wake:tokio::sync::Notify::new(),updates:dashboard_updates::Updates::new()});
-    let router=Router::new().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/overview/updates",get(dashboard_updates::subscribe)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/history/events",get(history::events)).route("/api/sites/{id}/history/checks",get(history::checks)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/ddns/interfaces",get(ddns_interfaces)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
+    let router=read_api::routes().route("/",get(home)).route("/theme.js",get(theme_js)).route("/app.js",get(js)).route("/style.css",get(css)).route("/healthz",get(||async{"ok"})).route("/api/status",get(status)).route("/api/setup",post(setup)).route("/api/login",post(accounts::login)).route("/api/register",post(accounts::register)).route("/api/accounts",get(accounts::list).post(accounts::create)).route("/api/accounts/{username}",put(accounts::set_enabled).delete(accounts::delete_account)).route("/api/accounts/{username}/password",put(accounts::reset_password)).route("/api/registration",put(accounts::set_registration)).route("/api/password",put(accounts::change_password)).route("/api/logout",post(accounts::logout)).route("/api/overview",get(overview)).route("/api/overview/updates",get(dashboard_updates::subscribe)).route("/api/sites",post(save_new)).route("/api/sites/{id}",put(save_existing).delete(remove)).route("/api/sites/{id}/verify",post(verify)).route("/api/sites/{id}/enable",put(enable)).route("/api/sites/{id}/probe",post(probe_now)).route("/api/sites/{id}/report",get(report)).route("/api/history/events",get(history::events)).route("/api/sites/{id}/history/checks",get(history::checks)).route("/api/retention",put(retention)).route("/api/features",get(features::get_settings).put(features::save_settings)).route("/api/discover",post(discover)).route("/api/ddns/interfaces",get(ddns_interfaces)).route("/api/notifications",get(notifications::get_settings).put(notifications::save_settings)).route("/api/notifications/test",post(notifications::test_mail)).layer(DefaultBodyLimit::max(128*1024)).layer(axum::middleware::from_fn(features::middleware)).layer(axum::middleware::from_fn(headers)).with_state(app.clone());
     let mail_worker=tokio::spawn(notifications::run(app.clone()));let updates_app=app.clone();let updates_worker=tokio::spawn(async move{updates_app.updates.listen(&updates_app.bootstrap).await});let schedule_db=app.prepared_db.clone();let schedule_listener=tokio::spawn(async move{schedule_db.listen_schedules().await});let scheduler=tokio::spawn(engine::run(app.clone()));let addr=std::env::var("ORIGINPILOT_LISTEN").unwrap_or_else(|_|"0.0.0.0:8080".into());let listener=tokio::net::TcpListener::bind(&addr).await?;tracing::info!("OriginPilot listening on {addr}");axum::serve(listener,router).with_graceful_shutdown(async move{shutdown().await;app.updates.stop();}).await?;scheduler.abort();schedule_listener.abort();mail_worker.abort();updates_worker.abort();diagnostics.finish().await;drop(lock);Ok(())
 }
 

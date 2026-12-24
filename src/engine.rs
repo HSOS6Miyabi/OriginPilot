@@ -554,15 +554,33 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
                 None=>prober.check_candidates(cfg).await,
             }
         };
+        let mut startup;
+        let initial=if rt.restarting && !rows.is_empty() {
+            startup=cfg.clone();
+            startup.failure_count=cfg.failure_count.max(2);
+            rt.public_health.failures=0;
+            rt.restarting=false;
+            &startup
+        } else { cfg };
         for (o,sample) in rows {
             if o.id=="@public" {
-                if let Some(kind)=rt.observe_public(&sample,cfg){
+                if let Some(kind)=rt.observe_public(&sample,initial){
                     events.push(Event::new(&site_id,kind,format!("公网网站：{}",sample.detail)));
                 }
             }else{
                 let health=rt.health.entry(o.id.to_owned()).or_default();
-                let first_observation=health.status==HealthStatus::Unknown;
-                if health.observe(sample.clone(),cfg)&&(cfg.provider!=Provider::Standalone||!crate::features::enabled("public_monitor"))&&!(first_observation&&health.status==HealthStatus::Healthy){let kind=if health.status==HealthStatus::Unhealthy{"origin_down"}else if health.status==HealthStatus::Healthy{"origin_up"}else if health.status==HealthStatus::Suppressed{"origin_suppressed"}else{"origin_unknown"};events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,match health.status{HealthStatus::Healthy=>"健康",HealthStatus::Unhealthy=>"故障",HealthStatus::Unknown=>"等待检查",HealthStatus::Suppressed=>"切换条件未满足"})).transition(o.id,"",""));}
+                if health.observe(sample.clone(),initial) && (!standalone || !crate::features::enabled("public_monitor")) {
+                    let event=match health.status {
+                        HealthStatus::Unhealthy if rt.open_origins.insert(o.id.to_owned())=>Some(("origin_down","故障")),
+                        HealthStatus::Healthy if rt.open_origins.remove(o.id)=>Some(("origin_up","健康")),
+                        HealthStatus::Suppressed=>Some(("origin_suppressed","切换条件未满足")),
+                        HealthStatus::Unknown=>Some(("origin_unknown","等待检查")),
+                        _=>None,
+                    };
+                    if let Some((kind,label))=event {
+                        events.push(Event::new(&site_id,kind,format!("{}：{}",o.name,label)).transition(o.id,"",""));
+                    }
+                }
             }
             samples.push((o.id.to_owned(),sample));
         }
@@ -587,7 +605,9 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
         },
     ).await?};
     let (status,decision)=assess(cfg,&rt,now());
-    if status=="no_healthy" && rt.status!=status {
+    if matches!(status,"primary"|"fallback") {rt.all_down_open=false;}
+    if status=="no_healthy" && !rt.all_down_open {
+        rt.all_down_open=true;
         events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));
     }
     rt.status=status.into();

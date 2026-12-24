@@ -645,6 +645,9 @@ pub struct Pending { pub from: String, pub to: String, pub since: i64, pub reque
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Runtime {
+    pub open_origins: std::collections::BTreeSet<String>,
+    pub all_down_open: bool,
+    pub restarting: bool,
     pub active: Option<String>,
     pub observed_target: String,
     pub health: HashMap<String, Health>,

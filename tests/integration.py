@@ -126,6 +126,33 @@ def run(binary, kind, db_url=''):
                 assert len(api('/api/overview')['sites'])==8
                 bob('/api/sites/'+alice_id+'/report',status=404)
                 bob_id=bob('/api/sites','POST',own)['id']
+                def read_api(key,path,body=None,status=200):
+                    req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+                    try:
+                        with urllib.request.urlopen(req,timeout=6) as response:
+                            assert response.status==status
+                            return json.load(response)
+                    except urllib.error.HTTPError as error:
+                        assert error.code==status,(path,error.code,status)
+                def tool(name,args):
+                    return {'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':name,'arguments':args}}
+                for reports in (False,True):
+                    grant=alice('/api/keys','POST',{'label':'client','days':1,'reports':reports})
+                    key=grant['key']
+                    assert key not in json.dumps(alice('/api/keys'))
+                    statuses=read_api(key,'/api/v1/sites')['sites']
+                    assert [x['id'] for x in statuses]==[alice_id] and 'config' not in statuses[0]
+                    read_api(key,'/api/overview',status=401)
+                    read_api(key,'/api/v1/sites/'+bob_id+'/report',status=404 if reports else 403)
+                    read_api(key,'/api/v1/sites/'+alice_id+'/report?hours=1',status=200 if reports else 403)
+                    assert read_api(key,'/api/mcp',tool('site_status',{}))['result']['structuredContent']['sites']==statuses
+                    result=read_api(key,'/api/mcp',tool('site_report',{'site_id':alice_id}))['result']
+                    assert ('structuredContent' in result)==reports
+                    assert read_api(key,'/api/mcp',tool('site_report',{'site_id':bob_id}))['result']['isError']
+                    bob('/api/keys/'+grant['id'],'DELETE',status=404)
+                    alice('/api/keys/'+grant['id'],'DELETE')
+                    read_api(key,'/api/v1/sites',status=401)
+                assert '/api/v1/sites' in api('/openapi.json')['paths']
                 def account(name):
                     return next(u for u in api('/api/accounts')['accounts'] if u['username']==name)
                 assert account('admin')['role']=='admin' and account('admin')['site_count']==8
@@ -133,12 +160,15 @@ def run(binary, kind, db_url=''):
                 assert account('bob')['site_count']==1
                 second_alice=client()
                 second_alice('/api/login','POST',{'username':'alice','password':'alice-test-password'})
+                prior_key=alice('/api/keys','POST',{'label':'before-disable','days':1,'reports':False})['key']
                 assert api('/api/accounts/alice','PUT',{'enabled':False})['enabled'] is False
+                read_api(prior_key,'/api/v1/sites',status=401)
                 assert not account('alice')['enabled'] and account('alice')['site_count']==1
                 alice('/api/overview',status=401)
                 second_alice('/api/overview',status=401)
                 alice('/api/login','POST',{'username':'alice','password':'alice-test-password'},401)
                 assert api('/api/accounts/alice','PUT',{'enabled':True})['enabled'] is True
+                read_api(prior_key,'/api/v1/sites',status=401)
                 alice('/api/overview',status=401)
                 alice('/api/login','POST',{'username':'alice','password':'alice-test-password'})
                 preserved=alice('/api/overview')['sites']
@@ -293,3 +323,5 @@ if __name__=='__main__':
         test_ddns_interfaces(binary,url)
     with timescale_database(control,"integration") as url:
         run(binary,"postgresql",url)
+    subprocess.run([sys.executable,str(pathlib.Path(__file__).with_name("restart_notifications.py")),binary],
+                   env=dict(os.environ,OP_TS_TEST_CONTROL_URL=control),check=True)

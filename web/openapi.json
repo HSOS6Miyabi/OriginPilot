@@ -1,0 +1,193 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OriginPilot read API",
+    "version": "1.0.0"
+  },
+  "components": {
+    "securitySchemes": {
+      "key": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "security": [
+    {
+      "key": []
+    }
+  ],
+  "paths": {
+    "/api/v1/sites": {
+      "get": {
+        "operationId": "site_status",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "sites": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "domain": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "public_ok": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "last_cycle": {
+                            "type": "integer"
+                          },
+                          "unhealthy": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired key"
+          },
+          "403": {
+            "description": "Insufficient scope or disabled reports"
+          },
+          "404": {
+            "description": "No owned site"
+          }
+        }
+      }
+    },
+    "/api/v1/sites/{id}/report": {
+      "get": {
+        "operationId": "site_report",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "bucket_seconds",
+            "in": "query",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "since": {
+                      "type": "integer"
+                    },
+                    "until": {
+                      "type": "integer"
+                    },
+                    "bucket_seconds": {
+                      "type": "integer"
+                    },
+                    "buckets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "origin_id": {
+                            "type": "string"
+                          },
+                          "ts": {
+                            "type": "integer"
+                          },
+                          "total": {
+                            "type": "integer"
+                          },
+                          "passed": {
+                            "type": "integer"
+                          },
+                          "eligible": {
+                            "type": "integer"
+                          },
+                          "avg_ms": {
+                            "type": "integer"
+                          },
+                          "min_ms": {
+                            "type": "integer"
+                          },
+                          "max_ms": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired key"
+          },
+          "403": {
+            "description": "Insufficient scope or disabled reports"
+          },
+          "404": {
+            "description": "No owned site"
+          }
+        }
+      }
+    }
+  }
+}

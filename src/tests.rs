@@ -474,7 +474,7 @@ async fn cloudflare_record_identity_migration_preserves_existing_site(){
     let mut legacy=db.pool.begin().await.unwrap();
     let empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_state").fetch_one(&mut *legacy).await.unwrap();
     assert_eq!(empty,0);
-    sqlx::query("DROP TABLE op_origin_alert_state").execute(&mut *legacy).await.unwrap();
+    sqlx::query("DROP TABLE op_read_keys, op_origin_alert_state").execute(&mut *legacy).await.unwrap();
     sqlx::query("UPDATE op_schema_version SET version=6 WHERE id=1").execute(&mut *legacy).await.unwrap();
     legacy.commit().await.unwrap();
     db.pool.close().await;

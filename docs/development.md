@@ -68,7 +68,7 @@ SCREENSHOT_DIR=ui-screens python tests/live_frontend.py target/release/originpil
 
 ## 3. 管理接口
 
-管理界面通过同源 HTTP API 访问后端。除公开的安装、状态和登录相关接口外，管理接口要求已登录的管理员会话。修改请求需设置 X-OriginPilot-Request: 1 请求头，配合 SameSite 会话 Cookie。应用不提供独立的服务账号 API Token；不建议对外直接开放管理 API。
+管理界面通过同源 HTTP API 访问后端。管理接口按登录账户和角色授权。修改请求需设置 X-OriginPilot-Request: 1 请求头，配合 SameSite 会话 Cookie。外部客户端可使用[只读 API 和 MCP](read-api.md) 查询本账户的网站状态和汇总报告。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
