@@ -219,23 +219,35 @@ def verify(binary, database_url, root, relay, primary, backup):
         contender_data = root / "contender-data"
         contender_data.mkdir()
         shutil.copyfile(primary_data / "master.key", contender_data / "master.key")
-        contender, contender_log, _ = start(
+        contender, contender_log, standby_port = start(
             binary,
             contender_data,
             database_url,
             root / "contender.log",
         )
+        standby = api_client(standby_port, contender)
+        current = site_row(standby, site_id)["runtime"]
+        assert current["last_cycle"] >= before_contender["last_cycle"]
+        assert current["open_origins"] == before_contender["open_origins"]
+        assert current["health"][primary_origin]["status"] == "unhealthy"
         try:
-            contender.wait(timeout=3)
-        except subprocess.TimeoutExpired as error:
-            raise AssertionError("second process stayed running against the active database") from error
-        assert contender.returncode != 0, "second process unexpectedly started against the active database"
-        contender_log.close()
-        contender_log = None
-        with open(root / "contender.log", "rb") as output:
-            contender_output = output.read()
-        assert b"OriginPilot listening" not in contender_output
-        assert site_row(api, site_id)["runtime"] == before_contender, "second process reset runtime before exiting"
+            standby("/notifications", "PUT", notification_config)
+        except urllib.error.HTTPError as response:
+            assert response.code == 503
+        else:
+            raise AssertionError("standby accepted a settings change")
+        prior = check_count(standby, site_id, primary_origin, "eligible_failure")
+        stop(process)
+        log.close()
+        process, log, port, api = contender, contender_log, standby_port, standby
+        contender = contender_log = None
+        wait_until(
+            lambda: check_count(api, site_id, primary_origin, "eligible_failure") >= prior + 2,
+            process, timeout=16, message="standby did not take over monitoring",
+        )
+        assert event_count(api, site_id, "origin_down") == 1
+        assert mail_kinds(relay).count("origin_down") == 1
+        api("/notifications", "PUT", notification_config)
 
         primary.code = 200
         wait_until(
@@ -283,7 +295,7 @@ def verify(binary, database_url, root, relay, primary, backup):
         assert mail_kinds(relay).count("origin_up") == 2
         print(
             "ORIGINPILOT_RESTART_NOTIFICATIONS_PASS down=2 up=2 restart_dedup=1 "
-            "transient_first_failure=quiet advisory_lock=held_before_runtime_reset",
+            "transient_first_failure=quiet standby_takeover=ok",
             flush=True,
         )
     finally:

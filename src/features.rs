@@ -28,13 +28,17 @@ pub fn init()->Result<()>{
     let _=ENV_DISABLED.set(parse(&value)?);
     Ok(())
 }
-pub async fn load(db:&sqlx::PgPool)->Result<()>{
+pub async fn refresh(db:&sqlx::PgPool)->Result<()>{
     let value:String=sqlx::query_scalar("SELECT disabled::text FROM op_feature_settings WHERE id=1").fetch_one(db).await?;
     let disabled=validate(serde_json::from_str::<HashSet<String>>(&value)?)?;
-    if !effective("accounts",ENV_DISABLED.get(),&disabled){
+    *admin_disabled().write().unwrap()=disabled;
+    Ok(())
+}
+pub async fn load(db:&sqlx::PgPool)->Result<()>{
+    refresh(db).await?;
+    if !enabled("accounts"){
         sqlx::query("DELETE FROM op_auth_sessions WHERE username!='admin'").execute(db).await?;
     }
-    *admin_disabled().write().unwrap()=disabled;
     Ok(())
 }
 fn effective(name:&str,env:Option<&HashSet<String>>,admin:&HashSet<String>)->bool{
