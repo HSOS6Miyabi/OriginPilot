@@ -1288,3 +1288,469 @@ mod tests {
 
 #[cfg(test)]
 mod dnspod_http_fixture;
+
+// Detached r3 engine-module candidate for #53 49f6bb33 (engine blob 32eb7f0d7c7724b298e52c43ade4a9bef62668ce).
+// Not included or called by the production engine. Source hints are NOT durable evidence.
+#[cfg(test)]
+#[allow(dead_code)]
+mod alert_probe_source_hints_candidate {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SourceHint {
+        // This identifies the actual local probe branch and role; not a raw receipt.
+        LocalRawCandidate,
+        LocalAggregateCandidate,
+        LocalUnverified,
+        PublicSeparate,
+        SharedCandidate { site: String, source_origin: String, aggregate: bool },
+        SharedUnverified,
+    }
+
+    struct TaggedRows<'a> {
+        rows: Vec<(ProbeTarget<'a>, Sample)>,
+        // Exactly one hint per old row, same order. No new samples or IDs.
+        hints: Vec<SourceHint>,
+    }
+
+    fn same_sample(a: &Sample, b: &Sample) -> bool {
+        a.ts == b.ts && a.ok == b.ok && a.eligible == b.eligible &&
+        a.latency == b.latency && a.status_code == b.status_code &&
+        a.detail == b.detail && a.conditions == b.conditions
+    }
+
+    // None in an occupied index means ambiguous, not absent. No first/last wins.
+    fn add_unique<V>(map: &mut BTreeMap<String, Option<V>>, key: &str, value: V) {
+        use std::collections::btree_map::Entry;
+        match map.entry(key.to_owned()) {
+            Entry::Vacant(e) => { e.insert(Some(value)); }
+            Entry::Occupied(mut e) => { e.insert(None); }
+        }
+    }
+    fn one<V: Copy>(map: &BTreeMap<String, Option<V>>, key: &str) -> Option<V> {
+        map.get(key).copied().flatten()
+    }
+
+    struct ConfigIndex<'a> {
+        ids: BTreeMap<String, Option<(&'a Origin, &'a Origin)>>,
+        groups: BTreeMap<String, Option<&'a Origin>>,
+        member_targets: BTreeMap<String, Option<BTreeMap<String, Option<&'a Origin>>>>,
+        valid_ids: bool,
+    }
+    impl<'a> ConfigIndex<'a> {
+        fn new(cfg: &'a Config) -> Self {
+            let mut result = Self { ids: BTreeMap::new(), groups: BTreeMap::new(),
+                member_targets: BTreeMap::new(), valid_ids: true };
+            for g in &cfg.origins {
+                add_unique(&mut result.groups, &g.target, g);
+                add_unique(&mut result.ids, &g.id, (g, g));
+                let mut members = BTreeMap::new();
+                for m in &g.members {
+                    add_unique(&mut members, &m.target, m);
+                    add_unique(&mut result.ids, &m.id, (g, m));
+                }
+                add_unique(&mut result.member_targets, &g.id, members);
+            }
+            result.valid_ids = result.ids.iter().all(|(id, item)|
+                !id.is_empty() && id != "@public" && item.is_some());
+            result
+        }
+        fn role(&self, id: &str) -> Option<(&'a Origin, &'a Origin)> {
+            if !self.valid_ids { return None; }
+            one(&self.ids, id)
+        }
+        fn group(&self, target: &str) -> Option<&'a Origin> {
+            one(&self.groups, target)
+        }
+        fn member(&self, group: &Origin, target: &str) -> Option<&'a Origin> {
+            one(self.member_targets.get(&group.id)?.as_ref()?, target)
+        }
+    }
+
+    struct RowIndex<'a>(BTreeMap<String, Option<&'a Sample>>);
+    impl<'a> RowIndex<'a> {
+        fn new(rows: &'a [(ProbeTarget<'_>, Sample)]) -> Self {
+            let mut result = BTreeMap::new();
+            for (o, s) in rows { add_unique(&mut result, o.id, s); }
+            Self(result)
+        }
+        fn get(&self, id: &str) -> Option<&'a Sample> { one(&self.0, id) }
+    }
+
+    fn shared_hint(cfg: &Config, rep: &Site, dst: &ConfigIndex<'_>, src: &ConfigIndex<'_>,
+                   rows: &RowIndex<'_>, id: &str, sample: &Sample) -> SourceHint {
+        let checked = || -> Option<SourceHint> {
+            if !src.valid_ids || id == "@public" || !same_sample(rows.get(id)?, sample) {
+                return None;
+            }
+            let (group, item) = dst.role(id)?;
+            dst.group(&group.target)?;
+            let source_group = src.group(&group.target)?;
+            let (source, aggregate) = if item.id == group.id {
+                (source_group, cfg.origin_mode.grouped())
+            } else {
+                dst.member(group, &item.target)?;
+                (src.member(source_group, &item.target)?, false)
+            };
+            let original = rep.runtime.health.get(&source.id)?.last.as_ref()?;
+            if !same_sample(sample, original) { return None; }
+            if aggregate {
+                // Complete copy and matching shape are necessary here, never sufficient
+                // for a new durable source observation. DB must prove its actual stamps.
+                let mut paired = Vec::new();
+                for m in &group.members {
+                    dst.member(group, &m.target)?;
+                    let source_member = src.member(source_group, &m.target)?;
+                    let member_sample = rows.get(&m.id)?;
+                    if !same_sample(member_sample, rep.runtime.health.get(&source_member.id)?.last.as_ref()?) {
+                        return None;
+                    }
+                    paired.push((source_member.id.clone(), member_sample.clone()));
+                }
+                let expected: Vec<String> = source_group.members.iter().map(|m| m.id.clone()).collect();
+                if !matches_alert_group_sample(&source_group.id, &expected, &paired,
+                                              source_group.min_healthy, original) { return None; }
+            }
+            Some(SourceHint::SharedCandidate { site: rep.id.clone(), source_origin: source.id.clone(), aggregate })
+        };
+        checked().unwrap_or(SourceHint::SharedUnverified)
+    }
+
+    fn local_hint(cfg: &Config, index: &ConfigIndex<'_>, rows: &RowIndex<'_>,
+                  id: &str, sample: &Sample) -> SourceHint {
+        if id == "@public" { return SourceHint::PublicSeparate; }
+        let checked = || -> Option<SourceHint> {
+            if !same_sample(rows.get(id)?, sample) { return None; }
+            let (group, item) = index.role(id)?;
+            // LocalGroup validation clears each group target. Local role is
+            // keyed by the unique configured ID/parent, not by target mapping.
+            if item.id != group.id {
+                if !cfg.origin_mode.grouped() { return None; }
+                index.member(group, &item.target)?;
+                return Some(SourceHint::LocalRawCandidate);
+            }
+            if !cfg.origin_mode.grouped() { return Some(SourceHint::LocalRawCandidate); }
+            let mut paired = Vec::new();
+            for m in &group.members {
+                index.member(group, &m.target)?;
+                paired.push((m.id.clone(), rows.get(&m.id)?.clone()));
+            }
+            let expected: Vec<String> = group.members.iter().map(|m| m.id.clone()).collect();
+            matches_alert_group_sample(&group.id, &expected, &paired, group.min_healthy, sample)
+                .then_some(SourceHint::LocalAggregateCandidate)
+        };
+        checked().unwrap_or(SourceHint::LocalUnverified)
+    }
+
+    // Caller may use this only for the actual check_site/check_candidates return,
+    // never for shared_rows or a provenance lookup failure.
+    fn tag_actual_direct<'a>(cfg: &Config, rows: Vec<(ProbeTarget<'a>, Sample)>) -> TaggedRows<'a> {
+        let index = ConfigIndex::new(cfg);
+        let row_index = RowIndex::new(&rows);
+        let hints = rows.iter().map(|(o, s)| local_hint(cfg, &index, &row_index, o.id, s)).collect();
+        drop(row_index);
+        TaggedRows { rows, hints }
+    }
+
+    // Reuses the exact legacy selector. None remains None; Some(empty) remains
+    // Some(empty). Never modifies old monitor samples.
+    fn tag_legacy_shared<'a>(cfg: &'a Config, rep: &Site, rt: &Runtime, at: i64)
+        -> Option<TaggedRows<'a>> {
+        let rows = shared_rows(cfg, rep, rt, at)?;
+        let dst = ConfigIndex::new(cfg);
+        let src = ConfigIndex::new(&rep.config);
+        let row_index = RowIndex::new(&rows);
+        let hints = rows.iter().map(|(o, s)| shared_hint(cfg, rep, &dst, &src, &row_index, o.id, s)).collect();
+        drop(row_index);
+        Some(TaggedRows { rows, hints })
+    }
+
+    // Pure selection seam for a future caller, not active cycle logic. The
+    // callback must be the real local-probe result, never manufactured copies.
+    fn select_or_actual_direct<'a>(cfg: &Config, shared: Option<TaggedRows<'a>>,
+          local: impl FnOnce() -> Vec<(ProbeTarget<'a>, Sample)>) -> TaggedRows<'a> {
+        match shared { Some(rows) => rows, None => tag_actual_direct(cfg, local()) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn assert_same_rows(a: &[(ProbeTarget<'_>, Sample)], b: &[(ProbeTarget<'_>, Sample)]) {
+            assert_eq!(a.len(), b.len());
+            for ((ao, asample), (bo, bsample)) in a.iter().zip(b) {
+                assert_eq!((ao.id, ao.name), (bo.id, bo.name));
+                assert!(same_sample(asample, bsample));
+            }
+        }
+        fn fixture() -> (Config, Site) {
+            let mut cfg = crate::tests::config();
+            cfg.representative = "fixture-representative".into();
+            let mut src = cfg.clone();
+            src.enabled = true;
+            src.representative.clear();
+            src.origins.reverse();
+            let mut runtime = Runtime::default();
+            for o in &mut src.origins {
+                o.id = crate::model::id();
+                runtime.health.entry(o.id.clone()).or_default().last =
+                    Some(Sample { ts: 100, detail: o.target.clone(), ..Sample::default() });
+            }
+            (cfg, Site { id: "fixture-representative".into(), config: src,
+                         runtime, has_credentials: false })
+        }
+        // The old cycle's persistence payload must have exactly the same IDs and samples. Hints never become rows or survive a cleared batch.
+        #[test]
+        fn source_hint_bookkeeping_is_private_and_discarded_with_legacy_commit_batch() {
+            let (cfg, rep) = fixture();
+            let seen = Runtime::default();
+            let legacy = shared_rows(&cfg, &rep, &seen, 101).unwrap();
+            let tagged = tag_legacy_shared(&cfg, &rep, &seen, 101).unwrap();
+            assert_same_rows(&legacy, &tagged.rows);
+            let want: Vec<_> = legacy.into_iter().map(|(o,s)| (o.id.to_owned(),s)).collect();
+            let mut observed = Vec::new();
+            let mut hints = Vec::new();
+            let TaggedRows {rows,hints: source_tags} = tagged;
+            assert_eq!(rows.len(),source_tags.len());
+            for ((o,s),hint) in rows.into_iter().zip(source_tags) {
+                observed.push((o.id.to_owned(),s));
+                hints.push(hint);
+            }
+            assert_eq!(want.len(),observed.len());
+            for ((id,a),(actual_id,b)) in want.iter().zip(&observed) {
+                assert_eq!(id,actual_id);assert!(same_sample(a,b));
+            }
+            assert_eq!(observed.len(),hints.len());
+            // Model the original pre-provider successful commit's samples.clear().
+            // This is only a pure staging contract; no commit/provider call occurs.
+            observed.clear();hints.clear();
+            assert!(observed.is_empty()&&hints.is_empty());
+        }
+        #[test]
+        fn tags_preserve_old_rows_and_selected_empty_or_fallback() {
+            let (cfg, mut rep) = fixture();
+            let mut seen = Runtime::default();
+            let old = shared_rows(&cfg, &rep, &seen, 101).unwrap();
+            let tagged = tag_legacy_shared(&cfg, &rep, &seen, 101).unwrap();
+            assert_same_rows(&old, &tagged.rows);
+            for ((o, s), hint) in tagged.rows.into_iter().zip(tagged.hints) {
+                let source = rep.config.origins.iter().find(|r| r.target == cfg.origin(o.id).unwrap().target).unwrap();
+                assert_eq!(hint, SourceHint::SharedCandidate { site: rep.id.clone(), source_origin: source.id.clone(), aggregate: false });
+                seen.health.entry(o.id.into()).or_default().last = Some(s);
+            }
+            let empty = tag_legacy_shared(&cfg, &rep, &seen, 102).unwrap();
+            assert!(empty.rows.is_empty() && empty.hints.is_empty());
+            let selected = select_or_actual_direct(&cfg, Some(empty), || panic!("empty is not fallback"));
+            assert!(selected.rows.is_empty());
+            rep.config.enabled = false;
+            let legacy_none = tag_legacy_shared(&cfg, &rep, &seen, 102);
+            assert!(legacy_none.is_none());
+            let calls = std::cell::Cell::new(0);
+            let selected = select_or_actual_direct(&cfg, legacy_none, || {
+                calls.set(calls.get() + 1);
+                vec![(ProbeTarget::from(&cfg.origins[0]), Sample::default())]
+            });
+            assert_eq!(calls.get(), 1);
+            assert_eq!(selected.hints, vec![SourceHint::LocalRawCandidate]);
+            let direct = tag_actual_direct(&cfg, vec![(ProbeTarget::from(&cfg.origins[0]), Sample::default()),
+                (ProbeTarget { id: "@public", name: "fixture" }, Sample::default())]);
+            assert_eq!(direct.hints, vec![SourceHint::LocalRawCandidate, SourceHint::PublicSeparate]);
+        }
+        #[test]
+        fn duplicate_target_and_changed_sample_never_become_direct() {
+            let (mut cfg, mut rep) = fixture();
+            let seen = Runtime::default();
+            let old = shared_rows(&cfg, &rep, &seen, 101).unwrap();
+            let (o, sample) = &old[0];
+            let mut wrong = sample.clone();
+            wrong.conditions.push(true);
+            assert_eq!(shared_hint(&cfg, &rep, &ConfigIndex::new(&cfg), &ConfigIndex::new(&rep.config), &RowIndex::new(&old), o.id, &wrong), SourceHint::SharedUnverified);
+            // Preserve legacy first-target behavior even if a mapping is ambiguous.
+            let target = cfg.origins[0].target.clone();
+            cfg.origins[1].target = target.clone();
+            let mut alias = rep.config.origins.iter().find(|o| o.target == target).unwrap().clone();
+            let alias_sample = rep.runtime.health[&alias.id].last.clone().unwrap();
+            alias.id = crate::model::id();
+            rep.runtime.health.entry(alias.id.clone()).or_default().last = Some(alias_sample);
+            let removed_target = rep.config.origins.iter().position(|o|
+                !cfg.origins.iter().any(|d| d.target == o.target)).unwrap();
+            rep.config.origins[removed_target] = alias;
+            let old = shared_rows(&cfg, &rep, &seen, 101).unwrap();
+            let tagged = tag_legacy_shared(&cfg, &rep, &seen, 101).unwrap();
+            assert_same_rows(&old, &tagged.rows);
+            for ((o, _), hint) in tagged.rows.iter().zip(&tagged.hints) {
+                if cfg.origin(o.id).unwrap().target == target {
+                    assert_eq!(*hint, SourceHint::SharedUnverified);
+                }
+            }
+        }
+        #[test]
+        fn grouped_partial_copy_preserves_rows_but_not_group_hint() {
+            let (mut cfg, mut rep) = fixture();
+            let mut group = cfg.origins[0].clone();
+            group.id = crate::model::id();
+            group.members = cfg.origins[..2].to_vec();
+            group.min_healthy = 1;
+            let mut source_group = rep.config.origins[0].clone();
+            source_group.id = crate::model::id();
+            source_group.target = group.target.clone();
+            source_group.members = group.members.iter().map(|m| {
+                let mut src = m.clone(); src.id = crate::model::id(); src
+            }).collect();
+            source_group.min_healthy = 1;
+            cfg.origin_mode = OriginMode::LocalGroup; cfg.origins = vec![group.clone()];
+            rep.config.origin_mode = OriginMode::LocalGroup; rep.config.origins = vec![source_group.clone()];
+            let members = vec![
+                Sample { ts: 98, ok: true, latency: 1, ..Sample::default() },
+                Sample { ts: 99, ok: false, eligible: true, latency: 2, ..Sample::default() },
+            ];
+            for (m, sample) in source_group.members.iter().zip(&members) {
+                rep.runtime.health.entry(m.id.clone()).or_default().last = Some(sample.clone());
+            }
+            let aggregate = aggregate_group_with_clock(&members, 1, || 100);
+            rep.runtime.health.entry(source_group.id.clone()).or_default().last = Some(aggregate);
+            let mut seen = Runtime::default();
+            let complete = tag_legacy_shared(&cfg, &rep, &seen, 101).unwrap();
+            assert!(matches!(&complete.hints[0], SourceHint::SharedCandidate { aggregate: true, .. }));
+
+            // Actual local role is not raw proof. Complete member+group shape
+            // yields a distinct aggregate candidate; duplicate row or shape drift
+            // leaves the group unverified, and never changes its old row.
+            let local_rows = |bad_shape: bool, duplicate_row: bool| {
+                let mut aggregate = aggregate_group_with_clock(&members, 1, || 100);
+                if bad_shape { aggregate.status_code = 599; }
+                let mut rows: Vec<_> = group.members.iter().zip(&members)
+                    .map(|(m, s)| (ProbeTarget::from(m), s.clone())).collect();
+                if duplicate_row { rows.push((ProbeTarget::from(&group.members[0]), members[0].clone())); }
+                rows.push((ProbeTarget::from(&group), aggregate));
+                rows
+            };
+            let direct = tag_actual_direct(&cfg, local_rows(false, false));
+            assert_eq!(direct.hints, vec![SourceHint::LocalRawCandidate, SourceHint::LocalRawCandidate,
+                                         SourceHint::LocalAggregateCandidate]);
+            let wrong = tag_actual_direct(&cfg, local_rows(true, false));
+            assert_eq!(wrong.hints.last(), Some(&SourceHint::LocalUnverified));
+            assert_same_rows(&local_rows(true, false), &wrong.rows);
+            let repeated = tag_actual_direct(&cfg, local_rows(false, true));
+            assert_eq!(repeated.hints, vec![SourceHint::LocalUnverified, SourceHint::LocalRawCandidate,
+                                           SourceHint::LocalUnverified, SourceHint::LocalUnverified]);
+            assert_same_rows(&local_rows(false, true), &repeated.rows);
+            // Same borrowed source fields but wrong group payload must not be a
+            // shared aggregate either. Keep the legacy row verbatim.
+            let mut bad_rep = Site { id: rep.id.clone(), config: rep.config.clone(),
+                                    runtime: serde_json::from_str(&serde_json::to_string(&rep.runtime).unwrap()).unwrap(),
+                                    has_credentials: false };
+            bad_rep.runtime.health.get_mut(&source_group.id).unwrap().last.as_mut().unwrap().conditions.push(true);
+            let bad_old = shared_rows(&cfg, &bad_rep, &seen, 101).unwrap();
+            let bad = tag_legacy_shared(&cfg, &bad_rep, &seen, 101).unwrap();
+            assert_same_rows(&bad_old, &bad.rows);
+            assert_eq!(bad.hints[0], SourceHint::SharedUnverified);
+            // Duplicate group member identity is never a valid mapping.
+            let mut duplicate_cfg = cfg.clone();
+            let duplicate_id = duplicate_cfg.origins[0].members[0].id.clone();
+            duplicate_cfg.origins[0].members[1].id = duplicate_id;
+            let duplicate_old = shared_rows(&duplicate_cfg, &rep, &seen, 101).unwrap();
+            let duplicate = tag_legacy_shared(&duplicate_cfg, &rep, &seen, 101).unwrap();
+            assert_same_rows(&duplicate_old, &duplicate.rows);
+            assert!(duplicate.hints.iter().all(|h| *h == SourceHint::SharedUnverified));
+            assert!(tag_actual_direct(&duplicate_cfg, local_rows(false, false)).hints.iter()
+                .all(|h| *h == SourceHint::LocalUnverified));
+            // Duplicate sibling target, even with distinct IDs, is ambiguous
+            // in both old target mapping and the candidate. Keep old rows.
+            let mut alias_cfg = cfg.clone();
+            let first_target = alias_cfg.origins[0].members[0].target.clone();
+            alias_cfg.origins[0].members[1].target = first_target.clone();
+            let mut alias_rep = Site { id: rep.id.clone(), config: rep.config.clone(),
+                                      runtime: serde_json::from_str(&serde_json::to_string(&rep.runtime).unwrap()).unwrap(),
+                                    has_credentials: false };
+            alias_rep.config.origins[0].members[1].target = first_target;
+            let alias_old = shared_rows(&alias_cfg, &alias_rep, &seen, 101).unwrap();
+            let alias = tag_legacy_shared(&alias_cfg, &alias_rep, &seen, 101).unwrap();
+            assert_same_rows(&alias_old, &alias.rows);
+            assert!(alias.hints.iter().all(|h| *h == SourceHint::SharedUnverified));
+            assert!(tag_actual_direct(&alias_cfg, local_rows(false, false)).hints.iter()
+                .all(|h| *h == SourceHint::LocalUnverified));
+
+            seen.health.entry(group.members[0].id.clone()).or_default().last = Some(members[0].clone());
+            let old = shared_rows(&cfg, &rep, &seen, 101).unwrap();
+            let partial = tag_legacy_shared(&cfg, &rep, &seen, 101).unwrap();
+            assert_same_rows(&old, &partial.rows);
+            assert_eq!(partial.rows.len(), 2);
+            assert_eq!(partial.hints[0], SourceHint::SharedUnverified);
+            assert!(matches!(&partial.hints[1], SourceHint::SharedCandidate { aggregate: false, .. }));
+            rep.runtime.health.remove(&source_group.members[0].id);
+            assert!(tag_legacy_shared(&cfg, &rep, &seen, 101).is_none());
+        }
+        #[test]
+        fn two_empty_target_local_groups_use_ids_and_never_forge_shared_mapping() {
+            let (mut cfg, mut rep) = fixture();
+            cfg.origin_mode = OriginMode::LocalGroup;
+            let mut groups = Vec::new();
+            for original in cfg.origins.iter().take(2) {
+                let mut g = original.clone();
+                g.id = crate::model::id();
+                g.target.clear(); // actual normalized LocalGroup shape
+                g.members = vec![original.clone()];
+                g.min_healthy = 1;
+                groups.push(g);
+            }
+            assert_eq!(groups.len(), 2);
+            assert_ne!(groups[0].id, groups[1].id);
+            assert_ne!(groups[0].members[0].id, groups[1].members[0].id);
+            assert!(groups.iter().all(|g| g.target.is_empty()));
+            cfg.origins = groups;
+            let sample = Sample { ts: 98, ok: true, latency: 3, ..Sample::default() };
+            fn rows_for<'a>(c: &'a Config, sample: &Sample) -> Vec<(ProbeTarget<'a>, Sample)> {
+                let mut rows: Vec<_> = c.origins.iter().map(|g| {
+                    (ProbeTarget::from(&g.members[0]), sample.clone())
+                }).collect();
+                for g in &c.origins {
+                    rows.push((ProbeTarget::from(g), aggregate_group_with_clock(&[sample.clone()], 1, || 100)));
+                }
+                rows
+            }
+            let direct_rows = rows_for(&cfg, &sample);
+            let direct = tag_actual_direct(&cfg, rows_for(&cfg, &sample));
+            assert_same_rows(&direct_rows, &direct.rows);
+            assert_eq!(direct.hints, vec![SourceHint::LocalRawCandidate, SourceHint::LocalRawCandidate,
+                SourceHint::LocalAggregateCandidate, SourceHint::LocalAggregateCandidate]);
+
+            // A duplicate parent ID is explicitly ambiguous in both indexes.
+            let mut duplicate = cfg.clone();
+            let first_id = duplicate.origins[0].id.clone();
+            duplicate.origins[1].id = first_id.clone();
+            let index = ConfigIndex::new(&duplicate);
+            assert!(!index.valid_ids);
+            assert!(index.ids.get(&first_id).is_some_and(|v| v.is_none()));
+            assert!(index.member_targets.get(&first_id).is_some_and(|v| v.is_none()));
+            let bad = tag_actual_direct(&duplicate, rows_for(&duplicate, &sample));
+            assert!(bad.hints.iter().all(|h| *h == SourceHint::LocalUnverified));
+
+            // Separate synthetic legacy ambiguity: equal empty group targets
+            // and equal member targets let old first-match mapping return rows.
+            // The old rows and their identical shapes still prove no unique
+            // source identity. No fallback just because the hints are unknown.
+            let first_target = cfg.origins[0].members[0].target.clone();
+            cfg.origins[1].members[0].target = first_target;
+            rep.config.origin_mode = OriginMode::LocalGroup;
+            rep.config.origins = cfg.origins.clone();
+            for g in &mut rep.config.origins {
+                g.id = crate::model::id();
+                g.members[0].id = crate::model::id();
+                rep.runtime.health.entry(g.members[0].id.clone()).or_default().last = Some(sample.clone());
+                rep.runtime.health.entry(g.id.clone()).or_default().last =
+                    Some(aggregate_group_with_clock(&[sample.clone()], 1, || 100));
+            }
+            let seen = Runtime::default();
+            let old = shared_rows(&cfg, &rep, &seen, 101).unwrap();
+            assert_eq!(old.len(), 4);
+            let shared = tag_legacy_shared(&cfg, &rep, &seen, 101).unwrap();
+            assert_same_rows(&old, &shared.rows);
+            assert!(shared.hints.iter().all(|h| *h == SourceHint::SharedUnverified));
+            let selected = select_or_actual_direct(&cfg, Some(shared),
+                || panic!("nonempty unverified shared copy must not trigger a local probe"));
+            assert_same_rows(&old, &selected.rows);
+            assert!(selected.hints.iter().all(|h| *h == SourceHint::SharedUnverified));
+        }
+    }
+}
