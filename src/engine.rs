@@ -154,13 +154,70 @@ impl Prober {
 }
 
 pub fn aggregate_group(members:&[Sample],minimum:usize)->Sample{
+    aggregate_group_with_clock(members,minimum,now)
+}
+
+fn aggregate_group_with_clock(members:&[Sample],minimum:usize,clock:impl FnOnce()->i64)->Sample{
     let good=members.iter().filter(|s|s.ok).count();
     let failed=members.iter().filter(|s|!s.ok&&s.eligible).count();
     let suppressed=members.len().saturating_sub(good+failed);
     let ok=minimum>0&&good>=minimum;
     // A protected member may account for the shortfall; do not trigger failover in that case.
     let eligible=!ok&&minimum>0&&!members.is_empty()&&good+suppressed<minimum;
-    Sample{ts:now(),ok,eligible,latency:members.iter().map(|s|s.latency).max().unwrap_or_default(),status_code:0,detail:format!("健康成员 {good}/{}；最低健康数 {minimum}；条件满足的故障 {failed}；条件未满足 {suppressed}",members.len()),conditions:vec![good+suppressed<minimum]}
+    Sample{ts:clock(),ok,eligible,latency:members.iter().map(|s|s.latency).max().unwrap_or_default(),status_code:0,detail:format!("健康成员 {good}/{}；最低健康数 {minimum}；条件满足的故障 {failed}；条件未满足 {suppressed}",members.len()),conditions:vec![good+suppressed<minimum]}
+}
+
+// Pure membership and shape verification only. The caller must have
+// established actual fresh inserted receipts for every member and the
+// group itself in the same cycle transaction.
+#[allow(dead_code)]
+pub(crate) fn matches_alert_group_sample(group_id:&str,expected_members:&[String],member_samples:&[(String,Sample)],minimum:usize,observed:&Sample)->bool{
+    if group_id.is_empty()||expected_members.is_empty()||minimum==0||minimum>expected_members.len()||
+        expected_members.len()!=member_samples.len()||observed.ts<=0{return false;}
+    let expected_ids:std::collections::BTreeSet<&str>=expected_members.iter().map(String::as_str).collect();
+    let actual_ids:std::collections::BTreeSet<&str>=member_samples.iter().map(|(id,_)|id.as_str()).collect();
+    if expected_ids.len()!=expected_members.len()||actual_ids.len()!=member_samples.len()||
+        expected_ids!=actual_ids||expected_ids.contains("")||expected_ids.contains(group_id){return false;}
+    if member_samples.iter().any(|(_,s)|s.ts<=0||s.ts>observed.ts){return false;}
+    let members=member_samples.iter().map(|(_,s)|s.clone()).collect::<Vec<_>>();
+    let expected=aggregate_group_with_clock(&members,minimum,||observed.ts);
+    expected.ts==observed.ts&&expected.ok==observed.ok&&expected.eligible==observed.eligible&&
+        expected.latency==observed.latency&&expected.status_code==observed.status_code&&
+        expected.detail==observed.detail&&expected.conditions==observed.conditions
+}
+
+#[cfg(test)]
+#[test]
+fn alert_group_shape_matches_actual_aggregate_without_rewriting_timestamp(){
+    let good=Sample{ts:101,ok:true,eligible:true,latency:5,status_code:200,detail:"good".into(),conditions:vec![false]};
+    let failed=Sample{ts:102,ok:false,eligible:true,latency:17,status_code:503,detail:"failed".into(),conditions:vec![true]};
+    let suppressed=Sample{ts:103,ok:false,eligible:false,latency:9,status_code:429,detail:"suppressed".into(),conditions:vec![false]};
+    let members=vec![good.clone(),failed.clone(),suppressed.clone()];
+    let ids=vec!["good".into(),"failed".into(),"suppressed".into()];
+    let rows=vec![("good".into(),good.clone()),("failed".into(),failed.clone()),("suppressed".into(),suppressed.clone())];
+    let aggregate=aggregate_group_with_clock(&members,2,||104);
+    assert_eq!((aggregate.ts,aggregate.ok,aggregate.eligible,aggregate.latency,aggregate.status_code),(104,false,false,17,0));
+    assert_eq!(aggregate.conditions,vec![false]);
+    assert!(matches_alert_group_sample("group",&ids,&rows,2,&aggregate));
+    let mut reordered=rows.clone();reordered.reverse();
+    assert!(matches_alert_group_sample("group",&ids,&reordered,2,&aggregate));
+    assert!(!matches_alert_group_sample("group",&ids,&rows,3,&aggregate));
+    assert!(!matches_alert_group_sample("group",&ids,&rows[..2],2,&aggregate));
+    let mut duplicate=rows.clone();duplicate[2]=duplicate[1].clone();
+    assert!(!matches_alert_group_sample("group",&ids,&duplicate,2,&aggregate));
+    let mut wrong=aggregate.clone();wrong.conditions=vec![true];
+    assert!(!matches_alert_group_sample("group",&ids,&rows,2,&wrong));
+    let mut wrong=aggregate.clone();wrong.detail.push('!');
+    assert!(!matches_alert_group_sample("group",&ids,&rows,2,&wrong));
+    let mut wrong=aggregate.clone();wrong.ts=102;
+    assert!(!matches_alert_group_sample("group",&ids,&rows,2,&wrong));
+    let failed_later=Sample{ts:103,detail:"other failed member".into(),..failed.clone()};
+    let bad=aggregate_group_with_clock(&[failed.clone(),failed_later.clone()],1,||104);
+    assert!(!bad.ok&&bad.eligible&&bad.conditions==vec![true]);
+    assert!(matches_alert_group_sample("group",&["failed-a".into(),"failed-b".into()],&[("failed-a".into(),failed),("failed-b".into(),failed_later)],1,&bad));
+    let healthy=aggregate_group_with_clock(&[good.clone(),suppressed.clone()],1,||104);
+    assert!(healthy.ok&&!healthy.eligible);
+    assert!(matches_alert_group_sample("group",&["good".into(),"suppressed".into()],&[("good".into(),good),("suppressed".into(),suppressed)],1,&healthy));
 }
 fn request_failure(e:&reqwest::Error)->&'static str {
     if e.is_timeout(){"HTTP 请求超时"}else {
