@@ -209,7 +209,7 @@ fn prune_reclaim_only_after_deleted_rows(){
     assert_eq!(prune_reclaim_sql(0,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_events"));
     assert_eq!(prune_reclaim_sql(1,1),Some("VACUUM (ANALYZE, SKIP_LOCKED) op_checks, op_events"));
 }
-const SCHEMA_VERSION:i64=10;
+const SCHEMA_VERSION:i64=11;
 
 // PostgreSQL remains the connection protocol, but probe storage is TimescaleDB
 // only. Existing populated tables are converted explicitly by the operator.
@@ -286,6 +286,11 @@ async fn migrate(pool:&PgPool)->Result<()> {
     }
     if version<10 {
         for statement in include_str!("migrations/010_origin_alert_state.sql").split(';').map(str::trim).filter(|s|!s.is_empty()) {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+    }
+    if version<11 {
+        for statement in include_str!("migrations/011_origin_alert_evidence.sql").split(';').map(str::trim).filter(|s|!s.is_empty()) {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
     }
@@ -569,6 +574,7 @@ impl Db {
         sqlx::query("INSERT INTO op_sites(id,resource_key,config,secret,runtime,updated_at) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(&site.id).bind(Self::resource_key(site,username)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO op_site_owners(site_id,username) VALUES($1,$2)").bind(&site.id).bind(username).execute(&mut *tx).await?;
+        tx=reconcile_origin_alert_incarnations(tx,&site.id,None,&site.config).await?;
         Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
         self.invalidate_schedules().await;
@@ -601,11 +607,12 @@ impl Db {
                 _=>true,
             }
         }
-        ensure!(known_keys(&raw,&serde_json::to_value(typed)?),"旧配置包含未识别扩展字段，保留原配置；可继续监测或暂停");
+        ensure!(known_keys(&raw,&serde_json::to_value(&typed)?),"旧配置包含未识别扩展字段，保留原配置；可继续监测或暂停");
         let changed=sqlx::query("UPDATE op_sites SET config=$1,runtime=$2,updated_at=$3 WHERE id=$4 AND config::jsonb->>'provider'='standalone' AND config::jsonb->>'domain'=$5")
             .bind(serde_json::to_string(&site.config)?).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).bind(&site.config.domain)
             .execute(&mut *tx).await?.rows_affected();
         ensure!(changed==1,"独立监测身份已变化，不能自动替换原站点");
+        tx=reconcile_origin_alert_incarnations(tx,&site.id,Some(&typed),&site.config).await?;
         Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
         self.invalidate_schedules().await;
@@ -616,8 +623,12 @@ impl Db {
         let owner=self.owner(&site.id).await?.ok_or_else(||anyhow!("站点不存在"))?;
         let mut tx=self.pool.begin().await?;
         Self::guard_dns_write_scope(&mut tx,site).await?;
+        let previous:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(&site.id).fetch_one(&mut *tx).await?;
+        // Old ordinary update may replace an unreadable former config.
+        let previous:Option<Config>=serde_json::from_str(&previous).ok();
         sqlx::query("UPDATE op_sites SET resource_key=$1,config=$2,secret=$3,runtime=$4,updated_at=$5 WHERE id=$6")
             .bind(Self::resource_key(site,&owner)).bind(serde_json::to_string(&site.config)?).bind(secret).bind(serde_json::to_string(&site.runtime)?).bind(now()).bind(&site.id).execute(&mut *tx).await?;
+        tx=reconcile_origin_alert_incarnations(tx,&site.id,previous.as_ref(),&site.config).await?;
         Self::notify_schedules(&mut tx).await?;
         tx.commit().await?;
         self.invalidate_schedules().await;
@@ -636,33 +647,17 @@ impl Db {
         Ok(())
     }
     pub async fn commit(&self, site: &str, rt: &Runtime, samples: &[(String,Sample)], events: &[Event]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        // Insert checks before taking the FK parent's UPDATE lock. During
-        // first Timescale chunk creation the insert can need a stronger lock
-        // on op_sites; concurrent distinct-site updates must not hold it first.
-        // Runtime, samples, events and outbox still commit atomically below.
-        // Use numbered parameters on both backends, staying below SQLite's 999-variable limit.
-        for batch in samples.chunks(100) {
-            let sql = format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING", placeholders(batch.len(), 8));
-            let mut query = sqlx::query(&sql);
-            for (origin, s) in batch {
-                query = query.bind(site).bind(origin).bind(s.ts).bind(i64::from(s.ok))
-                    .bind(i64::from(s.eligible)).bind(s.latency).bind(s.status_code).bind(&s.detail);
-            }
-            query.execute(&mut *tx).await?;
-        }
-        sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut *tx).await?;
-        for batch in events.chunks(100) {
-            let sql = format!("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES {}", placeholders(batch.len(), 8));
-            let mut query = sqlx::query(&sql);
-            for e in batch {
-                query = query.bind(&e.id).bind(&e.site_id).bind(e.ts).bind(&e.kind).bind(&e.message)
-                    .bind(&e.from_origin).bind(&e.to_origin).bind(&e.request_id);
-            }
-            query.execute(&mut *tx).await?;
-        }
+        let mut tx=self.pool.begin().await?;
+        // Keep the existing checks-before-parent-lock order.
+        insert_monitor_samples(&mut tx,site,samples).await?;
+        write_monitor_runtime(&mut tx,site,rt).await?;
+        insert_monitor_events(&mut tx,events).await?;
         if !events.is_empty(){crate::notifications::enqueue(&mut tx,site,events).await?;}
         tx.commit().await?;
+        self.record_committed_schedule(site,rt).await;
+        Ok(())
+    }
+    async fn record_committed_schedule(&self,site:&str,rt:&Runtime){
         let mut schedule=self.schedules.lock().await;
         // A successful probe commit is reflected in-memory but sends no database notification.
         schedule.epoch=schedule.epoch.wrapping_add(1);
@@ -671,7 +666,6 @@ impl Db {
             entry.last_cloud_attempt=rt.last_cloud_attempt;
             entry.pending=rt.pending.is_some();
         }
-        Ok(())
     }
     #[cfg(test)]
     pub async fn metrics_owned(&self, username:&str) -> Result<Vec<Metric>> { self.metrics_owned_since(username,now()-86400).await }
@@ -1051,7 +1045,10 @@ async fn origin_alert_v9_migration_conflict_rollback_and_v10_preserves_existing_
     let empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_state").fetch_one(&mut *tx).await.unwrap();
     assert_eq!(empty,0);
     let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(v,10);
+    assert_eq!(v,SCHEMA_VERSION);
+    let evidence_empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_evidence").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(evidence_empty,0);
+    sqlx::query("DROP TABLE op_origin_alert_evidence").execute(&mut *tx).await.unwrap();
     sqlx::query("DROP TABLE op_origin_alert_state").execute(&mut *tx).await.unwrap();
     sqlx::query("UPDATE op_schema_version SET version=9 WHERE id=1").execute(&mut *tx).await.unwrap();
     // A genuinely incompatible same-name fixture must make migration fail,
@@ -1080,7 +1077,7 @@ async fn origin_alert_v9_migration_conflict_rollback_and_v10_preserves_existing_
     sqlx::query("DROP TABLE op_origin_alert_state").execute(&db.pool).await.unwrap();
     migrate(&db.pool).await.unwrap();
     let v:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(v,10);
+    assert_eq!(v,SCHEMA_VERSION);
     existing(&db.pool,site,runtime).await;
     let mut tx=db.pool.begin().await.unwrap();
     assert!(read_origin_alert_state(&mut tx,site,"fixture-origin").await.unwrap().is_none());
@@ -1127,5 +1124,2102 @@ async fn origin_alert_store_site_foreign_key_and_recreation_isolated(){
     tx.commit().await.unwrap();
     let mut tx=db.pool.begin().await.unwrap();
     assert_eq!(read_origin_alert_state(&mut tx,site,origin).await.unwrap(),Some(fresh));
+    tx.rollback().await.unwrap();
+}
+
+// Common ordinary monitor SQL; legacy commit retains its original order.
+async fn insert_monitor_samples(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,samples:&[(String,Sample)])->Result<()>{
+        for batch in samples.chunks(100) {
+            let sql = format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING", placeholders(batch.len(), 8));
+            let mut query = sqlx::query(&sql);
+            for (origin, s) in batch {
+                query = query.bind(site).bind(origin).bind(s.ts).bind(i64::from(s.ok))
+                    .bind(i64::from(s.eligible)).bind(s.latency).bind(s.status_code).bind(&s.detail);
+            }
+            query.execute(&mut **tx).await?;
+        }
+    Ok(())
+}
+async fn write_monitor_runtime(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,rt:&Runtime)->Result<()>{
+    sqlx::query("UPDATE op_sites SET runtime=$1 WHERE id=$2").bind(serde_json::to_string(rt)?).bind(site).execute(&mut **tx).await?;
+    Ok(())
+}
+async fn insert_monitor_events(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,events:&[Event])->Result<()>{
+        for batch in events.chunks(100) {
+            let sql = format!("INSERT INTO op_events(id,site_id,ts,kind,message,from_origin,to_origin,request_id) VALUES {}", placeholders(batch.len(), 8));
+            let mut query = sqlx::query(&sql);
+            for e in batch {
+                query = query.bind(&e.id).bind(&e.site_id).bind(e.ts).bind(&e.kind).bind(&e.message)
+                    .bind(&e.from_origin).bind(&e.to_origin).bind(&e.request_id);
+            }
+            query.execute(&mut **tx).await?;
+        }
+    Ok(())
+}
+
+mod origin_alert_evidence_store {
+use super::*;
+// A receipt can only be constructed by the new, unactivated insertion path.
+// It describes actual rows inserted in THIS transaction, not observations
+// found in historical data and not a notification delivery acknowledgement.
+#[allow(dead_code)]
+struct InsertedAlertSamples{site:String,rows:std::collections::BTreeMap<(String,i64),Vec<u8>>}
+fn alert_sample_digest(sample:&Sample)->Result<Vec<u8>>{
+    use sha2::{Digest,Sha256};
+    Ok(Sha256::digest(serde_json::to_vec(sample)?).to_vec())
+}
+#[allow(dead_code)]
+async fn insert_alert_sample_receipts(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,samples:&[(String,Sample)])->Result<InsertedAlertSamples>{
+    let mut expected=std::collections::BTreeMap::new();
+    for (origin,sample) in samples{
+        ensure!(!origin.is_empty()&&sample.ts>0&&expected.insert((origin.clone(),sample.ts),alert_sample_digest(sample)?).is_none(),"duplicate or invalid alert sample input");
+    }
+    let mut rows=std::collections::BTreeMap::new();
+    for batch in samples.chunks(100){
+        let sql=format!("INSERT INTO op_checks(site_id,origin_id,ts,ok,eligible,latency,status_code,detail) VALUES {} ON CONFLICT(site_id,origin_id,ts) DO NOTHING RETURNING origin_id,ts",placeholders(batch.len(),8));
+        let mut query=sqlx::query(&sql);
+        for (origin,sample) in batch{
+            query=query.bind(site).bind(origin).bind(sample.ts).bind(i64::from(sample.ok)).bind(i64::from(sample.eligible)).bind(sample.latency).bind(sample.status_code).bind(&sample.detail);
+        }
+        for row in query.fetch_all(&mut **tx).await?{
+            let key=(row.try_get::<String,_>("origin_id")?,row.try_get::<i64,_>("ts")?);
+            let digest=expected.get(&key).ok_or_else(||anyhow!("unknown inserted alert sample"))?;
+            ensure!(rows.insert(key,digest.clone()).is_none(),"duplicate inserted alert sample receipt");
+        }
+    }
+    Ok(InsertedAlertSamples{site:site.into(),rows})
+}
+
+#[allow(dead_code)]
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct AlertSourceStamp{site:String,origin:String,incarnation:String,ts:i64,digest:Vec<u8>,kind:AlertSourceKind,members:Vec<AlertMemberStamp>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AlertSourceKind{RawDirect,CertifiedAggregate}
+impl AlertSourceKind{
+    fn code(self)->i16{match self{Self::RawDirect=>0,Self::CertifiedAggregate=>1}}
+    fn from_code(value:i16)->Result<Self>{match value{0=>Ok(Self::RawDirect),1=>Ok(Self::CertifiedAggregate),_=>Err(anyhow!("invalid alert source kind"))}}
+}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+struct AlertMemberStamp{origin:String,incarnation:String,ts:i64,digest:Vec<u8>}
+impl AlertSourceStamp{
+    fn validate(&self)->Result<()>{
+        ensure!(!self.site.is_empty()&&!self.origin.is_empty()&&!self.incarnation.is_empty()&&self.ts>0&&self.digest.len()==32,"invalid alert source stamp");
+        match self.kind{
+            AlertSourceKind::RawDirect=>ensure!(self.members.is_empty(),"raw source carries members"),
+            AlertSourceKind::CertifiedAggregate=>{
+                ensure!(!self.members.is_empty(),"aggregate source missing member certificate");
+                ensure!(self.members.iter().all(|m|!m.origin.is_empty()&&m.origin!=self.origin&&!m.incarnation.is_empty()&&m.ts>0&&m.ts<=self.ts&&m.digest.len()==32),"invalid aggregate source member");
+                ensure!(self.members.windows(2).all(|pair|pair[0].origin<pair[1].origin),"unordered/duplicate aggregate source member");
+            }
+        }
+        Ok(())
+    }
+    fn same_generation(&self,old:&Self)->bool{
+        self.site==old.site&&self.origin==old.origin&&self.incarnation==old.incarnation&&self.kind==old.kind&&
+        self.members.len()==old.members.len()&&self.members.iter().zip(&old.members).all(|(a,b)|a.origin==b.origin&&a.incarnation==b.incarnation)
+    }
+    fn advances(&self,old:&Self)->bool{
+        self.ts>old.ts&&self.members.iter().zip(&old.members).all(|(a,b)|a.ts>b.ts)
+    }
+}
+#[allow(dead_code)]
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct AlertEvidence{
+    incarnation:String,revision:i64,observer_epoch:String,observed_ts:i64,
+    source:AlertSourceStamp,direct:bool,fails:i16,successes:i16,
+}
+#[allow(dead_code)]
+async fn read_alert_evidence(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,origin:&str)->Result<Option<AlertEvidence>>{
+    let row=sqlx::query("SELECT incarnation,revision,observer_epoch,observed_ts,source_site,source_origin,source_incarnation,source_ts,source_digest,source_kind,source_members::text AS source_members,direct,fails,successes FROM op_origin_alert_evidence WHERE site_id=$1 AND origin_id=$2").bind(site).bind(origin).fetch_optional(&mut **tx).await?;
+    let Some(r)=row else{return Ok(None)};
+    let source=AlertSourceStamp{site:r.try_get("source_site")?,origin:r.try_get("source_origin")?,incarnation:r.try_get("source_incarnation")?,ts:r.try_get("source_ts")?,digest:r.try_get("source_digest")?,kind:AlertSourceKind::from_code(r.try_get("source_kind")?)?,members:serde_json::from_str(&r.try_get::<String,_>("source_members")?)?};
+    source.validate()?;
+    Ok(Some(AlertEvidence{incarnation:r.try_get("incarnation")?,revision:r.try_get("revision")?,observer_epoch:r.try_get("observer_epoch")?,observed_ts:r.try_get("observed_ts")?,source,direct:r.try_get("direct")?,fails:r.try_get("fails")?,successes:r.try_get("successes")?}))
+}
+
+// Caller must hold destination parent lock after existing op_checks insertion.
+// Representative relationship/actual probe configuration is still an engine
+// prerequisite; this method verifies the exact *current direct* source stamp,
+// under its parent lock, and will not trust arbitrary history or shared chains.
+async fn verify_direct_alert_source(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,stamp:&AlertSourceStamp)->Result<()>{
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR SHARE").bind(&stamp.site).fetch_one(&mut **tx).await?;
+    let state=read_origin_alert_state(tx,&stamp.site,&stamp.origin).await?.ok_or_else(||anyhow!("representative alert incarnation missing"))?;
+    let evidence=read_alert_evidence(tx,&stamp.site,&stamp.origin).await?.ok_or_else(||anyhow!("representative direct evidence missing"))?;
+    stamp.validate()?;
+    ensure!(state.incarnation==stamp.incarnation&&evidence.incarnation==stamp.incarnation&&evidence.direct&&evidence.source==*stamp,"representative direct evidence changed");
+    for member in &stamp.members{
+        let state=read_origin_alert_state(tx,&stamp.site,&member.origin).await?.ok_or_else(||anyhow!("representative aggregate member missing"))?;
+        ensure!(state.incarnation==member.incarnation,"representative aggregate member generation changed");
+    }
+    Ok(())
+}
+
+// The observer epoch is created once by the future monitor process. Changing
+// it resets only evidence streaks, not incident state or prior sample stamp;
+// actual process ownership/grace binding is not activated here.
+#[allow(dead_code)]
+#[cfg(test)]
+async fn record_alert_evidence(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,origin:&str,expected:&OriginAlertState,sample:&Sample,inserted:&InsertedAlertSamples,observer_epoch:&str,shared:Option<&AlertSourceStamp>,window:i64)->Result<Option<AlertEvidence>>{
+    record_alert_observation(tx,site,origin,expected,sample,inserted,observer_epoch,shared,None,window).await
+}
+#[allow(dead_code)]
+async fn record_alert_observation(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,origin:&str,expected:&OriginAlertState,sample:&Sample,inserted:&InsertedAlertSamples,observer_epoch:&str,shared:Option<&AlertSourceStamp>,aggregate:Option<&AlertSourceStamp>,window:i64)->Result<Option<AlertEvidence>>{
+    ensure!(inserted.site==site&&!observer_epoch.is_empty()&&window>0,"invalid alert evidence context");
+    let digest=alert_sample_digest(sample)?;
+    let Some(actual)=inserted.rows.get(&(origin.to_owned(),sample.ts)) else{return Ok(None)};
+    ensure!(*actual==digest,"alert sample receipt digest mismatch");
+    ensure!(read_origin_alert_state(tx,site,origin).await?.as_ref()==Some(expected),"origin alert state changed before evidence");
+    ensure!(shared.is_none()||aggregate.is_none(),"mixed aggregate/shared provenance");
+    let direct=shared.is_none();
+    let source=if let Some(stamp)=shared{
+        ensure!(stamp.site!=site&&stamp.ts==sample.ts&&stamp.digest==digest,"shared alert sample stamp mismatch");
+        verify_direct_alert_source(tx,stamp).await?;
+        stamp.clone()
+    }else if let Some(stamp)=aggregate{
+        ensure!(stamp.site==site&&stamp.origin==origin&&stamp.incarnation==expected.incarnation&&stamp.ts==sample.ts&&stamp.digest==digest&&stamp.kind==AlertSourceKind::CertifiedAggregate,"local aggregate provenance mismatch");
+        stamp.clone()
+    }else{AlertSourceStamp{site:site.into(),origin:origin.into(),incarnation:expected.incarnation.clone(),ts:sample.ts,digest,kind:AlertSourceKind::RawDirect,members:Vec::new()}};
+    source.validate()?;
+    let prior=read_alert_evidence(tx,site,origin).await?;
+    if let Some(old)=&prior{
+        ensure!(old.incarnation==expected.incarnation,"origin alert evidence incarnation changed");
+        if sample.ts<=old.observed_ts{return Ok(None);}
+        // A fresh aggregate clock must never turn an old member batch into
+        // another observation, even when the process observer epoch changed.
+        if source.same_generation(&old.source)&&!source.advances(&old.source){return Ok(None);}
+        if source.site==old.source.site&&source.origin==old.source.origin&&source.incarnation==old.source.incarnation{
+            ensure!(source.same_generation(&old.source),"source batch identity changed without incarnation replacement");
+        }
+    }
+    let consecutive=prior.as_ref().is_some_and(|p|p.observer_epoch==observer_epoch&&p.direct==direct&&source.same_generation(&p.source)&&source.advances(&p.source)&&sample.ts.saturating_sub(p.observed_ts)<=window);
+    let mut fails=if consecutive{prior.as_ref().unwrap().fails}else{0};
+    let mut successes=if consecutive{prior.as_ref().unwrap().successes}else{0};
+    if sample.ok{successes=(successes+1).min(20);fails=0;}else if sample.eligible{fails=(fails+1).min(20);successes=0;}else{fails=0;successes=0;}
+    let revision=match &prior{Some(p)=>p.revision.checked_add(1).ok_or_else(||anyhow!("origin alert evidence revision exhausted"))?,None=>0};
+    let row=if let Some(p)=&prior{
+        sqlx::query("UPDATE op_origin_alert_evidence SET revision=$4,observer_epoch=$5,observed_ts=$6,source_site=$7,source_origin=$8,source_incarnation=$9,source_ts=$10,source_digest=$11,direct=$12,fails=$13,successes=$14,source_kind=$15,source_members=CAST($16 AS jsonb) WHERE site_id=$1 AND origin_id=$2 AND incarnation=$3 AND revision=$17")
+            .bind(site).bind(origin).bind(&expected.incarnation).bind(revision).bind(observer_epoch).bind(sample.ts).bind(&source.site).bind(&source.origin).bind(&source.incarnation).bind(source.ts).bind(&source.digest).bind(direct).bind(fails).bind(successes).bind(source.kind.code()).bind(serde_json::to_string(&source.members)?).bind(p.revision).execute(&mut **tx).await?
+    }else{
+        sqlx::query("INSERT INTO op_origin_alert_evidence(site_id,origin_id,incarnation,revision,observer_epoch,observed_ts,source_site,source_origin,source_incarnation,source_ts,source_digest,direct,fails,successes,source_kind,source_members) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,CAST($16 AS jsonb)) ON CONFLICT(site_id,origin_id) DO NOTHING")
+            .bind(site).bind(origin).bind(&expected.incarnation).bind(revision).bind(observer_epoch).bind(sample.ts).bind(&source.site).bind(&source.origin).bind(&source.incarnation).bind(source.ts).bind(&source.digest).bind(direct).bind(fails).bind(successes).bind(source.kind.code()).bind(serde_json::to_string(&source.members)?).execute(&mut **tx).await?
+    };
+    ensure!(row.rows_affected()==1,"origin alert evidence CAS changed");
+    Ok(Some(AlertEvidence{incarnation:expected.incarnation.clone(),revision,observer_epoch:observer_epoch.into(),observed_ts:sample.ts,source,direct,fails,successes}))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_evidence_actual_sample_receipts_shared_stamp_and_duplicate(){
+    let db=test_db().await;
+    let source="fixture-evidence-source";let dest="fixture-evidence-dest";let origin="fixture-origin";
+    for site in [source,dest]{
+        sqlx::query("INSERT INTO op_sites VALUES($1,$1,'{}','{}','{}',100)").bind(site).execute(&db.pool).await.unwrap();
+        let mut tx=db.pool.begin().await.unwrap();
+        assert!(insert_origin_alert_state(&mut tx,site,origin,&format!("{site}-generation")).await.unwrap());
+        tx.commit().await.unwrap();
+    }
+    let sample=Sample{ts:101,ok:false,eligible:true,..Sample::default()};
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,source,&[(origin.into(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(source).fetch_one(&mut *tx).await.unwrap();
+    let state=read_origin_alert_state(&mut tx,source,origin).await.unwrap().unwrap();
+    let first=record_alert_evidence(&mut tx,source,origin,&state,&sample,&receipts,"boot-a",None,60).await.unwrap().unwrap();
+    assert_eq!(first.fails,1);
+    assert!(first.direct);
+    tx.commit().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,source,&[(origin.into(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(source).fetch_one(&mut *tx).await.unwrap();
+    assert!(record_alert_evidence(&mut tx,source,origin,&state,&sample,&receipts,"boot-b",None,60).await.unwrap().is_none());
+    assert_eq!(read_alert_evidence(&mut tx,source,origin).await.unwrap(),Some(first.clone()));
+    tx.commit().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,dest,&[(origin.into(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(dest).fetch_one(&mut *tx).await.unwrap();
+    let dest_state=read_origin_alert_state(&mut tx,dest,origin).await.unwrap().unwrap();
+    let consumed=record_alert_evidence(&mut tx,dest,origin,&dest_state,&sample,&receipts,"boot-dest",Some(&first.source),60).await.unwrap().unwrap();
+    assert!(!consumed.direct);
+    assert_eq!(consumed.source,first.source);
+    tx.commit().await.unwrap();
+
+    let second=Sample{ts:102,ok:false,eligible:true,..Sample::default()};
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,source,&[(origin.into(),second.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(source).fetch_one(&mut *tx).await.unwrap();
+    let current=record_alert_evidence(&mut tx,source,origin,&state,&second,&receipts,"boot-b",None,60).await.unwrap().unwrap();
+    assert_eq!(current.fails,1); // startup resets streak, no reused prior sample
+    tx.commit().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,dest,&[(origin.into(),second.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(dest).fetch_one(&mut *tx).await.unwrap();
+    assert!(record_alert_evidence(&mut tx,dest,origin,&dest_state,&second,&receipts,"boot-dest",Some(&first.source),60).await.is_err());
+    tx.rollback().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,dest,origin).await.unwrap(),Some(consumed));
+    tx.rollback().await.unwrap();
+    // Exact OLD source stamp and sample (not just a digest mismatch) must be
+    // rejected at a fresh consumer after the producer has advanced.
+    let third="fixture-evidence-fresh-consumer";
+    sqlx::query("INSERT INTO op_sites VALUES($1,$1,'{}','{}','{}',100)").bind(third).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,third,origin,"third-generation").await.unwrap());
+    tx.commit().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,third,&[(origin.into(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(third).fetch_one(&mut *tx).await.unwrap();
+    let state=read_origin_alert_state(&mut tx,third,origin).await.unwrap().unwrap();
+    let error=record_alert_evidence(&mut tx,third,origin,&state,&sample,&receipts,"boot-third",Some(&first.source),60).await.unwrap_err();
+    assert!(error.to_string().contains("representative direct evidence changed"));
+    tx.rollback().await.unwrap();
+    // Actual origin incarnation replacement must not inherit old evidence.
+    // Existing FK protects the generation until its evidence is retired in
+    // the same configuration transaction; this is an isolated fixture only.
+    let mut tx=db.pool.begin().await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(source).fetch_one(&mut *tx).await.unwrap();
+    let source_state=read_origin_alert_state(&mut tx,source,origin).await.unwrap().unwrap();
+    assert!(compare_replace_origin_alert_state(&mut tx,source,origin,&source_state,"replacement-generation",0,None).await.is_err());
+    tx.rollback().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(source).fetch_one(&mut *tx).await.unwrap();
+    let tx=retire_alert_evidence_then_replace(tx,source,origin,&source_state,"replacement-generation").await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let receipts=insert_alert_sample_receipts(&mut tx,third,&[(origin.into(),second.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(third).fetch_one(&mut *tx).await.unwrap();
+    assert!(record_alert_evidence(&mut tx,third,origin,&state,&second,&receipts,"boot-third",Some(&current.source),60).await.is_err());
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_v11_migration_conflict_preserves_v10_state(){
+    let db=test_db().await;
+    let database:String=sqlx::query_scalar("SELECT current_database()").fetch_one(&db.pool).await.unwrap();
+    assert!(database.starts_with("op_test_"));
+    let site="fixture-v10-state";let origin="fixture-origin";
+    sqlx::query("INSERT INTO op_sites VALUES($1,$1,'{}','{}','{}',100)").bind(site).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,site,origin,"v10-generation").await.unwrap());
+    let state=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    assert!(compare_replace_origin_alert_state(&mut tx,site,origin,&state,&state.incarnation,2,Some("v10-receipt")).await.unwrap());
+    let prior=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    let empty:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_evidence").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(empty,0);
+    // Reverse only the empty v11 fixture addition to stage the v10 shape.
+    sqlx::query("DROP TABLE op_origin_alert_evidence").execute(&mut *tx).await.unwrap();
+    sqlx::query("ALTER TABLE op_origin_alert_state DROP CONSTRAINT op_origin_alert_state_incarnation_unique").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE op_schema_version SET version=10 WHERE id=1").execute(&mut *tx).await.unwrap();
+    sqlx::query("CREATE TABLE op_origin_alert_evidence(marker TEXT NOT NULL)").execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO op_origin_alert_evidence VALUES('preserve conflict')").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(migrate(&db.pool).await.is_err());
+    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(version,10);
+    let marker:String=sqlx::query_scalar("SELECT marker FROM op_origin_alert_evidence").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(marker,"preserve conflict");
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='op_origin_alert_state_incarnation_unique')").fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,site,origin).await.unwrap(),Some(prior.clone()));
+    tx.rollback().await.unwrap();
+    sqlx::query("DROP TABLE op_origin_alert_evidence").execute(&db.pool).await.unwrap();
+    migrate(&db.pool).await.unwrap();
+    let version:i64=sqlx::query_scalar("SELECT version FROM op_schema_version WHERE id=1").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(version,11);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,site,origin).await.unwrap(),Some(prior));
+    assert!(read_alert_evidence(&mut tx,site,origin).await.unwrap().is_none());
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_evidence_and_actual_notification_receipt_rollback_together(){
+    let db=test_db().await;
+    assert!(crate::features::enabled("notifications"));
+    let cfg=crate::tests::config();
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let created=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!((created.state,created.revision,created.down_event_id),(0,0,None));
+    // Own isolated synthetic state has an exhausted revision; the actual
+    // notification insert must be undone if the final state CAS cannot succeed.
+    sqlx::query("UPDATE op_origin_alert_state SET revision=$1 WHERE site_id=$2 AND origin_id=$3").bind(i64::MAX).bind(&site).bind(&origin).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let sample=Sample{ts:111,ok:false,eligible:true,..Sample::default()};
+    let mut tx=db.pool.begin().await.unwrap();
+    let samples=insert_alert_sample_receipts(&mut tx,&site,&[(origin.clone(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(&site).fetch_one(&mut *tx).await.unwrap();
+    let state=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    assert!(record_alert_evidence(&mut tx,&site,&origin,&state,&sample,&samples,"fixture-boot",None,60).await.unwrap().is_some());
+    let event=Event::new(&site,"origin_down","synthetic transaction").transition(&origin,"","");
+    let receipt=crate::notifications::enqueue_inserted_event_ids(&mut tx,&site,&[event.clone()]).await.unwrap();
+    assert_eq!(receipt,vec![event.id.clone()]);
+    assert!(compare_replace_origin_alert_state(&mut tx,&site,&origin,&state,&state.incarnation,2,Some(&event.id)).await.is_err());
+    tx.rollback().await.unwrap();
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=111)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(state));
+    tx.rollback().await.unwrap();
+    // Repair only the synthetic exhausted state, retry the same ordinary
+    // sample, and prove evidence + actual receipt + incident commit together.
+    sqlx::query("UPDATE op_origin_alert_state SET revision=0 WHERE site_id=$1 AND origin_id=$2").bind(&site).bind(&origin).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let samples=insert_alert_sample_receipts(&mut tx,&site,&[(origin.clone(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(&site).fetch_one(&mut *tx).await.unwrap();
+    let state=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    let saved=record_alert_evidence(&mut tx,&site,&origin,&state,&sample,&samples,"fixture-boot",None,60).await.unwrap().unwrap();
+    let receipt=crate::notifications::enqueue_inserted_event_ids(&mut tx,&site,&[event.clone()]).await.unwrap();
+    assert_eq!(receipt,vec![event.id.clone()]);
+    assert!(compare_replace_origin_alert_state(&mut tx,&site,&origin,&state,&state.incarnation,2,Some(&event.id)).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap(),Some(saved));
+    let opened=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    assert_eq!(opened.down_event_id.as_deref(),Some(event.id.as_str()));
+    assert_eq!(opened.state,2);
+    let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&mut *tx).await.unwrap();
+    assert!(queued);
+    tx.rollback().await.unwrap();
+}
+
+// Exact mapping of engine::shared_rows, after its existing compatible check.
+fn representative_alert_mapping(destination:&Config,source:&Config,dst_id:&str,src_id:&str)->bool{
+    for group in &destination.origins{
+        let Some(rep)=source.origins.iter().find(|r|r.target==group.target) else{return false;};
+        if group.id==dst_id{return rep.id==src_id;}
+        for member in &group.members{
+            if member.id==dst_id{
+                return rep.members.iter().find(|m|m.target==member.target).is_some_and(|m|m.id==src_id);
+            }
+        }
+    }
+    false
+}
+
+// Configuration coordinator must already own the parent write lock. This
+// operation consumes that parent transaction and returns it ONLY on complete
+// success. On error or cancellation (including savepoint.commit().await) the
+// owned parent is dropped; the caller cannot continue and commit partial edits.
+// No production writer calls this until the complete configuration integration.
+#[allow(dead_code)]
+pub(super) async fn retire_alert_evidence_then_replace<'a>(mut tx:sqlx::Transaction<'a,sqlx::Postgres>,site:&str,origin:&str,expected:&OriginAlertState,replacement:&str)->Result<sqlx::Transaction<'a,sqlx::Postgres>>{
+    {
+        let mut savepoint=sqlx::Acquire::begin(&mut tx).await?;
+        ensure!(replacement!=expected.incarnation&&read_origin_alert_state(&mut savepoint,site,origin).await?.as_ref()==Some(expected),"alert incarnation replacement changed");
+        sqlx::query("DELETE FROM op_origin_alert_evidence WHERE site_id=$1 AND origin_id=$2 AND incarnation=$3").bind(site).bind(origin).bind(&expected.incarnation).execute(&mut *savepoint).await?;
+        ensure!(compare_replace_origin_alert_state(&mut savepoint,site,origin,expected,replacement,0,None).await?,"alert incarnation replacement CAS changed");
+        savepoint.commit().await?;
+    }
+    Ok(tx)
+}
+
+#[allow(dead_code)]
+pub(super) struct OriginAlertGenerationSnapshot{
+    site:String,
+    pub(super) config:String,
+    pub(super) runtime:String,
+    pub(super) states:std::collections::BTreeMap<String,OriginAlertState>,
+}
+async fn verify_generation_snapshot(tx:&mut sqlx::Transaction<'_,sqlx::Postgres>,site:&str,snapshot:&OriginAlertGenerationSnapshot)->Result<()>{
+    ensure!(snapshot.site==site,"origin alert snapshot site changed");
+    let ids:Vec<String>=sqlx::query_scalar("SELECT origin_id FROM op_origin_alert_state WHERE site_id=$1").bind(site).fetch_all(&mut **tx).await?;
+    ensure!(ids.into_iter().collect::<std::collections::BTreeSet<_>>()==snapshot.states.keys().cloned().collect(),"origin alert identities changed");
+    for (origin,expected) in &snapshot.states{
+        ensure!(read_origin_alert_state(tx,site,origin).await?.as_ref()==Some(expected),"origin alert incarnation or revision changed");
+    }
+    Ok(())
+}
+#[allow(dead_code)]
+pub(super) async fn prepare_generation_snapshot(db:&Db,site:&str,expected_config:&str,expected_runtime:&str)->Result<OriginAlertGenerationSnapshot>{
+    let mut tx=db.pool.begin().await?;
+    let row=sqlx::query("SELECT config,runtime FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(site).fetch_one(&mut *tx).await?;
+    let config:String=row.try_get("config")?;
+    let runtime:String=row.try_get("runtime")?;
+    ensure!(config==expected_config&&runtime==expected_runtime,"origin alert generation source changed");
+    let typed:Config=serde_json::from_str(&config)?;
+    let identities=origin_alert_identity_map(&typed)?;
+    let stored:Vec<String>=sqlx::query_scalar("SELECT origin_id FROM op_origin_alert_state WHERE site_id=$1").bind(site).fetch_all(&mut *tx).await?;
+    ensure!(stored.iter().all(|id|identities.contains_key(id)),"unexpected origin alert identity");
+    let mut states=std::collections::BTreeMap::new();
+    for origin in identities.keys(){
+        let state=match read_origin_alert_state(&mut tx,site,origin).await?{
+            Some(state)=>state,
+            None=>{
+                ensure!(insert_origin_alert_state(&mut tx,site,origin,&crate::model::id()).await?,"origin alert incarnation inserted concurrently");
+                read_origin_alert_state(&mut tx,site,origin).await?.ok_or_else(||anyhow!("origin alert initialization missing"))?
+            }
+        };
+        states.insert(origin.clone(),state);
+    }
+    let snapshot=OriginAlertGenerationSnapshot{site:site.into(),config,runtime,states};
+    verify_generation_snapshot(&mut tx,site,&snapshot).await?;
+    tx.commit().await?;
+    Ok(snapshot)
+}
+#[cfg(test)]
+pub(super) async fn fixture_incarnation_snapshot(db:&Db,site:&str)->OriginAlertGenerationSnapshot{
+    let row=sqlx::query("SELECT config,runtime FROM op_sites WHERE id=$1").bind(site).fetch_one(&db.pool).await.unwrap();
+    let config:String=row.try_get("config").unwrap();let runtime:String=row.try_get("runtime").unwrap();
+    prepare_generation_snapshot(db,site,&config,&runtime).await.unwrap()
+}
+
+// Only this controlled transaction may consume inserted sample receipts.
+// Raw receipt construction/record helpers remain private to this module.
+// It owns the SQL transaction; dropping, rollback, or consuming commit
+// destroys the receipt map. A failed operation poisons commit, so a caller
+// cannot catch an error and publish a half-written evidence/incident.
+// Existing cache lock holders do not await database work while holding it.
+// This guard is for the new inert finalizer only; old Db::commit stays as was.
+// Failure before commit never touches this cache. An in-flight commit without
+// acknowledgement invalidates rather than falsely updating last-cycle state.
+struct HealthScheduleCommit<'a>{schedule:tokio::sync::MutexGuard<'a,ScheduleState>,acknowledged:bool}
+impl HealthScheduleCommit<'_>{
+    fn complete(mut self,site:&str,rt:&Runtime){
+        self.schedule.epoch=self.schedule.epoch.wrapping_add(1);
+        if let Some(entry)=self.schedule.sites.as_mut().and_then(|sites|sites.get_mut(site)){
+            entry.last_cycle=rt.last_cycle;
+            entry.last_cloud_attempt=rt.last_cloud_attempt;
+            entry.pending=rt.pending.is_some();
+        }
+        self.acknowledged=true;
+    }
+}
+impl Drop for HealthScheduleCommit<'_>{
+    fn drop(&mut self){
+        if !self.acknowledged{
+            self.schedule.epoch=self.schedule.epoch.wrapping_add(1);
+            self.schedule.sites=None;
+            self.schedule.clear_retry();
+        }
+    }
+}
+
+// One process-local observer epoch; no batch or caller can rotate it.
+// The future real engine must establish a single monitor owner and initialize
+// its separate monotonic startup grace at process startup, not at every tick.
+static ALERT_OBSERVER_EPOCH:std::sync::OnceLock<String>=std::sync::OnceLock::new();
+fn process_alert_observer_epoch()->&'static str{
+    ALERT_OBSERVER_EPOCH.get_or_init(crate::model::id).as_str()
+}
+// This process-wide marker is installed explicitly by the future scheduler
+// startup, never by a per-site observation or configuration write. The
+// production automatic path refuses to run until that initialization exists.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct AlertMonitorStart{epoch:String,started:std::time::Instant}
+static ALERT_MONITOR_START:std::sync::OnceLock<AlertMonitorStart>=std::sync::OnceLock::new();
+fn install_alert_monitor_start<'a>(slot:&'a std::sync::OnceLock<AlertMonitorStart>,epoch:&str,started:std::time::Instant)->&'a AlertMonitorStart{
+    slot.get_or_init(||AlertMonitorStart{epoch:epoch.into(),started})
+}
+#[allow(dead_code)]
+pub(super) fn initialize_alert_monitor_start(){
+    install_alert_monitor_start(&ALERT_MONITOR_START,process_alert_observer_epoch(),std::time::Instant::now());
+}
+impl AlertMonitorStart{
+    fn grace_active(&self,cfg:&Config,at:std::time::Instant)->Result<bool>{
+        let elapsed=at.checked_duration_since(self.started).ok_or_else(||anyhow!("alert monitor clock moved before startup"))?;
+        let seconds=cfg.interval.saturating_mul(u64::from(cfg.failure_count)).saturating_add(cfg.timeout)
+            .max(cfg.timeout.saturating_mul(2)).min(60);
+        Ok(elapsed<Duration::from_secs(seconds))
+    }
+}
+#[allow(dead_code)]
+pub(super) struct AlertEvidenceTransaction{
+    tx:sqlx::Transaction<'static,sqlx::Postgres>,
+    db:Db,
+    inserted:InsertedAlertSamples,
+    // Actual DB RETURNING rows are cloned only once, within this owned
+    // transaction. Consumption of individual observations never alters the
+    // immutable certification set used by their containing group.
+    certification:std::collections::BTreeMap<(String,i64),Vec<u8>>,
+    // Equal durable timestamps certify only when this transaction actually
+    // advanced and recorded the raw member, never from a historical stamp.
+    recorded_raw:std::collections::BTreeMap<(String,i64),AlertSourceStamp>,
+    batch_inputs:Vec<(String,Sample)>,
+    site:String,
+    config:Config,
+    observer_epoch:String,
+    decision_at:i64,
+    window:i64,
+    poisoned:bool,
+    representative_config:Option<Config>,
+    receipt_audit:Vec<Event>,
+    automatic_history:Option<Vec<Event>>,
+    automatic_start:Option<AlertMonitorStart>,
+    #[cfg(test)]
+    explicit_fixture:bool,
+    #[cfg(test)]
+    pause_after_record:Option<(Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    pause_before_finalize:Option<(Arc<tokio::sync::Notify>,Arc<tokio::sync::Notify>)>,
+}
+#[allow(dead_code)]
+enum AlertEvidenceAction{Hold,ClearUnknown,ClearKnownSilent,Down(Event),Up(Event)}
+fn origin_lifecycle_allowed(provider:Provider,public_monitor:bool)->bool{
+    provider!=Provider::Standalone||!public_monitor
+}
+enum AlertDecision<'a>{
+    Automatic{marker:&'a AlertMonitorStart,at:Option<std::time::Instant>},
+    #[cfg(test)]
+    Explicit(AlertEvidenceAction),
+}
+impl AlertEvidenceTransaction{
+    #[allow(dead_code)]
+    async fn begin(db:&Db,site:&str,expected_config:&str,expected_runtime:&str,samples:&[(String,Sample)],decision_at:i64)->Result<Self>{
+        let snapshot=prepare_generation_snapshot(db,site,expected_config,expected_runtime).await?;
+        Self::begin_with_source(db,site,&snapshot,samples,decision_at,None).await
+    }
+
+    // Caller declares shared provenance only if the actual old probe path
+    // selected it; local fallback passes None. Acquire both parent locks in
+    // global site-ID order after sample insertion, before recording anything.
+    #[allow(dead_code)]
+    async fn begin_with_source(db:&Db,site:&str,snapshot:&OriginAlertGenerationSnapshot,samples:&[(String,Sample)],decision_at:i64,shared_site:Option<&str>)->Result<Self>{
+        ensure!(snapshot.site==site,"origin alert snapshot site mismatch");
+        let expected:Config=serde_json::from_str(&snapshot.config)?;
+        if let Some(source)=shared_site{
+            ensure!(source!=site&&expected.representative==source,"unbound representative evidence");
+        }
+        let mut tx=db.pool.begin().await?;
+        let inserted=insert_alert_sample_receipts(&mut tx,site,samples).await?;
+        let mut source_raw=None;
+        if let Some(source)=shared_site.filter(|id|*id<site){
+            source_raw=Some(sqlx::query_scalar::<_,String>("SELECT config FROM op_sites WHERE id=$1 FOR SHARE").bind(source).fetch_one(&mut *tx).await?);
+        }
+        let row=sqlx::query("SELECT config,runtime FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(site).fetch_one(&mut *tx).await?;
+        let config:String=row.try_get("config")?;
+        let runtime:String=row.try_get("runtime")?;
+        ensure!(config==snapshot.config&&runtime==snapshot.runtime,"alert evidence parent snapshot changed");
+        verify_generation_snapshot(&mut tx,site,snapshot).await?;
+        if let Some(source)=shared_site.filter(|id|*id>site){
+            source_raw=Some(sqlx::query_scalar::<_,String>("SELECT config FROM op_sites WHERE id=$1 FOR SHARE").bind(source).fetch_one(&mut *tx).await?);
+        }
+        let representative_config=source_raw.map(|raw|serde_json::from_str::<Config>(&raw)).transpose()?;
+        if let Some(source)=&representative_config{
+            ensure!(crate::engine::compatible(&expected,source),"representative configuration changed");
+        }
+        let window=i64::try_from(expected.interval.saturating_mul(3).saturating_add(expected.timeout)).unwrap_or(i64::MAX);
+        ensure!(window>0,"invalid alert evidence window");
+        Ok(Self{tx,db:db.clone(),certification:inserted.rows.clone(),recorded_raw:std::collections::BTreeMap::new(),batch_inputs:samples.to_vec(),inserted,site:site.into(),config:expected,observer_epoch:process_alert_observer_epoch().into(),decision_at,window,poisoned:false,representative_config,receipt_audit:Vec::new(),automatic_history:None,automatic_start:None,
+            #[cfg(test)] explicit_fixture:false,
+            #[cfg(test)] pause_after_record:None,#[cfg(test)] pause_before_finalize:None})
+    }
+
+    // Bind the complete unmodified old monitor event list before any
+    // observation is consumed. The finalizer independently checks the same
+    // list, preventing a generated notification from dropping old history.
+    #[allow(dead_code)]
+    fn bind_automatic_history(&mut self,events:&[Event])->Result<()>{
+        self.bind_automatic_from(&ALERT_MONITOR_START,events)
+    }
+    fn bind_automatic_from(&mut self,slot:&std::sync::OnceLock<AlertMonitorStart>,events:&[Event])->Result<()>{
+        ensure!(!self.poisoned,"alert evidence transaction poisoned");
+        // Binding is itself a required part of the controlled transaction.
+        // Even an empty/public-only/duplicate cycle may not commit after an
+        // unsuccessful startup or history binding.
+        self.poisoned=true;
+        let result=(||{
+            #[cfg(test)]
+            ensure!(!self.explicit_fixture,"cannot mix automatic and explicit fixture modes");
+            ensure!(self.automatic_history.is_none()&&self.automatic_start.is_none()&&self.inserted.rows.len()==self.certification.len()&&self.recorded_raw.is_empty()&&self.receipt_audit.is_empty(),"automatic monitor history must bind once before observations");
+            let marker=slot.get().ok_or_else(||anyhow!("alert monitor startup not initialized"))?;
+            ensure!(marker.epoch==self.observer_epoch,"alert monitor startup epoch mismatch");
+            let mut transitions=std::collections::BTreeSet::new();
+            for event in events{
+                ensure!(event.site_id==self.site,"automatic monitor history site mismatch");
+                if matches!(event.kind.as_str(),"origin_down"|"origin_up"){
+                    ensure!(!event.from_origin.is_empty()&&transitions.insert((event.from_origin.as_str(),event.kind.as_str())),"ambiguous original monitor transition");
+                }
+            }
+            self.automatic_start=Some(marker.clone());
+            self.automatic_history=Some(events.to_vec());
+            Ok(())
+        })();
+        if result.is_ok(){self.poisoned=false;}
+        result
+    }
+    #[cfg(test)]
+    fn bind_automatic_history_for_test(&mut self,events:&[Event],marker:&AlertMonitorStart)->Result<()>{
+        let slot=std::sync::OnceLock::new();
+        slot.set(marker.clone()).unwrap();
+        self.bind_automatic_from(&slot,events)
+    }
+    #[allow(dead_code)]
+    async fn observe_automatic(&mut self,origin:&str,expected:&OriginAlertState,sample:&Sample,shared:Option<&AlertSourceStamp>)->Result<Option<AlertEvidence>>{
+        ensure!(!self.poisoned,"alert evidence transaction poisoned");
+        let Some(marker)=self.automatic_start.clone() else{
+            self.poisoned=true;return Err(anyhow!("alert monitor startup not bound"))
+        };
+        self.observe_with_decision(origin,expected,sample,shared,AlertDecision::Automatic{marker:&marker,at:None}).await
+    }
+    #[cfg(test)]
+    async fn observe_and_settle(&mut self,origin:&str,expected:&OriginAlertState,sample:&Sample,shared:Option<&AlertSourceStamp>,action:AlertEvidenceAction)->Result<Option<AlertEvidence>>{
+        ensure!(!self.poisoned,"alert evidence transaction poisoned");
+        if self.automatic_history.is_some()||self.automatic_start.is_some(){
+            self.poisoned=true;return Err(anyhow!("cannot mix automatic and explicit fixture modes"))
+        }
+        self.explicit_fixture=true;
+        self.observe_with_decision(origin,expected,sample,shared,AlertDecision::Explicit(action)).await
+    }
+    async fn observe_with_decision(&mut self,origin:&str,expected:&OriginAlertState,sample:&Sample,shared:Option<&AlertSourceStamp>,decision:AlertDecision<'_>)->Result<Option<AlertEvidence>>{
+        ensure!(!self.poisoned,"alert evidence transaction poisoned");
+        // Poison before any awaited write. Cancellation drops the future
+        // without executing its tail; only a completely successful call
+        // may make this owned transaction committable again.
+        self.poisoned=true;
+        let result=self.observe_inner(origin,expected,sample,shared,decision).await;
+        if result.is_ok(){self.poisoned=false;}
+        result
+    }
+
+    async fn certify_group(&mut self,origin:&str,expected:&OriginAlertState,observed:&Sample)->Result<Option<AlertSourceStamp>>{
+        ensure!(self.representative_config.is_none(),"shared cycle cannot produce local group certificate");
+        let group=self.config.origins.iter().find(|g|g.id==origin).ok_or_else(||anyhow!("unknown aggregate group"))?;
+        let member_ids=group.members.iter().map(|m|m.id.clone()).collect::<Vec<_>>();
+        let rows=self.batch_inputs.iter().filter(|(id,_)|member_ids.contains(id)).cloned().collect::<Vec<_>>();
+        if !crate::engine::matches_alert_group_sample(origin,&member_ids,&rows,group.min_healthy,observed){return Ok(None)}
+        let digest=alert_sample_digest(observed)?;
+        let Some(actual)=self.certification.get(&(origin.into(),observed.ts)) else{return Ok(None)};
+        ensure!(*actual==digest,"aggregate receipt digest mismatch");
+        let mut members=Vec::new();
+        for (id,sample) in &rows{
+            if !(0..=self.window).contains(&self.decision_at.saturating_sub(sample.ts)){return Ok(None)}
+            let digest=alert_sample_digest(sample)?;
+            let Some(actual)=self.certification.get(&(id.clone(),sample.ts)) else{return Ok(None)};
+            ensure!(*actual==digest,"member receipt digest mismatch");
+            let state=read_origin_alert_state(&mut self.tx,&self.site,id).await?.ok_or_else(||anyhow!("aggregate member generation missing"))?;
+            // A member may already have been consumed in this transaction.
+            // An equal stamp must be that exact raw member; an older member
+            // cannot certify a new aggregate just because its historical
+            // row happened to be absent from op_checks.
+            if let Some(prior)=read_alert_evidence(&mut self.tx,&self.site,id).await?{
+                ensure!(prior.incarnation==state.incarnation,"aggregate member evidence generation changed");
+                if prior.observed_ts>sample.ts{return Ok(None)}
+                if prior.observed_ts==sample.ts{
+                    // Retention can remove an old op_checks row while its
+                    // evidence stamp survives. A new physical INSERT RETURNING
+                    // alone does not make that historical stamp new evidence.
+                    if self.recorded_raw.get(&(id.clone(),sample.ts))!=Some(&prior.source){return Ok(None)}
+                    ensure!(prior.direct&&prior.source.kind==AlertSourceKind::RawDirect&&prior.source.ts==sample.ts&&prior.source.digest==digest,"aggregate member durable stamp mismatch");
+                }
+            }
+            members.push(AlertMemberStamp{origin:id.clone(),incarnation:state.incarnation,ts:sample.ts,digest});
+        }
+        members.sort_by(|a,b|a.origin.cmp(&b.origin));
+        let stamp=AlertSourceStamp{site:self.site.clone(),origin:origin.into(),incarnation:expected.incarnation.clone(),ts:observed.ts,digest,kind:AlertSourceKind::CertifiedAggregate,members};
+        stamp.validate()?;
+        Ok(Some(stamp))
+    }
+
+    fn choose_automatic_action(&self,origin:&str,expected:&OriginAlertState,sample:&Sample,evidence:&AlertEvidence,marker:&AlertMonitorStart,at:std::time::Instant)->Result<AlertEvidenceAction>{
+        ensure!(marker.epoch==self.observer_epoch&&evidence.observer_epoch==self.observer_epoch,"alert monitor startup epoch mismatch");
+        let history=self.automatic_history.as_ref().ok_or_else(||anyhow!("automatic monitor history not bound"))?;
+        let allowed=origin_lifecycle_allowed(self.config.provider,crate::features::enabled("public_monitor"));
+        let recovery=sample.ok&&u32::from(evidence.successes as u16)>=self.config.recovery_count;
+        let failed=!sample.ok&&sample.eligible&&u32::from(evidence.fails as u16)>=self.config.failure_count;
+        let kind=if recovery{
+            match expected.state{
+                0=>return Ok(AlertEvidenceAction::ClearUnknown),
+                2 if !allowed=>return Ok(AlertEvidenceAction::ClearKnownSilent),
+                2=>"origin_up",
+                _=>return Ok(AlertEvidenceAction::Hold),
+            }
+        }else if failed&&allowed&&(expected.state==0||expected.state==1)&&!marker.grace_active(&self.config,at)?{
+            "origin_down"
+        }else{return Ok(AlertEvidenceAction::Hold)};
+        // Reuse the exact old monitor transition when present. Otherwise the
+        // receipt audit creates one new history row only if truly enqueued.
+        let mut matching=history.iter().filter(|e|e.site_id==self.site&&e.from_origin==origin&&e.kind==kind);
+        let event=if let Some(event)=matching.next(){
+            ensure!(matching.next().is_none(),"ambiguous original monitor transition");
+            event.clone()
+        }else{
+            let name=self.config.origins.iter().flat_map(|g|std::iter::once(g).chain(g.members.iter()))
+                .find(|o|o.id==origin).ok_or_else(||anyhow!("automatic alert origin missing"))?.name.as_str();
+            Event::new(&self.site,kind,format!("{}：{}",name,if kind=="origin_down"{"故障"}else{"健康"})).transition(origin,"","")
+        };
+        Ok(if kind=="origin_down"{AlertEvidenceAction::Down(event)}else{AlertEvidenceAction::Up(event)})
+    }
+
+    async fn observe_inner(&mut self,origin:&str,expected:&OriginAlertState,sample:&Sample,shared:Option<&AlertSourceStamp>,decision:AlertDecision<'_>)->Result<Option<AlertEvidence>>{
+        // Do not accept caller-supplied thresholds or startup dates in the
+        // ordinary automatic path. Its bound marker/history must be valid
+        // even when this exact sample ultimately produces no new evidence.
+        match &decision{
+            AlertDecision::Automatic{marker,..}=>ensure!(marker.epoch==self.observer_epoch&&self.automatic_start.as_ref()==Some(*marker)&&self.automatic_history.is_some(),"automatic alert lifecycle not initialized"),
+            #[cfg(test)]
+            AlertDecision::Explicit(_)=>{},
+        }
+        if !(0..=self.window).contains(&self.decision_at.saturating_sub(sample.ts)){
+            self.inserted.rows.remove(&(origin.into(),sample.ts));
+            return Ok(None);
+        }
+        if let Some(stamp)=shared{
+            // Only an ordinary configured one-level representative may be
+            // consumed. A source cannot itself be a sharing consumer. Hold its
+            // parent share lock through verification and destination commit.
+            ensure!(self.config.representative==stamp.site&&stamp.site!=self.site,"unbound representative evidence");
+            let source=self.representative_config.as_ref().ok_or_else(||anyhow!("representative lock was not established"))?;
+            ensure!(crate::engine::compatible(&self.config,source),"representative configuration changed");
+            // Match the same group/member target correspondence used by
+            // shared_rows; managed_origins alone misses some group samples.
+            ensure!(representative_alert_mapping(&self.config,source,origin,&stamp.origin),"representative origin/group mapping changed");
+        }
+        let grouped=self.config.origin_mode.grouped()&&self.config.origins.iter().any(|g|g.id==origin);
+        let aggregate=if let Some(stamp)=shared{
+            ensure!(grouped==(stamp.kind==AlertSourceKind::CertifiedAggregate),"representative source kind does not match destination role");
+            if grouped{
+                let source=self.representative_config.as_ref().ok_or_else(||anyhow!("representative lock missing"))?;
+                let group=source.origins.iter().find(|g|g.id==stamp.origin).ok_or_else(||anyhow!("representative group missing"))?;
+                let mut ids=group.members.iter().map(|m|m.id.as_str()).collect::<Vec<_>>();ids.sort_unstable();
+                ensure!(ids==stamp.members.iter().map(|m|m.origin.as_str()).collect::<Vec<_>>(),"representative group membership changed");
+                if stamp.members.iter().any(|m|!(0..=self.window).contains(&self.decision_at.saturating_sub(m.ts))){self.inserted.rows.remove(&(origin.into(),sample.ts));return Ok(None)}
+            }
+            None
+        }else if grouped{
+            let Some(stamp)=self.certify_group(origin,expected,sample).await? else{
+                self.inserted.rows.remove(&(origin.into(),sample.ts));return Ok(None)
+            };
+            Some(stamp)
+        }else{
+            ensure!(self.representative_config.is_none(),"shared cycle lacks raw member provenance");
+            None
+        };
+        let evidence=record_alert_observation(&mut self.tx,&self.site,origin,expected,sample,&self.inserted,&self.observer_epoch,shared,aggregate.as_ref(),self.window).await?;
+        // Consume once, even if the sample was stale. The map never leaves
+        // this transaction and cannot be reused by another observer.
+        self.inserted.rows.remove(&(origin.into(),sample.ts));
+        let Some(evidence)=evidence else{return Ok(None)};
+        if evidence.direct&&evidence.source.kind==AlertSourceKind::RawDirect{
+            ensure!(self.recorded_raw.insert((origin.into(),sample.ts),evidence.source.clone()).is_none(),"raw member record duplicated in one transaction");
+        }
+        // Deterministic cancellation fixture: it signals only AFTER the
+        // real evidence SQL write; production has no pause or hook.
+        #[cfg(test)]
+        if let Some((recorded,resume))=&self.pause_after_record{
+            recorded.notify_one();
+            resume.notified().await;
+        }
+        let action=match decision{
+            AlertDecision::Automatic{marker,at}=>self.choose_automatic_action(origin,expected,sample,&evidence,marker,at.unwrap_or_else(std::time::Instant::now))?,
+            #[cfg(test)]
+            AlertDecision::Explicit(action)=>action,
+        };
+        let (state,down)=match action{
+            AlertEvidenceAction::Hold=>return Ok(Some(evidence)),
+            AlertEvidenceAction::ClearUnknown=>{
+                ensure!(expected.state==0&&sample.ok&&u32::from(evidence.successes as u16)>=self.config.recovery_count,"invalid clear alert evidence");
+                (1,None)
+            },
+            AlertEvidenceAction::ClearKnownSilent=>{
+                ensure!(expected.state==2&&sample.ok&&u32::from(evidence.successes as u16)>=self.config.recovery_count&&!origin_lifecycle_allowed(self.config.provider,crate::features::enabled("public_monitor")),"invalid suppressed origin recovery");
+                (1,None)
+            },
+            AlertEvidenceAction::Down(event)=>{
+                ensure!((expected.state==0||expected.state==1)&&!sample.ok&&sample.eligible&&u32::from(evidence.fails as u16)>=self.config.failure_count&&event.kind=="origin_down"&&event.site_id==self.site&&event.from_origin==origin,"invalid down alert evidence");
+                let receipts=crate::notifications::enqueue_inserted_event_ids(&mut self.tx,&self.site,&[event.clone()]).await?;
+                if !receipts.iter().any(|id|id==&event.id){return Ok(Some(evidence));}
+                ensure!(compare_replace_origin_alert_state(&mut self.tx,&self.site,origin,expected,&expected.incarnation,2,Some(&event.id)).await?,"alert receipt CAS changed");
+                self.receipt_audit.push(event);
+                return Ok(Some(evidence));
+            },
+            AlertEvidenceAction::Up(event)=>{
+                ensure!(expected.state==2&&sample.ok&&u32::from(evidence.successes as u16)>=self.config.recovery_count&&event.kind=="origin_up"&&event.site_id==self.site&&event.from_origin==origin,"invalid recovery alert evidence");
+                let receipts=crate::notifications::enqueue_inserted_event_ids(&mut self.tx,&self.site,&[event.clone()]).await?;
+                if receipts.iter().any(|id|id==&event.id){self.receipt_audit.push(event);}
+                (1,None)
+            }
+        };
+        ensure!(compare_replace_origin_alert_state(&mut self.tx,&self.site,origin,expected,&expected.incarnation,state,down).await?,"alert receipt CAS changed");
+        Ok(Some(evidence))
+    }
+
+    // New health path finalizer, still not called by production engine.
+    // Consumes the controlled transaction, so cancellation/error cannot
+    // leave a caller holding a partially committed health cycle.
+    #[allow(dead_code)]
+    async fn finish_health_commit(mut self,rt:&Runtime,events:&[Event])->Result<()>{
+        ensure!(!self.poisoned,"alert evidence transaction poisoned");
+        // The default is the production automatic contract, including in
+        // test builds. Only an actual call to the old test-only explicit
+        // observer can select the narrow legacy fixture path.
+        #[cfg(test)]
+        let explicit_fixture=self.explicit_fixture;
+        #[cfg(not(test))]
+        let explicit_fixture=false;
+        if !explicit_fixture{
+            let marker=self.automatic_start.as_ref().ok_or_else(||anyhow!("automatic monitor startup was not bound"))?;
+            let history=self.automatic_history.as_ref().ok_or_else(||anyhow!("automatic monitor history was not bound"))?;
+            ensure!(marker.epoch==self.observer_epoch,"automatic monitor startup epoch mismatch");
+            ensure!(serde_json::to_value(history)?==serde_json::to_value(events)?, "automatic monitor history changed before finalization");
+        }else{
+            ensure!(self.automatic_history.is_none()&&self.automatic_start.is_none(),"cannot mix automatic and explicit fixture modes");
+        }
+        // Public samples retain the existing separate lifecycle. All actual
+        // inserted nonpublic sample receipts must have been examined before
+        // suppressing only origin notification candidates in the new path.
+        ensure!(self.inserted.rows.keys().all(|(origin,_)|origin=="@public"),"unexamined origin sample receipt");
+        write_monitor_runtime(&mut self.tx,&self.site,rt).await?;
+        let mut history=events.to_vec();
+        for audit in self.receipt_audit{
+            if let Some(old)=history.iter().find(|e|e.id==audit.id){
+                ensure!(serde_json::to_value(old)?==serde_json::to_value(&audit)?,"lifecycle audit event differs from monitor event");
+            }else{history.push(audit);}
+        }
+        insert_monitor_events(&mut self.tx,&history).await?;
+        let other:Vec<_>=events.iter().filter(|e|!matches!(e.kind.as_str(),"origin_down"|"origin_up")).cloned().collect();
+        if !other.is_empty(){crate::notifications::enqueue(&mut self.tx,&self.site,&other).await?;}
+        #[cfg(test)]
+        if let Some((prepared,resume))=&self.pause_before_finalize{
+            prepared.notify_one();
+            resume.notified().await;
+        }
+        // All SQL before this point is still rollback-safe. Acquire the
+        // advisory cache guard before the durable commit so no await follows
+        // an acknowledged successful commit. A canceled or ambiguous commit
+        // invalidates this cache, but is NOT claimed to have rolled back DB.
+        let schedule=self.db.schedules.lock().await;
+        let outcome=HealthScheduleCommit{schedule,acknowledged:false};
+        self.tx.commit().await?;
+        outcome.complete(&self.site,rt);
+        Ok(())
+    }
+
+    // Raw commit is only for isolated storage tests. Production health
+    // must go through finish_health_commit and its receipt/history gate.
+    #[cfg(test)]
+    async fn commit(self)->Result<()>{
+        ensure!(!self.poisoned,"alert evidence transaction poisoned");
+        self.tx.commit().await?;
+        Ok(())
+    }
+    #[allow(dead_code)]
+    async fn rollback(self)->Result<()>{self.tx.rollback().await?;Ok(())}
+}
+
+#[cfg(test)]
+#[test]
+fn alert_startup_marker_is_once_monotonic_and_bounded(){
+    let slot=std::sync::OnceLock::new();
+    let start=std::time::Instant::now();
+    let marker=install_alert_monitor_start(&slot,"fixture-first",start);
+    let mut cfg=crate::tests::config();cfg.interval=5;cfg.timeout=2;cfg.failure_count=2;
+    assert!(marker.grace_active(&cfg,start+Duration::from_secs(11)).unwrap());
+    assert!(!marker.grace_active(&cfg,start+Duration::from_secs(12)).unwrap());
+    let same=install_alert_monitor_start(&slot,"must-not-replace",start+Duration::from_secs(10));
+    assert_eq!(same.epoch,"fixture-first");assert_eq!(same.started,start);
+    cfg.interval=3600;cfg.failure_count=20;cfg.timeout=30;
+    assert!(same.grace_active(&cfg,start+Duration::from_secs(59)).unwrap());
+    assert!(!same.grace_active(&cfg,start+Duration::from_secs(60)).unwrap());
+}
+
+#[cfg(test)]
+async fn automatic_fixture_step(db:&Db,site:&str,origin:&str,marker:&AlertMonitorStart,at:std::time::Instant,ts:i64,ok:bool,eligible:bool,history:&[Event])->AlertEvidence{
+    let snapshot=fixture_incarnation_snapshot(db,site).await;
+    let sample=Sample{ts,ok,eligible,..Sample::default()};
+    let mut batch=AlertEvidenceTransaction::begin_with_source(db,site,&snapshot,&[(origin.into(),sample.clone())],ts,None).await.unwrap();
+    batch.bind_automatic_history_for_test(history,marker).unwrap();
+    let evidence=batch.observe_with_decision(origin,&snapshot.states[origin],&sample,None,AlertDecision::Automatic{marker,at:Some(at)}).await.unwrap().unwrap();
+    batch.finish_health_commit(&Runtime{last_cycle:ts,..Runtime::default()},history).await.unwrap();
+    evidence
+}
+#[cfg(test)]
+async fn automatic_fixture_state(db:&Db,site:&str,origin:&str)->OriginAlertState{
+    let mut tx=db.pool.begin().await.unwrap();
+    let state=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    tx.rollback().await.unwrap();state
+}
+#[cfg(test)]
+async fn automatic_fixture_outbox_count(db:&Db,event:&Event)->i64{
+    sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE event_id=$1").bind(&event.id).fetch_one(&db.pool).await.unwrap()
+}
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_alert_decision_uses_fresh_persisted_streak_and_original_history(){
+    let db=test_db().await;assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.interval=5;cfg.timeout=2;cfg.failure_count=2;cfg.recovery_count=2;
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","origin_up","public_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let start=std::time::Instant::now();let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:start};
+    let first=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(1),100,false,true,&[]).await;
+    assert_eq!(first.fails,1);
+    let transient=Event::new(&site,"origin_down","old monitor startup transition").transition(&origin,"","");
+    let ordinary=Event::new(&site,"public_down","ordinary monitor history");
+    let second=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(2),101,false,true,&[transient.clone(),ordinary.clone()]).await;
+    assert_eq!(second.fails,2);assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,0);
+    assert_eq!(automatic_fixture_outbox_count(&db,&transient).await,0);
+    assert_eq!(automatic_fixture_outbox_count(&db,&ordinary).await,1);
+    let recovered=Event::new(&site,"origin_up","old monitor startup recovery").transition(&origin,"","");
+    let first_good=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(3),102,true,false,&[]).await;
+    assert_eq!(first_good.successes,1);assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,0);
+    let good=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(4),103,true,false,&[recovered.clone()]).await;
+    assert_eq!(good.successes,2);assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,1);
+    assert_eq!(automatic_fixture_outbox_count(&db,&recovered).await,0);
+    let failure=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(13),104,false,true,&[]).await;
+    assert_eq!(failure.fails,1);assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,1);
+    let sustained=Event::new(&site,"origin_down","old monitor true failure").transition(&origin,"","");
+    let failed=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(14),105,false,true,&[sustained.clone()]).await;
+    assert_eq!(failed.fails,2);
+    let opened=automatic_fixture_state(&db,&site,&origin).await;assert_eq!(opened.state,2);assert_eq!(opened.down_event_id.as_deref(),Some(sustained.id.as_str()));
+    assert_eq!(automatic_fixture_outbox_count(&db,&sustained).await,1);
+    let repeated=automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(15),106,false,true,&[]).await;
+    assert_eq!(repeated.fails,3);assert_eq!(automatic_fixture_state(&db,&site,&origin).await,opened);
+    let down_count:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE kind='origin_down'").fetch_one(&db.pool).await.unwrap();assert_eq!(down_count,1);
+    automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(16),107,true,false,&[]).await;
+    assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,2);
+    automatic_fixture_step(&db,&site,&origin,&marker,start+Duration::from_secs(17),108,true,false,&[]).await;
+    let clear=automatic_fixture_state(&db,&site,&origin).await;assert_eq!((clear.state,clear.down_event_id),(1,None));
+    let up_count:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE kind='origin_up'").fetch_one(&db.pool).await.unwrap();assert_eq!(up_count,1);
+    let up_audit:i64=sqlx::query_scalar("SELECT count(*) FROM op_events e JOIN op_notification_outbox n ON n.event_id=e.id WHERE e.site_id=$1 AND e.kind='origin_up'").bind(&site).fetch_one(&db.pool).await.unwrap();assert_eq!(up_audit,1);
+    for event in [&transient,&ordinary,&recovered,&sustained]{
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE id=$1").bind(&event.id).fetch_one(&db.pool).await.unwrap();assert_eq!(n,1);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_open_incident_recovers_during_grace_and_history_mismatch_rolls_back(){
+    let db=test_db().await;assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.failure_count=1;cfg.recovery_count=1;
+    let site=crate::model::id();let origins=[cfg.origins[0].id.clone(),cfg.origins[1].id.clone()];
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","origin_up"]}).to_string()).execute(&db.pool).await.unwrap();
+    // Establish genuine committed Open incidents in this isolated fixture.
+    // A fresh local grace marker below models startup policy, not a process restart.
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let samples=origins.iter().map(|origin|(origin.clone(),Sample{ts:201,ok:false,eligible:true,..Sample::default()})).collect::<Vec<_>>();
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&samples,201,None).await.unwrap();
+    let mut prior_events=Vec::new();
+    for (origin,sample) in &samples{
+        let event=Event::new(&site,"origin_down","fixture previously reported incident").transition(origin,"","");
+        batch.observe_and_settle(origin,&snapshot.states[origin],sample,None,AlertEvidenceAction::Down(event.clone())).await.unwrap().unwrap();
+        prior_events.push(event);
+    }
+    batch.finish_health_commit(&Runtime::default(),&prior_events).await.unwrap();
+    let start=std::time::Instant::now();let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:start};
+    for event in &prior_events{assert_eq!(automatic_fixture_outbox_count(&db,event).await,1);}
+    automatic_fixture_step(&db,&site,&origins[0],&marker,start+Duration::from_secs(1),202,false,true,&[]).await;
+    assert_eq!(automatic_fixture_state(&db,&site,&origins[0]).await.state,2);
+    let up=Event::new(&site,"origin_up","genuine recovery during grace").transition(&origins[0],"","");
+    automatic_fixture_step(&db,&site,&origins[0],&marker,start+Duration::from_secs(2),203,true,false,&[up.clone()]).await;
+    assert_eq!(automatic_fixture_outbox_count(&db,&up).await,1);
+    assert_eq!(automatic_fixture_state(&db,&site,&origins[0]).await.state,1);
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let filtered=Event::new(&site,"origin_up","genuine filtered recovery").transition(&origins[1],"","");
+    automatic_fixture_step(&db,&site,&origins[1],&marker,start+Duration::from_secs(3),204,true,false,&[filtered.clone()]).await;
+    assert_eq!(automatic_fixture_outbox_count(&db,&filtered).await,0);
+    let cleared=automatic_fixture_state(&db,&site,&origins[1]).await;assert_eq!((cleared.state,cleared.down_event_id),(1,None));
+    let original=Event::new(&site,"origin_down","ordinary new failure").transition(&origins[0],"","");
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let before=automatic_fixture_state(&db,&site,&origins[0]).await;
+    let sample=Sample{ts:205,ok:false,eligible:true,..Sample::default()};
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origins[0].clone(),sample.clone())],205,None).await.unwrap();
+    batch.bind_automatic_history_for_test(&[original.clone()],&marker).unwrap();
+    batch.observe_with_decision(&origins[0],&snapshot.states[&origins[0]],&sample,None,AlertDecision::Automatic{marker:&marker,at:Some(start+Duration::from_secs(60))}).await.unwrap().unwrap();
+    assert!(batch.finish_health_commit(&Runtime::default(),&[]).await.is_err());
+    assert_eq!(automatic_fixture_state(&db,&site,&origins[0]).await,before);
+    assert_eq!(automatic_fixture_outbox_count(&db,&original).await,0);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=205").bind(&site).bind(&origins[0]).fetch_one(&db.pool).await.unwrap();assert_eq!(n,0);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE id=$1").bind(&original.id).fetch_one(&db.pool).await.unwrap();assert_eq!(n,0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_startup_binding_is_required_for_empty_public_duplicate_and_rejected_history(){
+    let db=test_db().await;
+    let cfg=crate::tests::config();let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:std::time::Instant::now()};
+    let valid=std::sync::OnceLock::new();valid.set(marker.clone()).unwrap();
+    let missing=std::sync::OnceLock::<AlertMonitorStart>::new();
+    let invalid=std::sync::OnceLock::new();invalid.set(AlertMonitorStart{epoch:"fixture-wrong-epoch".into(),started:marker.started}).unwrap();
+
+    // This real isolated check/evidence is retained as a duplicate control.
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let duplicate=Sample{ts:300,ok:false,eligible:true,..Sample::default()};
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),duplicate.clone())],300,None).await.unwrap();
+    let baseline=batch.observe_and_settle(&origin,&snapshot.states[&origin],&duplicate,None,AlertEvidenceAction::Hold).await.unwrap().unwrap();
+    batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let state=snapshot.states[&origin].clone();
+
+    let mut empty=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[],301,None).await.unwrap();
+    assert!(empty.bind_automatic_from(&missing,&[]).is_err());assert!(empty.poisoned);
+    assert!(empty.finish_health_commit(&Runtime::default(),&[]).await.is_err());
+    let public=Sample{ts:301,ok:true,..Sample::default()};
+    let batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[("@public".into(),public)],301,None).await.unwrap();
+    // No automatic call at all: default finalizer still refuses absent binding.
+    assert!(batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap_err().to_string().contains("startup was not bound"));
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),duplicate.clone())],301,None).await.unwrap();
+    assert!(batch.inserted.rows.is_empty());
+    assert!(batch.observe_automatic(&origin,&state,&duplicate,None).await.is_err());assert!(batch.poisoned);
+    assert!(batch.finish_health_commit(&Runtime::default(),&[]).await.is_err());
+
+    let another=Event::new("fixture-other-site","origin_down","wrong site").transition(&origin,"","");
+    let down1=Event::new(&site,"origin_down","old transition one").transition(&origin,"","");
+    let down2=Event::new(&site,"origin_down","old transition two").transition(&origin,"","");
+    for (slot,history,repeat) in [
+        (&invalid,Vec::new(),false),
+        (&valid,vec![another],false),
+        (&valid,vec![down1,down2],false),
+        (&valid,Vec::new(),true),
+    ]{
+        // Failure must roll back an actual newly inserted ordinary check,
+        // even before any observation or notification was processed.
+        let fresh=Sample{ts:302,ok:true,..Sample::default()};
+        let mut rejected=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),fresh)],302,None).await.unwrap();
+        assert_eq!(rejected.inserted.rows.len(),1);
+        if repeat{rejected.bind_automatic_from(slot,&history).unwrap();}
+        assert!(rejected.bind_automatic_from(slot,&history).is_err());assert!(rejected.poisoned);
+        assert!(rejected.finish_health_commit(&Runtime::default(),&history).await.is_err());
+    }
+    let fresh=Sample{ts:303,ok:false,eligible:true,..Sample::default()};
+    let mut rejected=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),fresh.clone())],303,None).await.unwrap();
+    rejected.bind_automatic_from(&valid,&[]).unwrap();
+    let wrong=invalid.get().unwrap();
+    assert!(rejected.observe_with_decision(&origin,&state,&fresh,None,AlertDecision::Automatic{marker:wrong,at:Some(marker.started)}).await.is_err());assert!(rejected.poisoned);
+    assert!(rejected.finish_health_commit(&Runtime::default(),&[]).await.is_err());
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap(),Some(baseline));
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(state));
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1").bind(&site).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,1);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE site_id=$1").bind(&site).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,0);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox").fetch_one(&mut *tx).await.unwrap();assert_eq!(n,0);
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_bound_empty_public_and_duplicate_batches_commit_without_false_rejection(){
+    let _features=crate::features::read_guard().await;
+    let db=test_db().await;assert!(crate::features::enabled("notifications"));
+    let cfg=crate::tests::config();let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","public_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:std::time::Instant::now()};
+    let slot=std::sync::OnceLock::new();slot.set(marker.clone()).unwrap();
+    // Create an ordinary committed observation to exercise genuine duplicate RETURNING=0.
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let duplicate=Sample{ts:499,ok:false,eligible:true,..Sample::default()};
+    let mut seed=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),duplicate.clone())],499,None).await.unwrap();
+    let evidence=seed.observe_and_settle(&origin,&snapshot.states[&origin],&duplicate,None,AlertEvidenceAction::Hold).await.unwrap().unwrap();
+    seed.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let mut empty=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[],500,None).await.unwrap();
+    empty.bind_automatic_from(&slot,&[]).unwrap();
+    assert!(empty.inserted.rows.is_empty());
+    empty.finish_health_commit(&Runtime{last_cycle:500,..Runtime::default()},&[]).await.unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let public_sample=Sample{ts:501,ok:false,eligible:true,..Sample::default()};
+    let public=Event::new(&site,"public_down","ordinary public-only history");
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[("@public".into(),public_sample)],501,None).await.unwrap();
+    batch.bind_automatic_from(&slot,&[public.clone()]).unwrap();
+    assert_eq!(batch.inserted.rows.len(),1);
+    batch.finish_health_commit(&Runtime{last_cycle:501,..Runtime::default()},&[public.clone()]).await.unwrap();
+    assert_eq!(automatic_fixture_outbox_count(&db,&public).await,1);
+
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let old_transition=Event::new(&site,"origin_down","ordinary duplicate observation history").transition(&origin,"","");
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),duplicate.clone())],502,None).await.unwrap();
+    batch.bind_automatic_from(&slot,&[old_transition.clone()]).unwrap();
+    assert!(batch.inserted.rows.is_empty());
+    // The ordinary production-shaped observer, not the explicit fixture mode.
+    assert!(batch.observe_automatic(&origin,&snapshot.states[&origin],&duplicate,None).await.unwrap().is_none());
+    assert!(!batch.explicit_fixture);
+    batch.finish_health_commit(&Runtime{last_cycle:502,..Runtime::default()},&[old_transition.clone()]).await.unwrap();
+    assert_eq!(automatic_fixture_outbox_count(&db,&old_transition).await,0);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap(),Some(evidence));
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(snapshot.states[&origin].clone()));
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1").bind(&site).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,2);
+    let raw:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(serde_json::from_str::<Runtime>(&raw).unwrap().last_cycle,502);
+    for event in [&public,&old_transition]{
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE id=$1").bind(&event.id).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,1);
+    }
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_and_explicit_fixture_modes_reject_both_mixing_orders(){
+    let _features=crate::features::read_guard().await;
+    let db=test_db().await;assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.failure_count=1;
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:std::time::Instant::now()};
+    let slot=std::sync::OnceLock::new();slot.set(marker).unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let prior=snapshot.states[&origin].clone();
+    let first=Sample{ts:601,ok:false,eligible:true,..Sample::default()};
+    let mut automatic=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),first.clone())],601,None).await.unwrap();
+    automatic.bind_automatic_from(&slot,&[]).unwrap();
+    assert!(automatic.observe_and_settle(&origin,&prior,&first,None,AlertEvidenceAction::Hold).await.is_err());
+    assert!(automatic.poisoned);assert!(!automatic.explicit_fixture);
+    assert!(automatic.finish_health_commit(&Runtime::default(),&[]).await.is_err());
+
+    let second=Sample{ts:602,ok:false,eligible:true,..Sample::default()};
+    let event=Event::new(&site,"origin_down","explicit fixture true receipt before rejected mixing").transition(&origin,"","");
+    let mut explicit=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),second.clone())],602,None).await.unwrap();
+    assert!(explicit.observe_and_settle(&origin,&prior,&second,None,AlertEvidenceAction::Down(event.clone())).await.unwrap().is_some());
+    assert!(explicit.explicit_fixture);assert_eq!(explicit.receipt_audit.len(),1);
+    let queued:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE event_id=$1").bind(&event.id).fetch_one(&mut *explicit.tx).await.unwrap();assert_eq!(queued,1);
+    assert!(explicit.bind_automatic_from(&slot,&[event.clone()]).is_err());assert!(explicit.poisoned);
+    assert!(explicit.finish_health_commit(&Runtime::default(),&[event.clone()]).await.is_err());
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(prior));
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1").bind(&site).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,0);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE site_id=$1").bind(&site).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,0);
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE event_id=$1").bind(&event.id).fetch_one(&mut *tx).await.unwrap();assert_eq!(n,0);
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn automatic_standalone_public_gate_preserves_public_receipts_and_silently_clears_old_origin(){
+    assert!(origin_lifecycle_allowed(Provider::Standalone,false));
+    assert!(!origin_lifecycle_allowed(Provider::Standalone,true));
+    assert!(origin_lifecycle_allowed(Provider::Edgeone,true));
+    // Use the existing normal CI feature set; never change global switches.
+    let _features=crate::features::read_guard().await;
+    assert!(crate::features::enabled("public_monitor")&&crate::features::enabled("notifications"));
+    let db=test_db().await;let mut cfg=crate::tests::config();
+    cfg.provider=Provider::Standalone;cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+    cfg.public_url=format!("https://{}/",cfg.domain);cfg.origins.truncate(1);
+    cfg.origins[0].target=cfg.domain.clone();cfg.origins[0].health_url=cfg.public_url.clone();
+    cfg.failure_count=1;cfg.recovery_count=1;
+    cfg.validate(&Credentials::default()).unwrap();
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","origin_up","public_down","public_up"]}).to_string()).execute(&db.pool).await.unwrap();
+    let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:std::time::Instant::now()};
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let sample=Sample{ts:401,ok:false,eligible:true,..Sample::default()};
+    let original=Event::new(&site,"public_down","ordinary standalone public failure");
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),sample.clone()),("@public".into(),sample.clone())],401,None).await.unwrap();
+    batch.bind_automatic_history_for_test(&[original.clone()],&marker).unwrap();
+    let evidence=batch.observe_with_decision(&origin,&snapshot.states[&origin],&sample,None,AlertDecision::Automatic{marker:&marker,at:Some(marker.started+Duration::from_secs(60))}).await.unwrap().unwrap();
+    assert_eq!(evidence.fails,1);
+    batch.finish_health_commit(&Runtime::default(),&[original.clone()]).await.unwrap();
+    assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,0);
+    assert_eq!(automatic_fixture_outbox_count(&db,&original).await,1);
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE kind='origin_down'").fetch_one(&db.pool).await.unwrap();assert_eq!(count,0);
+
+    // An actual prior isolated receipt models an incident opened before the
+    // origin notifier was suppressed. Do not toggle the product feature.
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let second=Sample{ts:402,ok:false,eligible:true,..Sample::default()};
+    let historical=Event::new(&site,"origin_down","fixture prior origin receipt").transition(&origin,"","");
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),second.clone())],402,None).await.unwrap();
+    batch.observe_and_settle(&origin,&snapshot.states[&origin],&second,None,AlertEvidenceAction::Down(historical.clone())).await.unwrap().unwrap();
+    batch.finish_health_commit(&Runtime::default(),&[historical.clone()]).await.unwrap();
+    assert_eq!(automatic_fixture_outbox_count(&db,&historical).await,1);
+    assert_eq!(automatic_fixture_state(&db,&site,&origin).await.state,2);
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let healthy=Sample{ts:403,ok:true,..Sample::default()};
+    let public_up=Event::new(&site,"public_up","ordinary standalone public recovery");
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&[(origin.clone(),healthy.clone()),("@public".into(),healthy.clone())],403,None).await.unwrap();
+    batch.bind_automatic_history_for_test(&[public_up.clone()],&marker).unwrap();
+    batch.observe_with_decision(&origin,&snapshot.states[&origin],&healthy,None,AlertDecision::Automatic{marker:&marker,at:Some(marker.started+Duration::from_secs(1))}).await.unwrap().unwrap();
+    batch.finish_health_commit(&Runtime::default(),&[public_up.clone()]).await.unwrap();
+    let cleared=automatic_fixture_state(&db,&site,&origin).await;assert_eq!((cleared.state,cleared.down_event_id),(1,None));
+    assert_eq!(automatic_fixture_outbox_count(&db,&public_up).await,1);
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE kind='origin_up'").fetch_one(&db.pool).await.unwrap();assert_eq!(count,0);
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1 AND origin_id='@public'").bind(&site).fetch_one(&db.pool).await.unwrap();assert_eq!(count,2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn certified_group_receipts_survive_member_consumption_and_reopen_without_recounting_old_members(){
+    let url=test_url().await;
+    let db=Db::connect(&url).await.unwrap();
+    let mut cfg=crate::tests::config();
+    let mut group=cfg.origins[0].clone();
+    group.id=crate::model::id();
+    group.members=vec![cfg.origins[0].clone(),cfg.origins[1].clone()];
+    group.min_healthy=1;
+    cfg.origin_mode=OriginMode::LocalGroup;
+    cfg.origins=vec![group.clone()];
+    let site=crate::model::id();
+    db.create(&Site{id:site.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let at=crate::model::now();
+    let members=group.members.iter().enumerate().map(|(i,m)|(m.id.clone(),Sample{ts:at-2+i as i64,ok:false,eligible:true,latency:5+i as i64,status_code:503,detail:format!("ordinary synthetic member {i}"),..Sample::default()})).collect::<Vec<_>>();
+    let observed=crate::engine::aggregate_group(&members.iter().map(|(_,s)|s.clone()).collect::<Vec<_>>(),group.min_healthy);
+    assert!(!observed.ok&&observed.eligible);
+    let mut rows=members.clone();rows.push((group.id.clone(),observed.clone()));
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&rows,observed.ts,None).await.unwrap();
+    for (id,sample) in &members{
+        let raw=batch.observe_and_settle(id,&snapshot.states[id],sample,None,AlertEvidenceAction::Hold).await.unwrap().unwrap();
+        assert_eq!(raw.source.kind,AlertSourceKind::RawDirect);
+        assert!(raw.source.members.is_empty());
+        assert!(!batch.inserted.rows.contains_key(&(id.clone(),sample.ts)));
+        assert_eq!(batch.certification.get(&(id.clone(),sample.ts)),Some(&alert_sample_digest(sample).unwrap()));
+    }
+    let group_evidence=batch.observe_and_settle(&group.id,&snapshot.states[&group.id],&observed,None,AlertEvidenceAction::Hold).await.unwrap().unwrap();
+    assert_eq!(group_evidence.source.kind,AlertSourceKind::CertifiedAggregate);
+    assert_eq!(group_evidence.fails,1);
+    assert!(group_evidence.direct);
+    assert_eq!(group_evidence.source.members.len(),members.len());
+    for member in &group_evidence.source.members{
+        let sample=&members.iter().find(|(id,_)|id==&member.origin).unwrap().1;
+        assert_eq!((member.ts,&member.incarnation),(sample.ts,&snapshot.states[&member.origin].incarnation));
+        assert_eq!(member.digest,alert_sample_digest(sample).unwrap());
+    }
+    batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+    db.pool.close().await;
+    let db=Db::connect(&url).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&group.id).await.unwrap(),Some(group_evidence.clone()));
+    tx.rollback().await.unwrap();
+
+    // The original monitor history may include a newer aggregate clock,
+    // even when every member insert conflicts. It is not new alert evidence.
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let later=Sample{ts:observed.ts+1,..observed.clone()};
+    let mut rows=members.clone();rows.push((group.id.clone(),later.clone()));
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&rows,later.ts,None).await.unwrap();
+    for (id,sample) in &members{
+        assert!(batch.observe_and_settle(id,&snapshot.states[id],sample,None,AlertEvidenceAction::Hold).await.unwrap().is_none());
+        assert!(!batch.certification.contains_key(&(id.clone(),sample.ts)));
+    }
+    assert!(batch.observe_and_settle(&group.id,&snapshot.states[&group.id],&later,None,AlertEvidenceAction::Hold).await.unwrap().is_none());
+    batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&group.id).await.unwrap(),Some(group_evidence.clone()));
+    let history:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1 AND origin_id=$2").bind(&site).bind(&group.id).fetch_one(&mut *tx).await.unwrap();assert_eq!(history,2);
+    tx.rollback().await.unwrap();
+
+    // A normal compatible representative uses a distinct destination group
+    // identity but carries the producer's complete committed certificate.
+    let mut dest_cfg=cfg.clone();
+    dest_cfg.domain="fixture-follower.example.com".into();
+    dest_cfg.representative=site.clone();
+    dest_cfg.origins[0].id=crate::model::id();
+    for m in &mut dest_cfg.origins[0].members{m.id=crate::model::id();}
+    let dest=crate::model::id();let dest_origin=dest_cfg.origins[0].id.clone();
+    assert!(crate::engine::compatible(&dest_cfg,&cfg));
+    db.create(&Site{id:dest.clone(),config:dest_cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&dest).await;
+    let rows=[(dest_origin.clone(),observed.clone())];
+    let mut raw=group_evidence.source.clone();raw.kind=AlertSourceKind::RawDirect;raw.members.clear();
+    let mut rejected=AlertEvidenceTransaction::begin_with_source(&db,&dest,&snapshot,&rows,later.ts,Some(&site)).await.unwrap();
+    assert!(rejected.observe_and_settle(&dest_origin,&snapshot.states[&dest_origin],&observed,Some(&raw),AlertEvidenceAction::Hold).await.is_err());
+    rejected.rollback().await.unwrap();
+    let mut mismatch=group_evidence.source.clone();mismatch.members[0].digest[0]^=1;
+    let mut rejected=AlertEvidenceTransaction::begin_with_source(&db,&dest,&snapshot,&rows,later.ts,Some(&site)).await.unwrap();
+    assert!(rejected.observe_and_settle(&dest_origin,&snapshot.states[&dest_origin],&observed,Some(&mismatch),AlertEvidenceAction::Hold).await.is_err());
+    rejected.rollback().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&dest,&dest_origin).await.unwrap().is_none());
+    let history:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1").bind(&dest).fetch_one(&mut *tx).await.unwrap();assert_eq!(history,0);
+    tx.rollback().await.unwrap();
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&dest,&snapshot,&rows,later.ts,Some(&site)).await.unwrap();
+    let consumed=batch.observe_and_settle(&dest_origin,&snapshot.states[&dest_origin],&observed,Some(&group_evidence.source),AlertEvidenceAction::Hold).await.unwrap().unwrap();
+    assert!(!consumed.direct);
+    assert_eq!(consumed.source,group_evidence.source);
+    batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&dest,&dest_origin).await.unwrap(),Some(consumed));
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn aggregate_group_retained_member_evidence_is_not_a_new_record_on_history_reinsert(){
+    let db=test_db().await;
+    let database:String=sqlx::query_scalar("SELECT current_database()").fetch_one(&db.pool).await.unwrap();
+    assert!(database.starts_with("op_test_"));
+    let mut cfg=crate::tests::config();
+    let mut group=cfg.origins[0].clone();
+    group.id=crate::model::id();
+    group.members=vec![cfg.origins[0].clone(),cfg.origins[1].clone()];
+    group.min_healthy=1;cfg.origin_mode=OriginMode::LocalGroup;cfg.origins=vec![group.clone()];
+    let site=crate::model::id();
+    db.create(&Site{id:site.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let member_sample=|index:usize,ts:i64| (group.members[index].id.clone(),Sample{ts,ok:false,eligible:true,latency:5,status_code:503,detail:format!("fixture ordinary member {index}"),..Sample::default()});
+    let old=vec![member_sample(0,100),member_sample(1,101)];
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&old,102,None).await.unwrap();
+    for (id,sample) in &old{
+        assert!(batch.observe_and_settle(id,&snapshot.states[id],sample,None,AlertEvidenceAction::Hold).await.unwrap().is_some());
+        assert!(batch.recorded_raw.contains_key(&(id.clone(),sample.ts)));
+    }
+    batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+    // Only this isolated fixture's two exact historical check rows are
+    // removed to model ordinary history retention, not its durable evidence.
+    for (id,sample) in &old{
+        let removed=sqlx::query("DELETE FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=$3").bind(&site).bind(id).bind(sample.ts).execute(&db.pool).await.unwrap();
+        assert_eq!(removed.rows_affected(),1);
+    }
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&group.id).await.unwrap().is_none());
+    let previous=old.iter().map(|(id,_)|id).collect::<Vec<_>>();
+    for id in previous{assert!(read_alert_evidence(&mut tx,&site,id).await.unwrap().is_some());}
+    tx.rollback().await.unwrap();
+    for (round,rows,aggregate_ts) in [(0,old.clone(),103),(1,vec![member_sample(0,104),old[1].clone()],105),(2,vec![member_sample(0,106),member_sample(1,107)],108)]{
+        if round==1{
+            let removed=sqlx::query("DELETE FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=$3").bind(&site).bind(&old[1].0).bind(old[1].1.ts).execute(&db.pool).await.unwrap();
+            assert_eq!(removed.rows_affected(),1);
+        }
+        let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+        let observed=Sample{ts:aggregate_ts,..crate::engine::aggregate_group(&rows.iter().map(|(_,s)|s.clone()).collect::<Vec<_>>(),group.min_healthy)};
+        let mut inputs=rows.clone();inputs.push((group.id.clone(),observed.clone()));
+        let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&inputs,aggregate_ts,None).await.unwrap();
+        for (index,(id,sample)) in rows.iter().enumerate(){
+            assert!(batch.certification.contains_key(&(id.clone(),sample.ts)),"fixture requires actual RETURNING, including old rows after retention");
+            let expected_new=round==2||(round==1&&index==0);
+            assert_eq!(batch.observe_and_settle(id,&snapshot.states[id],sample,None,AlertEvidenceAction::Hold).await.unwrap().is_some(),expected_new);
+            assert_eq!(batch.recorded_raw.contains_key(&(id.clone(),sample.ts)),expected_new);
+        }
+        let result=batch.observe_and_settle(&group.id,&snapshot.states[&group.id],&observed,None,AlertEvidenceAction::Hold).await.unwrap();
+        assert_eq!(result.is_some(),round==2);
+        if let Some(result)=result{assert_eq!(result.fails,1);assert_eq!(result.source.kind,AlertSourceKind::CertifiedAggregate);}
+        batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+        let mut tx=db.pool.begin().await.unwrap();
+        let evidence=read_alert_evidence(&mut tx,&site,&group.id).await.unwrap();
+        assert_eq!(evidence.is_some(),round==2);
+        if let Some(evidence)=evidence{assert_eq!(evidence.fails,1);}
+        tx.rollback().await.unwrap();
+    }
+    let mut tx=db.pool.begin().await.unwrap();
+    let old_group=read_origin_alert_state(&mut tx,&site,&group.id).await.unwrap().unwrap();
+    tx.rollback().await.unwrap();
+    cfg.origins[0].min_healthy=2;
+    db.update(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&site).await;
+    assert_ne!(snapshot.states[&group.id].incarnation,old_group.incarnation);
+    let same=vec![member_sample(0,106),member_sample(1,107)];
+    for (id,sample) in &same{
+        let removed=sqlx::query("DELETE FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=$3").bind(&site).bind(id).bind(sample.ts).execute(&db.pool).await.unwrap();
+        assert_eq!(removed.rows_affected(),1);
+    }
+    let observed=Sample{ts:109,..crate::engine::aggregate_group(&same.iter().map(|(_,s)|s.clone()).collect::<Vec<_>>(),2)};
+    let mut inputs=same.clone();inputs.push((group.id.clone(),observed.clone()));
+    let mut batch=AlertEvidenceTransaction::begin_with_source(&db,&site,&snapshot,&inputs,109,None).await.unwrap();
+    for (id,sample) in &same{
+        assert!(batch.certification.contains_key(&(id.clone(),sample.ts)));
+        assert!(batch.observe_and_settle(id,&snapshot.states[id],sample,None,AlertEvidenceAction::Hold).await.unwrap().is_none());
+        assert!(!batch.recorded_raw.contains_key(&(id.clone(),sample.ts)));
+    }
+    assert!(batch.observe_and_settle(&group.id,&snapshot.states[&group.id],&observed,None,AlertEvidenceAction::Hold).await.unwrap().is_none());
+    batch.finish_health_commit(&Runtime::default(),&[]).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&group.id).await.unwrap().is_none());
+    let history:i64=sqlx::query_scalar("SELECT count(*) FROM op_checks WHERE site_id=$1 AND origin_id=$2").bind(&site).bind(&group.id).fetch_one(&mut *tx).await.unwrap();assert_eq!(history,4);
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_alert_evidence_receipts_are_consumed_poisoned_and_fresh(){
+    let db=test_db().await;
+    let cfg=crate::tests::config();
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let created=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!((created.state,created.revision,created.down_event_id),(0,0,None));
+    let state=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    let raw_config:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+
+    let first=Sample{ts:101,ok:false,eligible:true,..Sample::default()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),first.clone())],101).await.unwrap();
+    assert_eq!(batch.observe_and_settle(&origin,&state,&first,None,AlertEvidenceAction::Hold).await.unwrap().unwrap().fails,1);
+    assert!(batch.observe_and_settle(&origin,&state,&first,None,AlertEvidenceAction::Hold).await.unwrap().is_none());
+    batch.rollback().await.unwrap(); // consumed batch cannot cross rollback
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());tx.rollback().await.unwrap();
+
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),first.clone())],101).await.unwrap();
+    assert_eq!(batch.observe_and_settle(&origin,&state,&first,None,AlertEvidenceAction::Hold).await.unwrap().unwrap().fails,1);
+    batch.commit().await.unwrap();
+
+    let changed=Sample{detail:"different contents at same timestamp".into(),..first.clone()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),changed.clone())],101).await.unwrap();
+    assert!(batch.observe_and_settle(&origin,&state,&changed,None,AlertEvidenceAction::Hold).await.unwrap().is_none());
+    batch.commit().await.unwrap();
+
+    let second=Sample{ts:102,..first.clone()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),second.clone())],102).await.unwrap();
+    assert_eq!(batch.observe_and_settle(&origin,&state,&second,None,AlertEvidenceAction::Hold).await.unwrap().unwrap().fails,2);
+    batch.commit().await.unwrap();
+
+    let gap=103+i64::try_from(cfg.interval*3+cfg.timeout).unwrap();
+    let late=Sample{ts:gap,..first.clone()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),late.clone())],gap).await.unwrap();
+    assert_eq!(batch.observe_and_settle(&origin,&state,&late,None,AlertEvidenceAction::Hold).await.unwrap().unwrap().fails,1);
+    batch.commit().await.unwrap();
+
+    let suppressed=Sample{ts:gap+1,eligible:false,..first.clone()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),suppressed.clone())],gap+1).await.unwrap();
+    let e=batch.observe_and_settle(&origin,&state,&suppressed,None,AlertEvidenceAction::Hold).await.unwrap().unwrap();
+    assert_eq!((e.fails,e.successes),(0,0));batch.commit().await.unwrap();
+
+    let inserted=Sample{ts:gap+2,..first.clone()};
+    let altered=Sample{detail:"digest mismatch".into(),..inserted.clone()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),inserted)],gap+2).await.unwrap();
+    assert!(batch.observe_and_settle(&origin,&state,&altered,None,AlertEvidenceAction::Hold).await.is_err());
+    assert!(batch.commit().await.is_err());
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=$3)").bind(&site).bind(&origin).bind(gap+2).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_alert_receipt_cas_commit_and_poisoned_rollback(){
+    let db=test_db().await;
+    assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.failure_count=1;cfg.recovery_count=1;
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let raw_config:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let created=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!((created.state,created.revision,created.down_event_id),(0,0,None));
+    sqlx::query("UPDATE op_origin_alert_state SET revision=$1 WHERE site_id=$2 AND origin_id=$3").bind(i64::MAX).bind(&site).bind(&origin).execute(&mut *tx).await.unwrap();
+    let expired=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+
+    let sample=Sample{ts:201,ok:false,eligible:true,..Sample::default()};
+    let event=Event::new(&site,"origin_down","controlled synthetic").transition(&origin,"","");
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],201).await.unwrap();
+    assert!(batch.observe_and_settle(&origin,&expired,&sample,None,AlertEvidenceAction::Down(event.clone())).await.is_err());
+    assert!(batch.commit().await.is_err());
+    let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();
+    assert!(!queued);
+    let sample_exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=201)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();
+    assert!(!sample_exists);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(expired));
+    sqlx::query("UPDATE op_origin_alert_state SET revision=0 WHERE site_id=$1 AND origin_id=$2").bind(&site).bind(&origin).execute(&mut *tx).await.unwrap();
+    let state=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],201).await.unwrap();
+    let evidence=batch.observe_and_settle(&origin,&state,&sample,None,AlertEvidenceAction::Down(event.clone())).await.unwrap().unwrap();
+    batch.commit().await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap(),Some(evidence));
+    let opened=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    assert_eq!(opened.state,2);assert_eq!(opened.down_event_id.as_deref(),Some(event.id.as_str()));
+    let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&mut *tx).await.unwrap();
+    assert!(queued);tx.rollback().await.unwrap();
+
+    let recovery=Sample{ts:202,ok:true,..Sample::default()};
+    let up=Event::new(&site,"origin_up","filtered controlled recovery").transition(&origin,"","");
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),recovery.clone())],202).await.unwrap();
+    batch.observe_and_settle(&origin,&opened,&recovery,None,AlertEvidenceAction::Up(up.clone())).await.unwrap().unwrap();
+    batch.commit().await.unwrap();
+    let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&up.id).fetch_one(&db.pool).await.unwrap();
+    assert!(!queued);
+    let mut tx=db.pool.begin().await.unwrap();
+    let clear=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    assert_eq!(clear.state,1);
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_alert_cancel_after_evidence_write_poison_rolls_back(){
+    let db=test_db().await;
+    let cfg=crate::tests::config();
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    let raw_config:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let created=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!((created.state,created.revision,created.down_event_id),(0,0,None));
+    let state=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+
+    let sample=Sample{ts:301,ok:false,eligible:true,..Sample::default()};
+    let recorded=Arc::new(tokio::sync::Notify::new());
+    let resume=Arc::new(tokio::sync::Notify::new());
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],301).await.unwrap();
+    batch.pause_after_record=Some((recorded.clone(),resume));
+    {
+        let operation=batch.observe_and_settle(&origin,&state,&sample,None,AlertEvidenceAction::Hold);
+        tokio::pin!(operation);
+        tokio::select!{
+            _=recorded.notified()=>{},
+            result=&mut operation=>panic!("observation finished before cancellation fixture: {:?}",result),
+            _=tokio::time::sleep(Duration::from_secs(5))=>panic!("evidence fixture did not reach post-write pause"),
+        }
+        // Drop the pending operation only after its SQL confirmation signal.
+    }
+    assert!(batch.poisoned);
+    assert!(batch.observe_and_settle(&origin,&state,&sample,None,AlertEvidenceAction::Hold).await.is_err());
+    assert!(batch.commit().await.is_err());
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=301)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(state));
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_retirement_max_revision_rolls_back_old_evidence_and_parent(){
+    let db=test_db().await;
+    let site="fixture-retire-overflow";let origin="fixture-origin";
+    sqlx::query("INSERT INTO op_sites VALUES($1,$1,'{}','{}','{}',100)").bind(site).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,site,origin,"original-generation").await.unwrap());
+    tx.commit().await.unwrap();
+
+    let sample=Sample{ts:401,ok:false,eligible:true,..Sample::default()};
+    let mut tx=db.pool.begin().await.unwrap();
+    let inserted=insert_alert_sample_receipts(&mut tx,site,&[(origin.into(),sample.clone())]).await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(site).fetch_one(&mut *tx).await.unwrap();
+    let old=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    let evidence=record_alert_evidence(&mut tx,site,origin,&old,&sample,&inserted,"fixture-boot",None,60).await.unwrap().unwrap();
+    sqlx::query("UPDATE op_origin_alert_state SET revision=$1 WHERE site_id=$2 AND origin_id=$3").bind(i64::MAX).bind(site).bind(origin).execute(&mut *tx).await.unwrap();
+    let exhausted=read_origin_alert_state(&mut tx,site,origin).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx=db.pool.begin().await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(site).fetch_one(&mut *tx).await.unwrap();
+    // Synthetic parent change must also roll back; the nested retirement has
+    // already attempted exact old evidence DELETE before the max-revision
+    // invariant rejects the incarnation CAS.
+    sqlx::query("UPDATE op_sites SET runtime='fixture-must-rollback' WHERE id=$1").bind(site).execute(&mut *tx).await.unwrap();
+    let result=retire_alert_evidence_then_replace(tx,site,origin,&exhausted,"new-generation").await;
+    match result{Err(e)=>assert!(e.to_string().contains("invalid origin alert revision")),Ok(_)=>panic!("retirement unexpectedly committed")}
+    // No parent transaction is returned on failure; impossible to continue it.
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,site,origin).await.unwrap(),Some(evidence));
+    assert_eq!(read_origin_alert_state(&mut tx,site,origin).await.unwrap(),Some(exhausted));
+    let runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(site).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(runtime,"{}");
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_health_finalizer_atomically_preserves_monitor_history_and_alerts(){
+    let db=test_db().await;
+    assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.failure_count=1;cfg.recovery_count=1;
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","public_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let created=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!((created.state,created.revision,created.down_event_id),(0,0,None));
+    let state=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();tx.commit().await.unwrap();
+    let raw_config:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let sample=Sample{ts:501,ok:false,eligible:true,..Sample::default()};
+    let down=Event::new(&site,"origin_down","synthetic monitor transition").transition(&origin,"","");
+    let ordinary=Event::new(&site,"public_down","synthetic public monitor");
+    let rt=Runtime{last_cycle:501,..Runtime::default()};
+    let initial_epoch=db.schedules.lock().await.epoch;
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],501).await.unwrap();
+    let evidence=batch.observe_and_settle(&origin,&state,&sample,None,AlertEvidenceAction::Down(down.clone())).await.unwrap().unwrap();
+    batch.finish_health_commit(&rt,&[down.clone(),ordinary.clone()]).await.unwrap();
+    assert_eq!(db.schedules.lock().await.epoch,initial_epoch.wrapping_add(1));
+    let saved_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(saved_runtime,serde_json::to_string(&rt).unwrap());
+    for event in [&down,&ordinary]{
+        let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE id=$1").bind(&event.id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(n,1);
+        let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();
+        assert!(queued);
+    }
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap(),Some(evidence.clone()));
+    let opened=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    assert_eq!(opened.down_event_id.as_deref(),Some(down.id.as_str()));tx.rollback().await.unwrap();
+    let sample_exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=501)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();
+    assert!(sample_exists);
+
+    // An unexamined receipt cannot silently suppress the original monitor
+    // history or ordinary notification. The entire prepared cycle rolls back.
+    let next=Sample{ts:502,..sample.clone()};
+    let extra=Event::new(&site,"public_down","must roll back");
+    let new_rt=Runtime{last_cycle:502,..Runtime::default()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&saved_runtime,&[(origin.clone(),next)],502).await.unwrap();
+    let marker=AlertMonitorStart{epoch:process_alert_observer_epoch().into(),started:std::time::Instant::now()};
+    batch.bind_automatic_history_for_test(&[extra.clone()],&marker).unwrap();
+    assert!(batch.finish_health_commit(&new_rt,&[extra.clone()]).await.unwrap_err().to_string().contains("unexamined origin sample receipt"));
+    assert_eq!(db.schedules.lock().await.epoch,initial_epoch.wrapping_add(1));
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_events WHERE id=$1)").bind(&extra.id).fetch_one(&db.pool).await.unwrap();assert!(!exists);
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&extra.id).fetch_one(&db.pool).await.unwrap();assert!(!exists);
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=502)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();assert!(!exists);
+    let raw:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();assert_eq!(raw,saved_runtime);
+    let mut tx=db.pool.begin().await.unwrap();assert_eq!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap(),Some(evidence));assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(opened.clone()));tx.rollback().await.unwrap();
+    let recovery=Sample{ts:503,ok:true,..Sample::default()};
+    let up=Event::new(&site,"origin_up","synthetic filtered recovery").transition(&origin,"","");
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&saved_runtime,&[(origin.clone(),recovery.clone())],503).await.unwrap();
+    batch.observe_and_settle(&origin,&opened,&recovery,None,AlertEvidenceAction::Up(up.clone())).await.unwrap().unwrap();
+    let recovery_rt=Runtime{last_cycle:503,..Runtime::default()};
+    batch.finish_health_commit(&recovery_rt,&[up.clone()]).await.unwrap();
+    let h:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_events WHERE id=$1)").bind(&up.id).fetch_one(&db.pool).await.unwrap();assert!(h);
+    let q:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&up.id).fetch_one(&db.pool).await.unwrap();assert!(!q);
+    let mut tx=db.pool.begin().await.unwrap();let clear=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!(clear.state,1);tx.rollback().await.unwrap();
+    let again=Sample{ts:504,ok:false,eligible:true,..Sample::default()};
+    let new_down=Event::new(&site,"origin_down","synthetic alert without prior transition").transition(&origin,"","");
+    let raw=serde_json::to_string(&recovery_rt).unwrap();
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw,&[(origin.clone(),again.clone())],504).await.unwrap();
+    batch.observe_and_settle(&origin,&clear,&again,None,AlertEvidenceAction::Down(new_down.clone())).await.unwrap().unwrap();
+    batch.finish_health_commit(&Runtime{last_cycle:504,..Runtime::default()},&[]).await.unwrap();
+    let h:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE id=$1").bind(&new_down.id).fetch_one(&db.pool).await.unwrap();assert_eq!(h,1);
+    let q:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&new_down.id).fetch_one(&db.pool).await.unwrap();assert!(q);
+    // The existing outbox is keyed by event_id, independent of recipient count.
+    // Verify exactly one actual record per accepted event and none for the
+    // filtered recovery or rejected cycle before a second enabled recovery.
+    for (event,expected_count) in [(&down,1i64),(&ordinary,1),(&new_down,1),(&up,0),(&extra,0)]{
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE event_id=$1").bind(&event.id).fetch_one(&db.pool).await.unwrap();assert_eq!(count,expected_count);
+    }
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","origin_up","public_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();let reopened=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!(reopened.state,2);assert_eq!(reopened.down_event_id.as_deref(),Some(new_down.id.as_str()));tx.rollback().await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let sample=Sample{ts:505,ok:true,..Sample::default()};
+    let recovery=Event::new(&site,"origin_up","synthetic enabled recovery").transition(&origin,"","");
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],505).await.unwrap();
+    batch.observe_and_settle(&origin,&reopened,&sample,None,AlertEvidenceAction::Up(recovery.clone())).await.unwrap().unwrap();
+    batch.finish_health_commit(&Runtime{last_cycle:505,..Runtime::default()},&[recovery.clone()]).await.unwrap();
+    let h:i64=sqlx::query_scalar("SELECT count(*) FROM op_events WHERE id=$1").bind(&recovery.id).fetch_one(&db.pool).await.unwrap();assert_eq!(h,1);
+    let q:i64=sqlx::query_scalar("SELECT count(*) FROM op_notification_outbox WHERE event_id=$1").bind(&recovery.id).fetch_one(&db.pool).await.unwrap();assert_eq!(q,1);
+    let mut tx=db.pool.begin().await.unwrap();let cleared=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!(cleared.state,1);assert!(cleared.down_event_id.is_none());tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_health_finalizer_history_failure_rolls_back_real_receipt_and_runtime(){
+    let db=test_db().await;
+    assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.failure_count=1;
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","public_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let created=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();assert_eq!((created.state,created.revision,created.down_event_id),(0,0,None));
+    let original=read_origin_alert_state(&mut tx,&site,&origin).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    let raw_config:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let sample=Sample{ts:601,ok:false,eligible:true,..Sample::default()};
+    let down=Event::new(&site,"origin_down","synthetic actual receipt").transition(&origin,"","");
+    let duplicate=Event::new(&site,"public_down","synthetic duplicate history key");
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],601).await.unwrap();
+    assert!(batch.observe_and_settle(&origin,&original,&sample,None,AlertEvidenceAction::Down(down.clone())).await.unwrap().is_some());
+    // The original history INSERT remains strict: duplicate key is a plain
+    // synthetic transaction failure AFTER real receipt/CAS/evidence and
+    // runtime write. Nothing from this cycle may survive.
+    let rt=Runtime{last_cycle:601,..Runtime::default()};
+    assert!(batch.finish_health_commit(&rt,&[down.clone(),duplicate.clone(),duplicate.clone()]).await.is_err());
+    for event in [&down,&duplicate]{
+        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_events WHERE id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();
+        assert!(!exists);
+        let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();
+        assert!(!exists);
+    }
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=601)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+    let runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(runtime,raw_runtime);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());
+    assert_eq!(read_origin_alert_state(&mut tx,&site,&origin).await.unwrap(),Some(original));
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn controlled_health_finalizer_cancel_and_audit_mismatch_preserve_old_state(){
+    let db=test_db().await;
+    assert!(crate::features::enabled("notifications"));
+    let mut cfg=crate::tests::config();cfg.failure_count=1;
+    let site=crate::model::id();let origin=cfg.origins[0].id.clone();
+    db.create(&Site{id:site.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false},"").await.unwrap();
+    sqlx::query("UPDATE op_notification_settings SET config=$1 WHERE id=1").bind(serde_json::json!({"enabled":true,"event_types":["origin_down","public_down"]}).to_string()).execute(&db.pool).await.unwrap();
+    let raw_config:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let raw_runtime:String=sqlx::query_scalar("SELECT runtime FROM op_sites WHERE id=$1").bind(&site).fetch_one(&db.pool).await.unwrap();
+    let initial=prepare_generation_snapshot(&db,&site,&raw_config,&raw_runtime).await.unwrap();
+    let state=initial.states[&origin].clone();let epoch=db.schedules.lock().await.epoch;
+    let sample=Sample{ts:701,ok:false,eligible:true,..Sample::default()};
+    let down=Event::new(&site,"origin_down","original value").transition(&origin,"","");
+    let mut mismatch=down.clone();mismatch.message="different value".into();
+    let rt=Runtime{last_cycle:701,..Runtime::default()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],701).await.unwrap();
+    assert!(batch.observe_and_settle(&origin,&state,&sample,None,AlertEvidenceAction::Down(down.clone())).await.unwrap().is_some());
+    assert!(batch.finish_health_commit(&rt,&[mismatch]).await.is_err());
+    assert_eq!(db.schedules.lock().await.epoch,epoch);
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site,&raw_config,&raw_runtime,&[(origin.clone(),sample.clone())],701).await.unwrap();
+    assert!(batch.observe_and_settle(&origin,&state,&sample,None,AlertEvidenceAction::Down(down.clone())).await.unwrap().is_some());
+    let ordinary=Event::new(&site,"public_down","ordinary eligible");
+    let prepared=Arc::new(tokio::sync::Notify::new());let resume=Arc::new(tokio::sync::Notify::new());
+    batch.pause_before_finalize=Some((prepared.clone(),resume));
+    {
+        let events=[down.clone(),ordinary.clone()];
+        let operation=batch.finish_health_commit(&rt,&events);
+        tokio::pin!(operation);
+        tokio::select!{
+            _=prepared.notified()=>{},
+            result=&mut operation=>panic!("finalizer finished before cancellation: {:?}",result),
+            _=tokio::time::sleep(Duration::from_secs(5))=>panic!("finalizer did not reach precommit pause"),
+        }
+        // All SQL has completed, but durable commit has NOT begun.
+    }
+    assert_eq!(db.schedules.lock().await.epoch,epoch);
+    for event in [&down,&ordinary]{
+        let h:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_events WHERE id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();assert!(!h);
+        let q:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_notification_outbox WHERE event_id=$1)").bind(&event.id).fetch_one(&db.pool).await.unwrap();assert!(!q);
+    }
+    let actual=prepare_generation_snapshot(&db,&site,&raw_config,&raw_runtime).await.unwrap();
+    assert_eq!(actual.states,initial.states);
+    let mut tx=db.pool.begin().await.unwrap();assert!(read_alert_evidence(&mut tx,&site,&origin).await.unwrap().is_none());tx.rollback().await.unwrap();
+    let check:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=701)").bind(&site).bind(&origin).fetch_one(&db.pool).await.unwrap();assert!(!check);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unified_config_replacement_retires_exact_old_evidence_and_preserves_same_probe(){
+    let db=test_db().await;
+    let mut cfg=crate::tests::config();
+    let site_id=crate::model::id();let origin=cfg.origins[0].id.clone();
+    let mut site=Site{id:site_id.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&site,"").await.unwrap();
+    let snapshot=fixture_incarnation_snapshot(&db,&site_id).await;
+    let generation=snapshot.states[&origin].clone();
+    let sample=Sample{ts:801,ok:false,eligible:true,..Sample::default()};
+    let mut batch=AlertEvidenceTransaction::begin(&db,&site_id,&snapshot.config,&snapshot.runtime,&[(origin.clone(),sample.clone())],801).await.unwrap();
+    let evidence=batch.observe_and_settle(&origin,&generation,&sample,None,AlertEvidenceAction::Hold).await.unwrap().unwrap();
+    batch.commit().await.unwrap();
+
+    cfg.origins[0].name="ordinary rename".into();site.config=cfg.clone();
+    db.update(&site,"").await.unwrap();
+    let renamed=fixture_incarnation_snapshot(&db,&site_id).await;
+    assert_eq!(renamed.states[&origin],generation);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_alert_evidence(&mut tx,&site_id,&origin).await.unwrap(),Some(evidence));
+    tx.rollback().await.unwrap();
+
+    cfg.origins[0].health_url="https://fixture.example.net/replacement".into();
+    site.config=cfg;
+    db.update(&site,"").await.unwrap();
+    let replacement=fixture_incarnation_snapshot(&db,&site_id).await;
+    assert_ne!(replacement.states[&origin].incarnation,generation.incarnation);
+    assert_eq!(replacement.states[&origin].state,0);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(read_alert_evidence(&mut tx,&site_id,&origin).await.unwrap().is_none());
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unified_legacy_generation_snapshot_and_state_only_stale_begin(){
+    let db=test_db().await;
+    let cfg=crate::tests::config();let origin=cfg.origins[0].id.clone();
+    let legacy="fixture-unified-legacy";
+    let raw_config=serde_json::to_string(&cfg).unwrap();
+    let raw_runtime=serde_json::to_string(&Runtime::default()).unwrap();
+    sqlx::query("INSERT INTO op_sites VALUES($1,$1,$2,'{}',$3,100)")
+        .bind(legacy).bind(&raw_config).bind(&raw_runtime).execute(&db.pool).await.unwrap();
+    let snapshot=prepare_generation_snapshot(&db,legacy,&raw_config,&raw_runtime).await.unwrap();
+    assert_eq!(snapshot.states.len(),cfg.origins.len());
+    assert!(snapshot.states.values().all(|s|s.state==0&&s.revision==0&&s.down_event_id.is_none()));
+    assert_eq!(prepare_generation_snapshot(&db,legacy,&raw_config,&raw_runtime).await.unwrap().states,snapshot.states);
+    let mut tx=db.pool.begin().await.unwrap();
+    let _:String=sqlx::query_scalar("SELECT id FROM op_sites WHERE id=$1 FOR NO KEY UPDATE").bind(legacy).fetch_one(&mut *tx).await.unwrap();
+    let expected=&snapshot.states[&origin];
+    assert!(compare_replace_origin_alert_state(&mut tx,legacy,&origin,expected,&expected.incarnation,2,Some("fixture-receipt")).await.unwrap());
+    tx.commit().await.unwrap();
+    let changed=prepare_generation_snapshot(&db,legacy,&raw_config,&raw_runtime).await.unwrap();
+    assert_eq!(changed.config,snapshot.config);assert_eq!(changed.runtime,snapshot.runtime);assert_ne!(changed.states,snapshot.states);
+    let sample=Sample{ts:811,ok:false,eligible:true,..Sample::default()};
+    assert!(AlertEvidenceTransaction::begin_with_source(&db,legacy,&snapshot,&[(origin.clone(),sample)],811,None).await.is_err());
+    let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM op_checks WHERE site_id=$1 AND origin_id=$2 AND ts=811)").bind(legacy).bind(&origin).fetch_one(&db.pool).await.unwrap();
+    assert!(!exists);
+    assert_eq!(prepare_generation_snapshot(&db,legacy,&raw_config,&raw_runtime).await.unwrap().states,changed.states);
+
+    let malformed="fixture-unified-legacy-extra";
+    sqlx::query("INSERT INTO op_sites VALUES($1,$1,$2,'{}',$3,100)").bind(malformed).bind(&raw_config).bind(&raw_runtime).execute(&db.pool).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert!(insert_origin_alert_state(&mut tx,malformed,"unexpected","unexpected-generation").await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(prepare_generation_snapshot(&db,malformed,&raw_config,&raw_runtime).await.is_err());
+    let n:i64=sqlx::query_scalar("SELECT count(*) FROM op_origin_alert_state WHERE site_id=$1").bind(malformed).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(n,1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unified_health_commit_uncertain_cache_guard_invalidates_not_acknowledges(){
+    // Pure cache guard test; no database commit or outcome is simulated.
+    let at=tokio::time::Instant::now();
+    let entry=Schedule{id:"fixture-site".into(),last_cycle:11,last_cloud_attempt:12,pending:false,..Schedule::default()};
+    let other=Schedule{id:"fixture-other".into(),last_cycle:21,last_cloud_attempt:22,pending:true,..Schedule::default()};
+    let state=tokio::sync::Mutex::new(ScheduleState{epoch:7,sites:Some(HashMap::from([(entry.id.clone(),entry),(other.id.clone(),other)])),retry_at:Some(at),retry_failures:2,..ScheduleState::default()});
+    let rt=Runtime{last_cycle:31,last_cloud_attempt:32,pending:Some(Pending{from:"synthetic-a".into(),to:"synthetic-b".into(),since:30,request_id:String::new()}),..Runtime::default()};
+    {
+        let schedule=state.lock().await;
+        assert_eq!(schedule.sites.as_ref().unwrap().get("fixture-site").map(|e|(e.last_cycle,e.last_cloud_attempt,e.pending)),Some((11,12,false)));
+        HealthScheduleCommit{schedule,acknowledged:false}.complete("fixture-site",&rt);
+    }
+    {
+        let schedule=state.lock().await;
+        assert_eq!(schedule.epoch,8);
+        assert_eq!(schedule.sites.as_ref().unwrap().get("fixture-site").map(|e|(e.last_cycle,e.last_cloud_attempt,e.pending)),Some((31,32,true)));
+        assert_eq!(schedule.sites.as_ref().unwrap().get("fixture-other").map(|e|(e.last_cycle,e.last_cloud_attempt,e.pending)),Some((21,22,true)));
+        assert_eq!((schedule.retry_at,schedule.retry_failures),(Some(at),2));
+        let _unacknowledged=HealthScheduleCommit{schedule,acknowledged:false};
+    }
+    let state=state.lock().await;
+    assert_eq!(state.epoch,9);
+    assert!(state.sites.is_none());
+    assert_eq!((state.retry_at,state.retry_failures),(None,0));
+}
+}
+
+// Projection of the actual check/aggregate inputs in engine.rs. Presentation
+// names, priority, provider upstream ports and cloudfront address-type do not
+// enter the raw probe or aggregate_group. Group order affects failover rank,
+// not the count-based aggregate; member order does not affect aggregate.
+// The subject domain/provider/role and timeout are intentionally retained.
+// Shared representative rows additionally require verified source provenance
+// in the future engine integration; this projection alone does not prove that.
+fn alert_raw_probe(origin:&Origin)->serde_json::Value{
+    serde_json::json!({
+        "target":origin.target,"health_url":origin.health_url,
+        "connect_mode":origin.connect_mode,"connect_ip":origin.connect_ip,
+        "host_header":origin.host_header,"body_contains":origin.body_contains,
+        "failure_conditions":origin.failure_conditions
+    })
+}
+fn origin_alert_identity_map(cfg:&Config)->Result<std::collections::BTreeMap<String,serde_json::Value>>{
+    let mut ids=std::collections::BTreeMap::new();
+    let shared=if cfg.representative.is_empty(){serde_json::Value::Null}else{
+        serde_json::json!({"site":cfg.representative,"zone_id":cfg.zone_id,"interval":cfg.interval,"origin_mode":cfg.origin_mode,"ddns":cfg.mode==Mode::Ddns})
+    };
+    let context=serde_json::json!({"domain":cfg.domain,"provider":cfg.provider,"timeout":cfg.timeout,"shared":shared});
+    let mut add=|origin:&Origin,role:&str,probe:serde_json::Value|->Result<()>{
+        ensure!(!origin.id.is_empty()&&origin.id!="@public","origin alert identity invalid");
+        let value=serde_json::json!({"context":context,"role":role,"probe":probe});
+        ensure!(ids.insert(origin.id.clone(),value).is_none(),"duplicate origin alert identity");
+        Ok(())
+    };
+    for origin in &cfg.origins{
+        if cfg.origin_mode.grouped(){
+            let mut members=origin.members.iter().map(|member|(member.id.clone(),alert_raw_probe(member))).collect::<Vec<_>>();
+            members.sort_by(|a,b|a.0.cmp(&b.0));
+            add(origin,"group",serde_json::json!({"target":origin.target,"minimum":origin.min_healthy,"members":members}))?;
+            for member in &origin.members{
+                // Raw member checks do not depend on group position or rank.
+                add(member,"member",alert_raw_probe(member))?;
+            }
+        }else{
+            add(origin,if cfg.provider==Provider::Standalone{"standalone"}else{"direct"},alert_raw_probe(origin))?;
+        }
+    }
+    Ok(ids)
+}
+
+// Caller MUST hold the existing parent site's write lock, except on creation
+// where the just-inserted parent is already transaction-owned. No alert state
+// is inferred from previous health history or from a reused mutable ID.
+async fn reconcile_origin_alert_incarnations<'a>(mut tx:sqlx::Transaction<'a,sqlx::Postgres>,site:&str,previous:Option<&Config>,next:&Config)->Result<sqlx::Transaction<'a,sqlx::Postgres>>{
+    // Existing legal replacement of malformed old config remains possible;
+    // unverified old identities are never inherited. Validate new identities
+    // before modifying any child rows.
+    let before=previous.and_then(|cfg|origin_alert_identity_map(cfg).ok()).unwrap_or_default();
+    let after=origin_alert_identity_map(next)?;
+    let stored:Vec<String>=sqlx::query_scalar("SELECT origin_id FROM op_origin_alert_state WHERE site_id=$1 ORDER BY origin_id").bind(site).fetch_all(&mut *tx).await?;
+    for origin in stored{
+        if !after.contains_key(&origin){
+            // The existing FK cascades only this retired origin's evidence.
+            sqlx::query("DELETE FROM op_origin_alert_state WHERE site_id=$1 AND origin_id=$2").bind(site).bind(&origin).execute(&mut *tx).await?;
+        }
+    }
+    for (origin,identity) in after{
+        if let Some(existing)=read_origin_alert_state(&mut tx,site,&origin).await?{
+            if before.get(&origin)!=Some(&identity){
+                let new=crate::model::id();
+                ensure!(new!=existing.incarnation,"origin alert generation collision");
+                // Ownership of the entire parent tx crosses retirement;
+                // failure/cancellation cannot return a partially edited tx.
+                tx=origin_alert_evidence_store::retire_alert_evidence_then_replace(tx,site,&origin,&existing,&new).await?;
+            }
+        }else{
+            ensure!(insert_origin_alert_state(&mut tx,site,&origin,&crate::model::id()).await?,"origin alert incarnation inserted concurrently");
+        }
+    }
+    Ok(tx)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_config_writes_preserve_replace_remove_and_recreate_incarnations(){
+    let db=test_db().await;
+    let mut cfg=crate::tests::config();
+    let site_id=crate::model::id();
+    let origin=cfg.origins[0].id.clone();
+    let removed=cfg.origins[1].id.clone();
+    let removed_origin=cfg.origins[1].clone();
+    let mut site=Site{id:site_id.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&site,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let first=read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap().unwrap();
+    let removed_first=read_origin_alert_state(&mut tx,&site_id,&removed).await.unwrap().unwrap();
+    assert_eq!(first.state,0);
+    assert!(compare_replace_origin_alert_state(&mut tx,&site_id,&origin,&first,&first.incarnation,2,Some("synthetic-prior-down")).await.unwrap());
+    tx.commit().await.unwrap();
+
+    cfg.origins[0].name="presentation-only rename".into();
+    site.config=cfg.clone();
+    db.update(&site,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let preserved=read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap().unwrap();
+    assert_eq!(preserved.incarnation,first.incarnation);
+    assert_eq!(preserved.state,2);
+    assert_eq!(preserved.down_event_id.as_deref(),Some("synthetic-prior-down"));
+    tx.rollback().await.unwrap();
+
+    cfg.origins[0].health_url="https://fixture.example.net/new-check".into();
+    cfg.origins.remove(1);
+    site.config=cfg.clone();
+    db.update(&site,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let replacement=read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap().unwrap();
+    assert_ne!(replacement.incarnation,first.incarnation);
+    assert_eq!(replacement.state,0);
+    assert_eq!(replacement.down_event_id,None);
+    assert!(read_origin_alert_state(&mut tx,&site_id,&removed).await.unwrap().is_none());
+    tx.rollback().await.unwrap();
+
+    cfg.origins.push(removed_origin);
+    site.config=cfg;
+    db.update(&site,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let recreated=read_origin_alert_state(&mut tx,&site_id,&removed).await.unwrap().unwrap();
+    assert_ne!(recreated.incarnation,removed_first.incarnation);
+    assert_eq!(recreated.state,0);
+    assert_eq!(recreated.revision,0);
+    assert!(!compare_replace_origin_alert_state(&mut tx,&site_id,&removed,&removed_first,&removed_first.incarnation,1,None).await.unwrap());
+    assert_eq!(read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap(),Some(replacement));
+    tx.rollback().await.unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn origin_alert_identity_group_order_rank_and_member_projection(){
+    let mut cfg=crate::tests::config();
+    let mut group=cfg.origins[0].clone();
+    group.id=crate::model::id();
+    group.members=vec![cfg.origins[0].clone(),cfg.origins[1].clone()];
+    group.min_healthy=1;
+    cfg.origin_mode=OriginMode::LocalGroup;
+    cfg.origins=vec![group];
+    let initial=origin_alert_identity_map(&cfg).unwrap();
+    let group_id=cfg.origins[0].id.clone();
+    let member_id=cfg.origins[0].members[0].id.clone();
+    let other_id=cfg.origins[0].members[1].id.clone();
+    cfg.origins[0].priority=Some(7);
+    cfg.origins[0].name="renamed group".into();
+    cfg.origins[0].members.reverse();
+    cfg.origins[0].members[0].name="renamed member".into();
+    assert_eq!(origin_alert_identity_map(&cfg).unwrap(),initial);
+    cfg.origins[0].min_healthy=2;
+    let minimum=origin_alert_identity_map(&cfg).unwrap();
+    assert_ne!(minimum[&group_id],initial[&group_id]);
+    assert_eq!(minimum[&member_id],initial[&member_id]);
+    assert_eq!(minimum[&other_id],initial[&other_id]);
+    let edited=cfg.origins[0].members.iter_mut().find(|m|m.id==member_id).unwrap();
+    edited.host_header="fixture-other-host.example.net".into();
+    let replacement=origin_alert_identity_map(&cfg).unwrap();
+    assert_ne!(replacement[&member_id],minimum[&member_id]);
+    assert_ne!(replacement[&group_id],minimum[&group_id]);
+    assert_eq!(replacement[&other_id],minimum[&other_id]);
+    cfg.origins[0].members[0].id=group_id;
+    assert!(origin_alert_identity_map(&cfg).is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_alert_configuration_legacy_and_standalone_boundaries(){
+    let db=test_db().await;
+    let cfg=crate::tests::config();
+    let site_id=crate::model::id();
+    let origin=cfg.origins[0].id.clone();
+    let site=Site{id:site_id.clone(),config:cfg.clone(),runtime:Runtime::default(),has_credentials:false};
+    db.create(&site,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let prior=read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap().unwrap();
+    assert!(compare_replace_origin_alert_state(&mut tx,&site_id,&origin,&prior,&prior.incarnation,2,Some("synthetic-old")).await.unwrap());
+    tx.commit().await.unwrap();
+    // Original ordinary update permits replacing an unreadable old config.
+    sqlx::query("UPDATE op_sites SET config=$1 WHERE id=$2").bind("{\"legacy_invalid\":true}").bind(&site_id).execute(&db.pool).await.unwrap();
+    db.update(&site,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let replacement=read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap().unwrap();
+    assert_ne!(replacement.incarnation,prior.incarnation);
+    assert_eq!(replacement.state,0);
+    assert_eq!(replacement.down_event_id,None);
+    tx.rollback().await.unwrap();
+
+    // New duplicate identities must reject the entire config/state write.
+    let before_raw:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    let before_snapshot=origin_alert_evidence_store::fixture_incarnation_snapshot(&db,&site_id).await;
+    let mut duplicate=site.clone();
+    duplicate.config.origins[1].id=origin.clone();
+    assert!(db.update(&duplicate,"").await.is_err());
+    let after_raw:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&site_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(after_raw,before_raw);
+    let after_snapshot=origin_alert_evidence_store::fixture_incarnation_snapshot(&db,&site_id).await;
+    assert_eq!(after_snapshot.config,before_snapshot.config);
+    assert_eq!(after_snapshot.runtime,before_snapshot.runtime);
+    assert_eq!(after_snapshot.states,before_snapshot.states);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,&site_id,&origin).await.unwrap(),Some(replacement));
+    tx.rollback().await.unwrap();
+
+    let mut cfg=crate::tests::config();
+    cfg.provider=Provider::Standalone;cfg.mode=Mode::Monitor;cfg.zone_id.clear();
+    cfg.public_url=format!("https://{}/",cfg.domain);cfg.origins.truncate(1);
+    cfg.origins[0].target=cfg.domain.clone();cfg.origins[0].health_url=cfg.public_url.clone();
+    cfg.validate(&Credentials::default()).unwrap();
+    let standalone_id=crate::model::id();
+    let standalone_origin=cfg.origins[0].id.clone();
+    let mut standalone=Site{id:standalone_id.clone(),config:cfg,runtime:Runtime::default(),has_credentials:false};
+    db.create(&standalone,"").await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    let state=read_origin_alert_state(&mut tx,&standalone_id,&standalone_origin).await.unwrap().unwrap();
+    tx.rollback().await.unwrap();
+    standalone.config.enabled=false;
+    db.toggle_standalone(&standalone).await.unwrap();
+    standalone.config.origins[0].name="renamed standalone".into();
+    db.update_standalone(&standalone).await.unwrap();
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,&standalone_id,&standalone_origin).await.unwrap(),Some(state.clone()));
+    tx.rollback().await.unwrap();
+
+    let mut raw=serde_json::to_value(&standalone.config).unwrap();
+    raw["legacy_extension"]=serde_json::json!({"keep":true});
+    let raw=serde_json::to_string(&raw).unwrap();
+    sqlx::query("UPDATE op_sites SET config=$1 WHERE id=$2").bind(&raw).bind(&standalone_id).execute(&db.pool).await.unwrap();
+    assert!(db.update_standalone(&standalone).await.is_err());
+    let actual:String=sqlx::query_scalar("SELECT config FROM op_sites WHERE id=$1").bind(&standalone_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(actual,raw);
+    let mut tx=db.pool.begin().await.unwrap();
+    assert_eq!(read_origin_alert_state(&mut tx,&standalone_id,&standalone_origin).await.unwrap(),Some(state));
     tx.rollback().await.unwrap();
 }
