@@ -1,4 +1,4 @@
--- Dormant observation provenance; never infer it from existing check history.
+-- Dormant observation provenance. Never infer it from existing check history.
 ALTER TABLE op_origin_alert_state ADD CONSTRAINT op_origin_alert_state_incarnation_unique UNIQUE(site_id,origin_id,incarnation);
 CREATE TABLE op_origin_alert_evidence (
     site_id TEXT NOT NULL,
