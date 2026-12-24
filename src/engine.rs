@@ -277,6 +277,14 @@ pub async fn verify_enrollment(app:&App,cfg:&Config,creds:&Credentials,prior:Opt
     Ok(runtime)
 }
 
+fn record_write_failure(cfg:&Config,rt:&mut Runtime,error:&anyhow::Error) {
+    if cfg.provider==Provider::Edgeone && error.is::<providers::EdgeWriteRejected>() {
+        rt.pending=None;
+        rt.last_cloud_attempt=0;
+        rt.status="waiting".into();
+    }
+}
+
 fn confirm_window(cfg:&Config,pending:&Pending)->i64 {
     if cfg.automatic_dns() && cfg.provider==Provider::Dnspod && pending.from.is_empty() {
         // A newly created DNSPod record can take 30 seconds to be listed.
@@ -594,7 +602,11 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
     else if cfg.mode==Mode::Monitor{rt.active=None;rt.observed_target.clear();}
     // A tick that started with a pending request only resolves that request.
     let effective=effective_config(cfg,&rt);
-    let guarded_observation=if standalone{None}else{preflight_switch(
+    // Serialize changes within an EdgeOne zone, then recheck freshness and the actual origin.
+    let zone_guard=if cfg.provider==Provider::Edgeone && automatic_switch_ready(cfg,&rt,now(),check_health&&!confirming_at_start) {
+        Some(app.site_lock(&format!("edgeone-zone:{}",cfg.zone_id)).await.lock_owned().await)
+    } else {None};
+    let guarded_observation=if standalone || (cfg.provider==Provider::Edgeone && zone_guard.is_none()){None}else{preflight_switch(
         &app.cloud_permits,&site_id,cfg,&mut rt,&mut events,check_health&&!confirming_at_start,now,
         async {
             let result=read_target(&app.cloud_client,&effective,&creds).await?;
@@ -654,7 +666,10 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
                     rt.pending=None;rt.dns_creation_target=None;rt.pending_dns_record_id=None;rt.status="waiting".into();
                     events.push(Event::new(&site_id,"switch_deferred","Health sample expired before sending DNS Create; no mutation sent").transition(&from,&to,""));
                 },
-                Err(e)=>{events.push(Event::new(&site_id,"switch_error",format!("{}；将先查询云端配置，避免重复提交",e)).transition(&from,&to,""));}
+                Err(e)=>{
+                    record_write_failure(cfg,&mut rt,&e);
+                    events.push(Event::new(&site_id,"switch_error",format!("{}；将先查询云端配置，避免重复提交",e)).transition(&from,&to,""));
+                }
             }
         }
     }
@@ -794,6 +809,21 @@ pub async fn run(app:Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejected_edge_write_rechecks_cloud_but_uncertain_write_stays_pending() {
+        let (mut cfg,mut rt)=switchable_runtime(100);
+        cfg.provider=Provider::Edgeone;
+        rt.pending=Some(Pending{from:"a".into(),to:"b".into(),since:100,request_id:String::new()});
+        rt.last_attempt=100;
+        rt.last_cloud_attempt=100;
+        record_write_failure(&cfg,&mut rt,&anyhow!("timeout"));
+        assert!(rt.pending.is_some());
+        record_write_failure(&cfg,&mut rt,&providers::tencent_error("ModifyAccelerationDomain","ResourceInUse","req"));
+        assert!(rt.pending.is_none());
+        assert_eq!(rt.last_cloud_attempt,0);
+        assert_eq!(rt.last_attempt,100);
+        assert!(!automatic_switch_ready(&cfg,&rt,101,true));
+    }
     fn switchable_runtime(t:i64)->(Config,Runtime) {
         let mut cfg=crate::tests::config();
         cfg.mode=Mode::Automatic;

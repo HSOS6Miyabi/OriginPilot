@@ -70,6 +70,33 @@ fn tc3_authorization(host: &str, action: &str, body: &str, creds: &Credentials, 
     let secret_service = mac(&secret_date,service.as_bytes()); let secret_sign = mac(&secret_service,b"tc3_request");
     format!("TC3-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={}",creds.access_id,hex::encode(mac(&secret_sign,to_sign.as_bytes())))
 }
+#[derive(Debug)]
+pub(crate) struct EdgeWriteRejected(String);
+impl std::fmt::Display for EdgeWriteRejected {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for EdgeWriteRejected {}
+
+pub(crate) fn tencent_error(action:&str,code:&str,id:&str)->anyhow::Error {
+    let message=format!("腾讯云 API 错误：{}（RequestId: {}）",safe_code(code),id);
+    if !id.is_empty() && matches!(action,"ModifyOriginGroup"|"ModifyAccelerationDomain")
+        && matches!(code,"ResourceInUse"|"InvalidParameterValue.InvalidDomainStatus") {
+        return EdgeWriteRejected(message).into();
+    }
+    anyhow!(message)
+}
+
+#[test]
+fn explicit_edge_write_rejections_require_an_identified_response() {
+    for (action,code,id,explicit) in [
+        ("ModifyAccelerationDomain","ResourceInUse","req",true),
+        ("ModifyOriginGroup","InvalidParameterValue.InvalidDomainStatus","req",true),
+        ("ModifyAccelerationDomain","ResourceInUse","",false),
+        ("ModifyAccelerationDomain","InternalError","req",false),
+        ("DescribeAccelerationDomains","ResourceInUse","req",false),
+    ] {assert_eq!(tencent_error(action,code,id).is::<EdgeWriteRejected>(),explicit);}
+}
+
 async fn tencent(client: &Client, creds: &Credentials, action: &str, body: Value) -> Result<Value> {
     let (host,version)=if matches!(action,"DescribeDomainList"|"DescribeRecordList"|"ModifyRecordFields"|"CreateRecord") {("dnspod.tencentcloudapi.com","2021-03-23")}else if matches!(action,"DescribeDomains"|"DescribeDomainsConfig"|"UpdateDomainConfig") {("cdn.tencentcloudapi.com","2018-06-06")}else{("teo.tencentcloudapi.com","2022-09-01")};
     let body = serde_json::to_string(&body)?; let time = Utc::now();
@@ -78,7 +105,9 @@ async fn tencent(client: &Client, creds: &Credentials, action: &str, body: Value
         .header("host",host).header("x-tc-action",action).header("x-tc-version",version).header("x-tc-timestamp",time.timestamp().to_string()).header("authorization",auth).body(body).send().await.map_err(transport_error)?;
     let status = response.status(); let mut v: Value = response.json().await.map_err(|_| anyhow!("腾讯云 API 返回无效的 JSON（HTTP {}）",status.as_u16()))?;
     let payload = v.get_mut("Response").ok_or_else(|| anyhow!("腾讯云 API 响应缺少 Response"))?;
-    if let Some(e) = payload.get("Error") { bail!("腾讯云 API 错误：{}（RequestId: {}）",safe_code(e.get("Code").and_then(Value::as_str).unwrap_or("Unknown")),request_id(payload).unwrap_or_default()); }
+    if let Some(e)=payload.get("Error") {
+        return Err(tencent_error(action,e.get("Code").and_then(Value::as_str).unwrap_or("Unknown"),&request_id(payload).unwrap_or_default()));
+    }
     ensure!(status.is_success(),"腾讯云 API HTTP {}",status.as_u16()); request_id(payload)?; Ok(payload.take())
 }
 fn acs3_authorization(method: &str, query: &str, headers: &BTreeMap<String,String>, creds: &Credentials) -> String {
