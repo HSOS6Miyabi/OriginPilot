@@ -851,7 +851,8 @@ function renderWall(){
  const all=wallRows(),sites=data.sites.filter(s=>s.config.mode!=='ddns');
  const groups=new Map(all.map(e=>[e.group,e.label]));
  if(!groups.has(wallGroup))wallGroup='';
- if(!sites.some(s=>s.id===wallSite))wallSite='';
+ const eligibleSites=sites.filter(s=>!wallGroup||all.some(e=>e.s===s&&e.group===wallGroup));
+ if(!eligibleSites.some(s=>s.id===wallSite))wallSite='';
  const rows=all.filter(e=>(!wallSite||e.s.id===wallSite)&&(!wallGroup||e.group===wallGroup));
  const subset=rows.filter(e=>wallFilter===''||e.state===Number(wallFilter));
  const key=wallKey(sites);
@@ -891,7 +892,7 @@ function renderWall(){
  <div class="row between"><h1>大屏总览</h1><div class="row wall-tools">
  <small>更新于 ${new Date().toLocaleTimeString()}</small>
  ${picker('group','源站组',[['','全部源站组'],...groups],wallGroup)}
- ${picker('site','网站',[['','全部网站'],...sites.filter(s=>!wallGroup||all.some(e=>e.s===s&&e.group===wallGroup)).map(s=>[s.id,s.config.name])],wallSite)}
+ ${picker('site','网站',[['','全部网站'],...eligibleSites.map(s=>[s.id,s.config.name])],wallSite)}
  <div class="wall-range-pair"><label for="wall-hours"><span>统计时段 <output id="wall-hours-value">最近 ${wallHours} 小时</output></span><input id="wall-hours" type="range" min="1" max="24" step="1" value="${wallHours}" aria-label="最近小时数" aria-describedby="wall-range-budget" aria-valuetext="最近 ${wallHours} 小时"></label><label for="wall-bucket"><span>采样粒度 <output id="wall-bucket-value">${wallBucketText(wallBucket)}</output></span><input id="wall-bucket" type="range" min="0" max="${wallBucketChoices.length-1}" step="1" value="${wallBucketChoices.indexOf(wallBucket)}" aria-label="采样粒度" aria-describedby="wall-range-budget" aria-valuetext="${wallBucketText(wallBucket)}"></label><small id="wall-range-budget" class="wall-range-budget muted">${wallBudgetText(wallBucket)}</small></div>
  ${wallButton('reset','','全部汇总')}${wallButton('refresh','','刷新趋势')}${wallButton('full','',document.fullscreenElement?'退出全屏':'全屏')}</div></div>
  ${monitoringNotice()}<div id="wall-history-status" class="wall-history-status${historyNotice?' banner':''}" role="status" aria-live="polite" aria-atomic="true">${esc(historyNotice)}</div>${reports&&[...reports.values()].includes(null)?'<div class="banner">部分历史记录读取失败，统计仅包含已返回的记录。</div>':''}<small id="wall-chart-selection" class="muted">趋势实际范围：${esc(chartSelection)}</small>

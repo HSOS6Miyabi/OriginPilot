@@ -1048,6 +1048,26 @@ def main():
         assert page.evaluate('document.activeElement===window.wallFocusedRange')
         expect(hours_slider).to_have_value('23')
         expect(bucket).to_have_value('3')
+        # Keep a still-valid group, but clear a site that moves outside that group.
+        # The dropdown defaults to all sites; the internal filter must agree.
+        group_value=page.locator('#wall-group option').nth(1).get_attribute('value')
+        assert group_value
+        page.locator('#wall-group').select_option(group_value)
+        page.locator('#wall-site').select_option(selected_site['id'])
+        expect(page.locator('.wall-cards article')).to_have_count(1)
+        hours_slider.focus()
+        page.evaluate('window.wallFocusedRange=document.activeElement')
+        saved_targets=[o['target'] for o in selected_site['config']['origins']]
+        for i,o in enumerate(selected_site['config']['origins']):o['target']=f'moved-{i}.fixture.invalid'
+        page.evaluate('refresh()')
+        expect(page.locator('#wall-group')).to_have_value(group_value)
+        expect(page.locator('#wall-site')).to_have_value('')
+        expect(page.locator(f'#wall-site option[value="{selected_site["id"]}"]')).to_have_count(0)
+        expect(page.locator('.wall-cards article')).to_have_count(4)
+        assert page.evaluate('wallSite===""&&document.activeElement===window.wallFocusedRange')
+        expect(hours_slider).to_have_value('23')
+        expect(bucket).to_have_value('3')
+        for o,target in zip(selected_site['config']['origins'],saved_targets):o['target']=target
         unavailable[:]=saved_unavailable
         page.locator('a[href="#overview"]').click();wall_anchor=None
         sites[:]=original_sites;events[:]=original_events;configured.clear();configured.update(original_config)
