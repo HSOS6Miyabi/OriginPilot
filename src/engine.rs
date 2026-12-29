@@ -458,6 +458,20 @@ fn assess(cfg:&Config,rt:&Runtime,t:i64)->(&'static str,Decision) {
     (status,decision)
 }
 
+fn update_all_down_incident(cfg:&Config,rt:&mut Runtime,status:&str,t:i64)->bool {
+    // A serving label is also possible for an unobserved fallback after a restart.
+    // Rearm the alert only after the active origin (and local group, if any) is confirmed healthy.
+    if matches!(status,"primary"|"fallback") && rt.active.as_deref()
+        .is_some_and(|active|ready_for_dns_creation(cfg,rt,active,t)) {
+        rt.all_down_open=false;
+    }
+    if status=="no_healthy" && !rt.all_down_open {
+        rt.all_down_open=true;
+        return true;
+    }
+    false
+}
+
 fn automatic_switch_ready(cfg:&Config,rt:&Runtime,t:i64,allow_new:bool)->bool {
     allow_new && cfg.mode==Mode::Automatic &&
         t.saturating_sub(rt.last_attempt)>=cfg.retry_seconds as i64 &&
@@ -616,10 +630,9 @@ async fn cycle(app:Arc<App>,db:Db,site_id:String,owner:String,kind:CycleKind,exp
             Ok(result)
         },
     ).await?};
-    let (status,decision)=assess(cfg,&rt,now());
-    if matches!(status,"primary"|"fallback") {rt.all_down_open=false;}
-    if status=="no_healthy" && !rt.all_down_open {
-        rt.all_down_open=true;
+    let decision_at=now();
+    let (status,decision)=assess(cfg,&rt,decision_at);
+    if update_all_down_incident(cfg,&mut rt,status,decision_at) {
         events.push(Event::new(&site_id,"all_down","当前源站故障，暂无已确认健康的备用源站；保持现有云端配置"));
     }
     rt.status=status.into();
@@ -809,6 +822,67 @@ pub async fn run(app:Arc<App>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn active_fallback_restart_does_not_reopen_all_down_before_recovery() {
+        let mut cfg=crate::tests::config();
+        cfg.failure_count=1;
+        cfg.recovery_count=2;
+        let active=cfg.origins[1].id.clone();
+        let mut rt=Runtime{active:Some(active.clone()),all_down_open:true,..Default::default()};
+        // The first post-restart batch requires at least two failed observations.
+        let mut initial=cfg.clone();
+        initial.failure_count=2;
+        for o in &cfg.origins {
+            rt.health.entry(o.id.clone()).or_default().observe(Sample{ts:100,eligible:true,..Default::default()},&initial);
+        }
+        let status=assess(&cfg,&rt,100).0;
+        assert_eq!(status,"fallback");
+        assert!(!update_all_down_incident(&cfg,&mut rt,status,100));
+        assert!(rt.all_down_open,"unconfirmed fallback must not clear the ongoing incident");
+        for o in &cfg.origins {
+            rt.health.entry(o.id.clone()).or_default().observe(Sample{ts:105,eligible:true,..Default::default()},&cfg);
+        }
+        let status=assess(&cfg,&rt,105).0;
+        assert_eq!(status,"no_healthy");
+        assert!(!update_all_down_incident(&cfg,&mut rt,status,105),"no duplicate notice for a continuing outage");
+        // One healthy sample alone is below recovery_count; only a confirmed recovery rearms the alert.
+        for t in [110,115] {
+            rt.health.get_mut(&active).unwrap().observe(Sample{ts:t,ok:true,..Default::default()},&cfg);
+            let status=assess(&cfg,&rt,t).0;
+            assert!(!update_all_down_incident(&cfg,&mut rt,status,t));
+            assert_eq!(rt.all_down_open,t==110);
+        }
+        rt.health.get_mut(&active).unwrap().observe(Sample{ts:120,eligible:true,..Default::default()},&cfg);
+        let status=assess(&cfg,&rt,120).0;
+        assert_eq!(status,"no_healthy");
+        assert!(update_all_down_incident(&cfg,&mut rt,status,120),"confirmed new outage must alert");
+        assert!(rt.all_down_open);
+    }
+
+    #[test]
+    fn all_down_recovery_requires_fresh_active_member_and_group() {
+        let mut cfg=crate::tests::config();
+        cfg.origin_mode=OriginMode::LocalGroup;
+        cfg.recovery_count=1;
+        let mut member=cfg.origins[1].clone();
+        member.id=id();
+        let active=member.id.clone();
+        let group=cfg.origins[1].id.clone();
+        cfg.origins[1].members=vec![member];
+        let mut rt=Runtime{active:Some(active.clone()),all_down_open:true,..Default::default()};
+        rt.health.entry(active.clone()).or_default().observe(Sample{ts:100,ok:true,..Default::default()},&cfg);
+        assert!(!update_all_down_incident(&cfg,&mut rt,"fallback",100));
+        assert!(rt.all_down_open,"member alone does not confirm local-group recovery");
+        rt.health.entry(group.clone()).or_default().observe(Sample{ts:100,ok:true,..Default::default()},&cfg);
+        assert!(!update_all_down_incident(&cfg,&mut rt,"fallback",120));
+        assert!(rt.all_down_open,"stale healthy observations cannot rearm the alert");
+        for origin in [&active,&group] {
+            rt.health.get_mut(origin).unwrap().observe(Sample{ts:125,ok:true,..Default::default()},&cfg);
+        }
+        assert!(!update_all_down_incident(&cfg,&mut rt,"fallback",125));
+        assert!(!rt.all_down_open);
+    }
+
     #[test]
     fn rejected_edge_write_rechecks_cloud_but_uncertain_write_stays_pending() {
         let (mut cfg,mut rt)=switchable_runtime(100);
