@@ -1022,6 +1022,33 @@ def main():
         expect(heat).to_be_visible()
         expect(heat.locator('i')).to_have_count(691)
         wall_budget_error=False
+        # Background site changes must update the toolbar while the native range keeps focus.
+        # Otherwise a deleted site remains selected while the charts already show all sites.
+        selected_site=sites[0]
+        saved_unavailable=unavailable[:]
+        page.locator('#wall-site').select_option(selected_site['id'])
+        hours_slider.focus()
+        page.evaluate('window.wallFocusedRange=document.activeElement')
+        sites.remove(selected_site)
+        unavailable[:]=[{'id':'wall-unknown','name':'Wall unknown fixture','provider':'fixture','reason':'invalid_runtime'}]
+        page.evaluate('refresh()')
+        expect(page.locator('#wall-site')).to_have_value('')
+        expect(page.locator(f'#wall-site option[value="{selected_site["id"]}"]')).to_have_count(0)
+        expect(page.locator('.unavailable-sites')).to_contain_text('Wall unknown fixture')
+        assert page.evaluate('document.activeElement===window.wallFocusedRange')
+        expect(hours_slider).to_have_value('23')
+        expect(bucket).to_have_value('3')
+        # The same partial render removes a resolved notice and restores the current options.
+        bucket.focus()
+        page.evaluate('window.wallFocusedRange=document.activeElement')
+        sites.insert(0,selected_site);unavailable.clear()
+        page.evaluate('refresh()')
+        expect(page.locator(f'#wall-site option[value="{selected_site["id"]}"]')).to_have_count(1)
+        expect(page.locator('.unavailable-sites')).to_have_count(0)
+        assert page.evaluate('document.activeElement===window.wallFocusedRange')
+        expect(hours_slider).to_have_value('23')
+        expect(bucket).to_have_value('3')
+        unavailable[:]=saved_unavailable
         page.locator('a[href="#overview"]').click();wall_anchor=None
         sites[:]=original_sites;events[:]=original_events;configured.clear();configured.update(original_config)
         page.evaluate("refresh()")

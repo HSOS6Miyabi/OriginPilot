@@ -920,9 +920,17 @@ function renderWall(){
  if(focused?.matches('#wall-hours,#wall-bucket')){
   // Keep the native slider and its keyboard focus while updating the charts.
   const wall=focused.closest('.wall'),template=document.createElement('template');
-  template.innerHTML=content;
+  template.innerHTML=unavailableSitesHtml()+content;
   const next=template.content.querySelector('.wall');
-  wall.querySelector('.wall-tools small').textContent=next.querySelector('.wall-tools small').textContent;
+  const notice=wall.previousElementSibling?.matches('.unavailable-sites')?wall.previousElementSibling:null;
+  const nextNotice=template.content.querySelector('.unavailable-sites');
+  if(notice){if(nextNotice)notice.replaceWith(nextNotice);else notice.remove();}
+  else if(nextNotice)wall.before(nextNotice);
+  // Refresh the filters and buttons as site data changes, preserving the range controls in place.
+  const tools=wall.querySelector('.wall-tools'),nextTools=Array.from(next.querySelector('.wall-tools').children);
+  Array.from(tools.children).forEach((child,i)=>{
+   if(!child.matches('.wall-range-pair'))child.replaceWith(nextTools[i]);
+  });
   const body=document.createRange();
   body.setStartAfter(wall.firstElementChild);
   body.setEnd(wall,wall.childNodes.length);
